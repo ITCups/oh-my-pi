@@ -218,6 +218,9 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 						model: assistantMessage.model,
 						usage: assistantMessage.usage,
 						stopReason: assistantMessage.stopReason,
+						responseId: assistantMessage.responseId,
+						requestEvidence: assistantMessage.requestEvidence,
+						messageTimestamp: assistantMessage.timestamp,
 					},
 					usageOwner,
 				);

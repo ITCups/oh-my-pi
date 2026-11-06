@@ -2,6 +2,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	ImageContent,
 	MessageAttribution,
+	ProviderRequestEvidence,
 	ServiceTierByFamily,
 	StopReason,
 	TextContent,
@@ -127,6 +128,11 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	usage: Usage;
 	stopReason: StopReason;
 	errorMessage?: string;
+	/** Exact native response identity and dispatch evidence, when the provider supplied them. */
+	responseId?: string;
+	requestEvidence?: ProviderRequestEvidence;
+	/** Native request timestamp, distinct from this ledger entry's persistence time. */
+	messageTimestamp?: number;
 }
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {

@@ -266,6 +266,9 @@ export class ComposerPredictionController {
 					model: message.model,
 					usage: message.usage,
 					stopReason: message.stopReason,
+					responseId: message.responseId,
+					requestEvidence: message.requestEvidence,
+					messageTimestamp: message.timestamp,
 				},
 				{ sessionId: source.sessionId, parentId: source.leafId },
 			);

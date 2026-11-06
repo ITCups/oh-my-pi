@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Expose durable `AssistantMessage.requestEvidence` for exactly bound OpenAI Codex HTTP/SSE and WebSocket sends, including final wire reasoning effort after payload rewriting and isolated retry/fallback attempts.
+
 ## [18.16.0] - 2026-11-02
 
 ### Added

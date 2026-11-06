@@ -1280,6 +1280,22 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+/**
+ * Bounded evidence from one physical provider send, bound to its response-body ID.
+ * Describes dispatched wire controls, not whether the provider honored them.
+ * Absence (including on unsupported providers) means unknown.
+ */
+export interface ProviderRequestEvidence {
+	schemaVersion: 1;
+	source: "final_transport_request";
+	attemptId: string;
+	transport: "http" | "websocket";
+	provider: string;
+	model: string;
+	reasoningEffort?: string;
+	responseId: string;
+}
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (
@@ -1299,6 +1315,8 @@ export interface AssistantMessage {
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
+	/** Exact final-transport evidence when this response can be bound to its own physical send. */
+	requestEvidence?: ProviderRequestEvidence;
 	/**
 	 * Name of the upstream provider an aggregator routed this request to, as
 	 * reported in the response (e.g. OpenRouter's top-level `provider` field:

@@ -219,6 +219,16 @@ optional `errorMessage`. These records contribute usage accounting, not model
 messages or transcript turns. `appendModelUsage()` attaches the record to the
 initiating session/branch and rejects stale session ownership.
 
+When a provider supplies exact final-dispatch correlation, ordinary assistant
+messages retain `requestEvidence`. Off-transcript reductions also preserve
+optional `responseId`, `requestEvidence`, and `messageTimestamp` (the native
+request's millisecond timestamp, distinct from the ledger entry's ISO persistence
+time). This covers judgments, cache warming, job widget/caption authoring,
+composer prediction, and task completion probes. Missing metadata stays absent:
+these fields never infer selected effort, provider-internal execution, or a
+different session's ownership. The evidence schema is documented in
+[`packages/ai/README.md`](../packages/ai/README.md).
+
 ### `model_change`
 
 ```json

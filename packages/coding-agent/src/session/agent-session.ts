@@ -5996,6 +5996,9 @@ export class AgentSession implements SettingsScope {
 					model: message.model,
 					usage: message.usage,
 					stopReason: message.stopReason,
+					responseId: message.responseId,
+					requestEvidence: message.requestEvidence,
+					messageTimestamp: message.timestamp,
 				},
 				{ sessionId: this.sessionId, parentId: this.sessionManager.getLeafId() },
 			);

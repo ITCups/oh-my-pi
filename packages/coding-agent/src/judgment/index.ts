@@ -79,6 +79,9 @@ export interface JudgmentUsage {
 	usage: Usage;
 	stopReason: AssistantMessage["stopReason"];
 	errorMessage?: string;
+	responseId?: string;
+	requestEvidence?: AssistantMessage["requestEvidence"];
+	messageTimestamp?: number;
 }
 
 export interface JudgeDeps {
@@ -625,6 +628,9 @@ export class ChainJudge implements Judge {
 					usage: attempt.usage,
 					stopReason: attempt.stopReason,
 					errorMessage: attempt.errorMessage,
+					responseId: attempt.responseId,
+					requestEvidence: attempt.requestEvidence,
+					messageTimestamp: attempt.timestamp,
 					startedAt: attempt.timestamp,
 				}),
 		});

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Preserve provider response identity, native dispatch evidence and request timestamps in off-transcript model usage so collectors can correlate helper requests without guessing effort or session ownership.
+
 ## [18.16.0] - 2026-11-02
 
 ### Added

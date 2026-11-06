@@ -2489,6 +2489,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						model: message.model,
 						usage: message.usage,
 						stopReason: message.stopReason,
+						responseId: message.responseId,
+						requestEvidence: message.requestEvidence,
+						messageTimestamp: message.timestamp,
 					},
 					{ sessionId: sessionManager.getSessionId(), parentId: sessionManager.getLeafId() },
 				);

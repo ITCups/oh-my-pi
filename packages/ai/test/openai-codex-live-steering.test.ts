@@ -289,6 +289,9 @@ describe("codex live steering", () => {
 		).result();
 
 		expect(second.responseId).toBe("resp_2");
+		// A server-created successor has no original response.create dispatch
+		// owned by this turn; the first turn's evidence must not be donated.
+		expect(JSON.parse(JSON.stringify(second)).requestEvidence).toBeUndefined();
 		expect(second.content).toEqual([expect.objectContaining({ type: "text", text: "Tabs it is" })]);
 		expect(creates()).toHaveLength(1);
 		expect(ScriptedWebSocket.instances).toHaveLength(1);
