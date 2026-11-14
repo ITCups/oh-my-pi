@@ -196,6 +196,8 @@ import {
 	type PlanYolo,
 	type Prewalk,
 } from "./session/agent-session";
+import { createTaskFamily, registerTaskFamilyAgent, type TaskFamilyContext } from "./task/family-budget";
+import { cfgTaskFamilyBudget } from "./task/settings";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
 import type { AdvisorToolFactory } from "./session/session-advisors";
 import {
@@ -906,6 +908,8 @@ export interface CreateAgentSessionOptions {
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
 	taskDepth?: number;
+	/** Native root-owned family authority; child contexts are attached by the executor. */
+	taskFamily?: TaskFamilyContext;
 	/** Parent Hindsight state to alias for subagent memory tools. */
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	/** Parent Mnemopi state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
@@ -2496,6 +2500,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
+	let startupTaskFamily: TaskFamilyContext | undefined;
 	const restrictToolNames = options.restrictToolNames === true;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
@@ -2593,6 +2598,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		};
 		const toolSession: ToolSession = {
+			taskFamily: options.taskFamily ?? (isSubagentSession ? undefined : createTaskFamily(
+				sessionManager.getSessionId(),
+				event => session?.extensionRunner?.emit(event) ?? Promise.resolve(),
+				cfgTaskFamilyBudget.get(settings),
+			)),
 			get cwd() {
 				return sessionManager.getCwd();
 			},
@@ -2773,6 +2783,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Tools and nested subagents use this root's manager, never another root's singleton.
 			asyncJobManager: scopedAsyncJobManager,
 		};
+		if (!isSubagentSession && !options.taskFamily) startupTaskFamily = toolSession.taskFamily;
 		// The Spotlight experiment starts before the first prompt build: its shaping rule rides the system prompt
 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
 		// Helper sessions (security scan, spec generation) stay out of it.
@@ -5322,6 +5333,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			autoTitle: options.autoTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
+		session.taskFamily = toolSession.taskFamily;
+		if (!isSubagentSession && !options.taskFamily) {
+			const retiredFamilies: Promise<void>[] = [];
+			session.addDisposer(async () => {
+				await Promise.all([...retiredFamilies, toolSession.taskFamily?.shutdown()]);
+			});
+			session.registerSessionChangeCallback(() => {
+				const previous = toolSession.taskFamily;
+				// Root shutdown closes admission synchronously, before terminal hooks are awaited.
+				if (previous) retiredFamilies.push(previous.shutdown());
+				toolSession.taskFamily = createTaskFamily(
+					sessionManager.getSessionId(),
+					event => session?.extensionRunner?.emit(event) ?? Promise.resolve(),
+					cfgTaskFamilyBudget.get(settings),
+				);
+				session.taskFamily = toolSession.taskFamily;
+			});
+		} else if (isSubagentSession && toolSession.taskFamily) {
+			const family = toolSession.taskFamily;
+			const cleanup = registerTaskFamilyAgent(agent, family, options.agentDisplayName ?? "sub", options.agentId ?? "sub");
+			let disposal: Promise<void> | undefined;
+			const retire = (): Promise<void> => disposal ??= (async () => {
+				try { await cleanup(); } finally { await family.shutdown(); }
+			})();
+			session.addDisposer(retire);
+			session.registerSessionChangeCallback(() => {
+				toolSession.taskFamily = undefined;
+				session.taskFamily = undefined;
+				void retire().catch(error => logger.warn("Task family child cleanup failed", { error: String(error) }));
+			});
+		}
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferSkillDescriptionCompression !== true) skillDescriptions.startCompression();
 		credentialNoticeSession = session;
@@ -6047,6 +6089,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				await session.dispose();
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
+				await startupTaskFamily?.shutdown();
 				if (hasRegistered) unregisterUnlessParked();
 				if (asyncJobManager) {
 					if (AsyncJobManager.instance() === asyncJobManager) {

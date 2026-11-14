@@ -50,6 +50,43 @@ const TOKENIZER_REPLY =
 	"The screenshot shows a TypeError thrown by the tokenizer. It happens because the input stream is read after it was already closed, so the next token lookup dereferences an undefined buffer. Guarding the read and resetting the cursor when the stream closes should fix it without changing the public API.";
 
 describe("AgentSession title generation disposal", () => {
+	it("waits for asynchronous session disposers before disposal completes", async () => {
+		authStorage = await AuthStorage.create(":memory:");
+		const agent = new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } });
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		const release = Promise.withResolvers<void>();
+		let started = false;
+		let finished = false;
+		session.addDisposer(async () => { started = true; await release.promise; finished = true; });
+		const disposal = session.dispose();
+		expect(started).toBe(true);
+		expect(finished).toBe(false);
+		release.resolve();
+		await disposal;
+		expect(finished).toBe(true);
+	});
+
+	it("does not apply a delayed extension model selection after same-value owner intent", async () => {
+		authStorage = await AuthStorage.create(":memory:");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected fixture model");
+		const registry = new ModelRegistry(authStorage);
+		const gate = Promise.withResolvers<string | undefined>();
+		vi.spyOn(registry, "getApiKey").mockReturnValue(gate.promise);
+		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings: Settings.isolated({}), modelRegistry: registry });
+		const attempted = session.setModelFromExtension(model);
+		session.setThinkingLevel(session.configuredThinkingLevel());
+		gate.resolve("test-key");
+		await expect(attempted).rejects.toThrow("Selection superseded");
+		expect(session.model).toBe(model);
+	});
+
 	it("isolates the title provider session without changing credentials and aborts it during disposal", async () => {
 		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
 		await store.saveOAuth("anthropic", {

@@ -237,7 +237,7 @@ export type SessionHostProtocol = {
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
 	settleInFlightMessagePersistence: RpcMethod<[], void>;
-	setThinkingLevel: RpcMethod<[level: ConfiguredThinkingLevel | undefined, persist?: boolean], void>;
+	setThinkingLevel: RpcMethod<[level: ConfiguredThinkingLevel | undefined, persist?: boolean, origin?: "owner" | "extension" | "native" | "unknown"], void>;
 	/**
 	 * Retire queued message `id` (main restored it): take it out of its queue,
 	 * or keep whatever holds it aside from putting it back. Resolves once it can
@@ -266,7 +266,7 @@ export type SessionHostProtocol = {
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	abortHandoff: RpcMethod<[], void>;
 	setModelTemporary: RpcMethod<
-		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
+		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean; origin?: "owner" | "extension" | "native" | "unknown" }],
 		void
 	>;
 	cycleRoleModels: RpcMethod<

@@ -15,6 +15,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { createTaskFamily } from "@oh-my-pi/pi-coding-agent/task/family-budget";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 const perCallSettings = (model: Model, extra: Record<string, unknown> = {}) =>
@@ -33,7 +34,8 @@ let runs = 0;
 /** Runs a bundled `worker` on `perCallModel` through the real executor, with `model` as the only registry entry. */
 async function runWorker(options: {
 	model: Model;
-	perCallModel: string;
+	perCallModel?: string;
+	guardedModel?: string;
 	settings?: Settings;
 	assignment?: string;
 	setup?: (modelRegistry: ModelRegistry) => void;
@@ -79,6 +81,12 @@ async function runWorker(options: {
 		getSessionSpawns: () => "*",
 		getSessionAgents: () => [],
 	} as unknown as ToolSession;
+	if (options.guardedModel) {
+		session.taskFamily = createTaskFamily(`exact-family-${run}`, undefined, true);
+		session.getActiveModel = () => model;
+		session.emitBeforeSubagentSpawn = async () => ({ model: options.guardedModel });
+		cleanups.push(() => session.taskFamily!.shutdown());
+	}
 	const execution = await runStructuredSubagent({
 		session,
 		invocationKind: "task",
@@ -137,6 +145,31 @@ describe("per-call exact selection after background discovery", () => {
 			expect(result.exitCode).not.toBe(0);
 			expect(failure(result)).toMatch(/exact model|unavailable/);
 		}
+	});
+
+	it("enforces exact hook selection without per-call grants, including disabled retry and prewalk", async () => {
+		const model = createMockModel({ id: "hook-exact", handler: () => ({ content: ["Pinned answer."] }) });
+		let created: sdk.CreateAgentSessionOptions | undefined;
+		const result = await runWorker({
+			model,
+			guardedModel: `mock/${model.id}`,
+			settings: perCallSettings(model, { "task.prewalk": true }),
+			setup: () => {
+				const create = sdk.createAgentSession;
+				vi.spyOn(sdk, "createAgentSession").mockImplementation(options => {
+					created ??= options;
+					return create(options);
+				});
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		expect(model.calls).toHaveLength(1);
+		expect(created?.disableModelFallback).toBe(true);
+		expect(created?.disableServerSideFallback).toBe(true);
+		expect(created?.prewalk).toBeUndefined();
+		const assertDispatch = created?.assertDispatchModel;
+		if (!assertDispatch) throw new Error("Expected guarded dispatch assertion");
+		expect(() => assertDispatch(createMockModel({ id: "different-model" }))).toThrow("exact admitted model");
 	});
 
 	it("refuses the next request once the operator revokes the grant mid-run", async () => {

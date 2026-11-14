@@ -7,6 +7,7 @@
  */
 import { runFollowUpTurnOnThisThread, runSubagentFollowUpTurn, runSubagentRunRequest } from "../../task/executor";
 import { revivePersistedSubagent } from "../../task/persisted-revive";
+import { releaseTaskFamiliesForWorker } from "../../task/family-budget";
 import { invalidateRemoteAuthAvailability } from "./auth-remote";
 import { setWorkerMainLink } from "../executor-routing";
 import type { ThreadService } from "../services";
@@ -18,6 +19,10 @@ export const executorThreadService: ThreadService = {
 	installMain(peer) {
 		// A worker routes follow-ups of sessions homed elsewhere through main.
 		peer.link.handle("runFollowUpTurn", options => runSubagentFollowUpTurn(options));
+	},
+
+	onWorkerExit(peer) {
+		void releaseTaskFamiliesForWorker(peer.threadId);
 	},
 
 	installWorker(link) {

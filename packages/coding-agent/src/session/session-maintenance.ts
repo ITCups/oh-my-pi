@@ -1,5 +1,6 @@
 /** Context maintenance for an active coding-agent session. */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { scheduler } from "node:timers/promises";
 import {
 	type Agent,
@@ -405,7 +406,7 @@ function handoffSummaryFromDocument(
  * failure — a turn the pass aborted (or a resume it inherited from an earlier
  * pass) is resumed exactly as after a committed summary.
  */
-class ManualCompactionNoOpError extends Error {
+export class ManualCompactionNoOpError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "ManualCompactionNoOpError";
@@ -560,6 +561,10 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
+	readonly #switchCompaction = new AsyncLocalStorage<{
+		onUsage: (model: Model, message: AssistantMessage, attemptId: string) => void;
+		onRemote: NonNullable<SummaryOptions["onRemoteCompactionAttempt"]>;
+	}>();
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
@@ -1219,6 +1224,17 @@ export class SessionMaintenance {
 		}
 	}
 
+	/** Internal: the native loop already owns foreground settlement and continuation. */
+	compactAtInferenceBoundary(
+		instructions: string,
+		signal: AbortSignal,
+		onUsage: (model: Model, message: AssistantMessage, attemptId: string) => void,
+		onRemote: NonNullable<SummaryOptions["onRemoteCompactionAttempt"]>,
+	): Promise<CompactionResult> {
+		return this.#switchCompaction.run({ onUsage, onRemote }, () =>
+			this.compact(instructions, { suppressContinuation: true }, 0, undefined, undefined, signal));
+	}
+
 	/**
 	 * Manually compact the session context.
 	 * Aborts current agent operation first.
@@ -1235,6 +1251,7 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
+		heldBoundarySignal?: AbortSignal,
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		if (
@@ -1290,6 +1307,9 @@ export class SessionMaintenance {
 			return result;
 		};
 		const compactionAbortController = retryController ?? new AbortController();
+		const abortHeld = () => compactionAbortController.abort(heldBoundarySignal?.reason);
+		if (heldBoundarySignal?.aborted) abortHeld();
+		heldBoundarySignal?.addEventListener("abort", abortHeld, { once: true });
 		const manualCompactionCleanup = ownsCompactionController ? Promise.withResolvers<void>() : undefined;
 		if (ownsCompactionController) {
 			this.#compactionAbortController = compactionAbortController;
@@ -1305,7 +1325,7 @@ export class SessionMaintenance {
 		this.cancelSpeculation();
 
 		try {
-			if (ownsCompactionController) {
+			if (ownsCompactionController && !heldBoundarySignal) {
 				// A manual compaction aborts the live turn, tool loop included. Without a
 				// resume the agent sits idle on a half-finished loop (an autoresearch run,
 				// a pending tool result) until the user types "continue" by hand.
@@ -1393,16 +1413,23 @@ export class SessionMaintenance {
 			const availableModels = this.#host.modelRegistry.getAvailable();
 			const requireProviderRemote = selectedMethod === "remote" && !effectiveSettings.remoteEndpoint;
 			const remoteReader = selectedMethod === "remote" ? options?.readerModel : undefined;
-			const compactionCandidates = this.#getCompactionModelCandidates(
-				availableModels,
-				requireProviderRemote || remoteReader
-					? candidate =>
-							(!requireProviderRemote ||
-								canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
-							(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
-					: undefined,
-			);
-			if ((requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
+			if (heldBoundarySignal && selectedMethod === "remote" && effectiveSettings.remoteEndpoint) {
+				throw new Error("Held switch compaction cannot use an unverified remote endpoint");
+			}
+			if (heldBoundarySignal && selectedMethod === "remote" && activeModel.remoteCompaction?.model &&
+				activeModel.remoteCompaction.model !== activeModel.id) {
+				throw new Error("Held switch compaction cannot substitute a different remote model");
+			}
+			const eligible = (candidate: Model): boolean =>
+				(!requireProviderRemote || canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
+				(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader));
+			// A held switch uses exactly the current, already-authorized model; it never
+			// widens to a configured role or a different provider after failure.
+			const compactionCandidates = heldBoundarySignal
+				? (eligible(activeModel) ? [activeModel] : [])
+				: this.#getCompactionModelCandidates(availableModels, requireProviderRemote || remoteReader ? eligible : undefined);
+			if ((heldBoundarySignal || requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
+				if (heldBoundarySignal) throw new Error("Selected native compaction method unavailable");
 				this.#host.emitNotice(
 					"warning",
 					`remote compaction is unavailable for ${activeModel.id}; trying the next preferred method`,
@@ -1687,6 +1714,7 @@ export class SessionMaintenance {
 			const err = toError(error);
 			if (error instanceof ManualCompactionNoOpError) rejectedAsNoOp = true;
 			if (
+				!heldBoundarySignal &&
 				methodAttempted &&
 				!compactionCommitted &&
 				!compactionAbortController.signal.aborted &&
@@ -1718,6 +1746,7 @@ export class SessionMaintenance {
 			options?.onError?.(err);
 			throw error;
 		} finally {
+			heldBoundarySignal?.removeEventListener("abort", abortHeld);
 			if (ownsCompactionController) {
 				if (manualCompactionStarted) {
 					await this.#emitManualCompactionEnd(
@@ -1729,14 +1758,14 @@ export class SessionMaintenance {
 				if (this.#compactionAbortController === compactionAbortController) {
 					this.#compactionAbortController = undefined;
 				}
-				this.#host.reconnectToAgent();
+				if (!heldBoundarySignal) this.#host.reconnectToAgent();
 				// Compaction disconnected before `await abort()`, so abort's finally drain
 				// (and any steer/follow-up that arrived mid-compaction — async IRC, an
 				// `xd://` mount notice, an SDK/RPC steer) was suppressed while disconnected
 				// (issue #5800). Unlike `/new`/switchSession, compaction preserves the agent
 				// queues, so nothing else resumes them: re-drain now that the listener is back
 				// and `isCompacting` is false, or the queued turn hangs until the next prompt.
-				this.#host.drainStrandedQueuedMessages();
+				if (!heldBoundarySignal) this.#host.drainStrandedQueuedMessages();
 				if (this.#manualCompactionCleanup === manualCompactionCleanup?.promise) {
 					this.#manualCompactionCleanup = undefined;
 				}
@@ -3802,6 +3831,7 @@ export class SessionMaintenance {
 					signal,
 					{
 						...options,
+						onRemoteCompactionAttempt: this.#switchCompaction.getStore()?.onRemote,
 						metadata: this.#host.agent.metadataForProvider(candidate.provider),
 						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 						buildProviderContext: (summarized, retained, signal, model) =>
@@ -3837,12 +3867,16 @@ export class SessionMaintenance {
 						// summary requests in parallel (chatgpt-codex review on
 						// #3751).
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
+							const attemptId = crypto.randomUUID();
 							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							return stream.result();
+							const message = await stream.result();
+							this.#switchCompaction.getStore()?.onUsage(requestModel, message, attemptId);
+							return message;
 						},
 					},
 				);
 			} catch (error) {
+				if (this.#switchCompaction.getStore()) throw error;
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
 				if (error instanceof NativeCompactionError) {

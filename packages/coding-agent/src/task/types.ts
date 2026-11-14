@@ -44,6 +44,15 @@ export interface SubagentEventPayload {
 const outputSchemaInputSchema = type("object | boolean | string | null");
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
+export const nestedBenefitSchema = type({
+	comparator: '"inline" | "root_delegation"',
+	expected_comparator_tokens: "number",
+	avoided_comparator_tokens: "number",
+	nested_prefill: "number",
+	dispatch: "number",
+	result_transfer: "number",
+	integration: "number",
+});
 
 // Per-spawn fields the schema declares only conditionally: `sourceSession`
 // while seance is advertised, `model` while seance is advertised or per-call
@@ -178,6 +187,7 @@ function createTaskSchema(options: {
 	structured: boolean;
 	steps: boolean;
 	perCallModel: boolean;
+	familyBudget: boolean;
 	seanceFields: SeanceTaskSchemaFields;
 }): BaseType {
 	const agent = taskAgentSchemaRule(options.defaultAgent);
@@ -192,6 +202,7 @@ function createTaskSchema(options: {
 	// undeclared `model` still reaches preflight (root keys survive lenient
 	// validation; batch items keep it via keepGatedItemKeys) and is refused there.
 	const gatedFields = { ...(options.perCallModel ? { "model?": "string" } : {}), ...options.seanceFields };
+	const nestedFields = options.familyBudget ? { "nestedBenefit?": nestedBenefitSchema } : {};
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
 			const item = type.raw({
@@ -203,6 +214,7 @@ function createTaskSchema(options: {
 				...schemaFields,
 				...toolsField,
 				...gatedFields,
+				...nestedFields,
 				"isolated?": "boolean",
 				"+": "delete",
 			});
@@ -223,6 +235,7 @@ function createTaskSchema(options: {
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
+			...nestedFields,
 			"+": "delete",
 		});
 		return guardBatchAgent(
@@ -243,6 +256,7 @@ function createTaskSchema(options: {
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
+			...nestedFields,
 			"isolated?": "boolean",
 			"+": "delete",
 		});
@@ -256,6 +270,7 @@ function createTaskSchema(options: {
 		...schemaFields,
 		...toolsField,
 		...gatedFields,
+		...nestedFields,
 		"+": "delete",
 	});
 }
@@ -274,6 +289,8 @@ export function getTaskSchema(options: {
 	defaultAgent?: string;
 	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
 	perCallModel?: boolean;
+	/** Advertise the original structured nested estimate only with the native family gate. */
+	familyBudget?: boolean;
 	/** Advertise historical source/model fields for the bundled seance agent. */
 	seanceFields?: SeanceTaskSchemaFields;
 }): TaskToolSchemaInstance {
@@ -283,6 +300,7 @@ export function getTaskSchema(options: {
 	const structured = options.structured ?? true;
 	const steps = options.steps ?? false;
 	const perCallModel = options.perCallModel ?? false;
+	const familyBudget = options.familyBudget ?? false;
 	const seanceFields = options.seanceFields ?? {};
 	if (
 		defaultAgent === "task" &&
@@ -291,12 +309,13 @@ export function getTaskSchema(options: {
 		structured &&
 		!steps &&
 		!perCallModel &&
+		!familyBudget &&
 		!options.seanceFields
 	) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
 		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${options.seanceFields ? "seance" : "plain"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${familyBudget ? "family" : "unbounded"}:${options.seanceFields ? "seance" : "plain"}:${defaultAgent}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({
@@ -307,6 +326,7 @@ export function getTaskSchema(options: {
 		structured,
 		defaultAgent,
 		perCallModel,
+		familyBudget,
 		seanceFields,
 	});
 	taskSchemaCache.set(key, schema);

@@ -1445,6 +1445,7 @@ describe("requestCompactionV2Streaming", () => {
 			const request = buildCompactionV2Request(model, [userItem], "instructions");
 			const compactionItem = { type: "compaction", encrypted_content: "enc_123" };
 			let attempts = 0;
+			const observations: Array<{ id: string; status: string; usage: unknown }> = [];
 			const fetchMock: FetchImpl = async () => {
 				attempts++;
 				if (attempts === 1) {
@@ -1452,16 +1453,20 @@ describe("requestCompactionV2Streaming", () => {
 				}
 				return sseResponse([
 					{ type: "response.output_item.done", output_index: 0, item: compactionItem },
-					{ type: "response.completed" },
+					{ type: "response.completed", response: { usage: { input_tokens: 99 } } },
 				]);
 			};
 
 			const result = await requestCompactionV2Streaming(model, "test-key", request, undefined, {
 				fetch: fetchMock,
 				retryWait: async () => {},
+				onAttempt: (_model, id, usage, status) => observations.push({ id, status, usage }),
 			});
 
 			expect(attempts).toBe(2);
+			expect(observations.map(item => item.status)).toEqual(["failed", "completed"]);
+			expect(new Set(observations.map(item => item.id)).size).toBe(2);
+			expect(observations[1]?.usage).toMatchObject({ inputTokens: 99, outputTokens: undefined });
 			expect(result.compactionItem).toEqual(compactionItem);
 		},
 	);
@@ -2340,12 +2345,13 @@ test("uses configured OpenAI-compatible compaction for custom providers", async 
 		return new Response(
 			JSON.stringify({
 				output: [{ type: "compaction_summary", summary: "native compacted" }],
+				usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120, input_tokens_details: { cached_tokens: 40 } },
 			}),
 		);
 	};
 
 	expect(shouldUseOpenAiRemoteCompaction(model)).toBe(true);
-	await requestOpenAiRemoteCompaction(
+	const result = await requestOpenAiRemoteCompaction(
 		model,
 		"test-key",
 		[{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
@@ -2353,7 +2359,22 @@ test("uses configured OpenAI-compatible compaction for custom providers", async 
 		undefined,
 		{ fetch: fetchMock },
 	);
+	expect(result.usage).toMatchObject({ inputTokens: 100, outputTokens: 20, totalTokens: 120, cachedInputTokens: 40 });
 	expect(requestBody).toMatchObject({ model: "gpt-5.5" });
+});
+
+test("V1 preserves partial provider counters without inventing missing categories", async () => {
+	let observed: unknown;
+	const result = await requestOpenAiRemoteCompaction(
+		makeOpenAiModel(), "test-key", [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+		"instructions", undefined,
+		{
+			fetch: async () => Response.json({ output: [{ type: "compaction_summary", summary: "done" }], usage: { input_tokens: 123 } }),
+			onUsage: usage => { observed = usage; },
+		},
+	);
+	expect(observed).toMatchObject({ inputTokens: 123, outputTokens: undefined, cachedInputTokens: undefined });
+	expect(result.usage).toBeUndefined();
 });
 
 test("keeps the LiteLLM conversation session header on V1 compaction unless configured", async () => {

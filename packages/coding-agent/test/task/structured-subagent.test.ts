@@ -43,6 +43,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { assertPerCallModelApproved } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import {
 	buildStructuredSubagentRecoveryHint,
 	resolveEffectiveSubagentPolicy,
@@ -51,6 +52,8 @@ import {
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { createTaskFamily } from "@oh-my-pi/pi-coding-agent/task/family-budget";
+import type { TaskFamilyEvent } from "@oh-my-pi/pi-coding-agent/task/family-budget";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -149,6 +152,108 @@ afterEach(() => {
 });
 
 describe("structured subagent primitive", () => {
+	it("correlates a failed native start with admission and releases exactly its reservation", async () => {
+		mockDiscovery();
+		const events: TaskFamilyEvent[] = [];
+		const parent = session();
+		parent.taskFamily = createTaskFamily("native-root", async event => { events.push(event); }, true);
+		parent.getActiveModel = () => getBundledModel("openai", "gpt-4o");
+		let admitted: BeforeSubagentSpawnEvent | undefined;
+		parent.emitBeforeSubagentSpawn = async event => {
+			admitted = event;
+			return { model: "openai/gpt-4o" };
+		};
+		vi.spyOn(executorModule, "runSubprocess").mockRejectedValue(new Error("worker failed before start"));
+		try {
+			await expect(runStructuredSubagent(request({ session: parent }))).rejects.toThrow("worker failed before start");
+			const terminal = events.find(event => event.type === "subagent_spawn_terminal");
+			expect(terminal?.identity).toEqual(admitted?.identity);
+			expect(terminal).toMatchObject({ status: "failed", identity: { depth: 1, rootSessionId: "native-root" } });
+			for (let index = 0; index < 4; index++) {
+				expect((await parent.taskFamily.acquire(`replacement-${index}`, "main", "worker")).denial).toBeUndefined();
+			}
+		} finally {
+			await parent.taskFamily.shutdown();
+		}
+	});
+
+	it("pins a guarded hook-selected model even when the caller did not request a per-call model", async () => {
+		mockDiscovery();
+		const parent = session();
+		parent.taskFamily = createTaskFamily("exact-root", undefined, true);
+		parent.getActiveModel = () => getBundledModel("openai", "gpt-4o");
+		parent.emitBeforeSubagentSpawn = async () => ({ model: "openai/gpt-4o" });
+		const execute = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+		try {
+			const settled = await runStructuredSubagent(request({ session: parent, retainArtifacts: true }));
+			expect(execute.mock.calls[0][0]).toMatchObject({
+				modelOverride: ["openai/gpt-4o"], exactModel: true,
+			});
+			await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+		} finally {
+			await parent.taskFamily.shutdown();
+		}
+	});
+	it("rejects a later hook's foreign provider override before dispatch", async () => {
+		mockDiscovery();
+		const parent = session();
+		parent.taskFamily = createTaskFamily("hook-provider", undefined, true);
+		parent.getActiveModel = () => getBundledModel("openai", "gpt-4o");
+		// The extension runner returns the last handler's model, even if an earlier handler allowed OpenAI.
+		parent.emitBeforeSubagentSpawn = async () => ({ model: "anthropic/claude-sonnet-4-5" });
+		const execute = vi.spyOn(executorModule, "runSubprocess");
+		try {
+			await expect(runStructuredSubagent(request({ session: parent }))).rejects.toThrow("Cross-provider");
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			await parent.taskFamily.shutdown();
+		}
+	});
+
+
+	it("cleans a cancelled extension admission and exposes no child start", async () => {
+		mockDiscovery();
+		const events: TaskFamilyEvent[] = [];
+		const parent = session();
+		const abort = new AbortController();
+		parent.taskFamily = createTaskFamily("cancel-root", async event => { events.push(event); }, true);
+		parent.getActiveModel = () => getBundledModel("openai", "gpt-4o");
+		parent.emitBeforeSubagentSpawn = async () => {
+			abort.abort(new Error("cancel admission"));
+			abort.signal.throwIfAborted();
+			return undefined;
+		};
+		const execute = vi.spyOn(executorModule, "runSubprocess");
+		try {
+			await expect(runStructuredSubagent(request({ session: parent, signal: abort.signal }))).rejects.toThrow("cancel admission");
+			expect(execute).not.toHaveBeenCalled();
+			expect(events).toHaveLength(1);
+			expect(events[0]).toMatchObject({ type: "subagent_spawn_terminal", status: "cancelled" });
+			expect((await parent.taskFamily.acquire("replacement", "main", "worker")).denial).toBeUndefined();
+		} finally {
+			await parent.taskFamily.shutdown();
+		}
+	});
+
+	it("does not trust a forged shallow taskDepth over native family lineage", async () => {
+		const root = createTaskFamily("lineage-root", undefined, true);
+		await root.acquire("child", "main", "worker");
+		const child = await root.attach("child", "native-child", "main");
+		await child.acquire("grandchild", "main", "worker", {
+			comparator: "inline", expected_comparator_tokens: 10000, avoided_comparator_tokens: 9000,
+			nested_prefill: 100, dispatch: 100, result_transfer: 100, integration: 100,
+		});
+		const leaf = await child.attach("grandchild", "native-leaf", "main");
+		const parent = session();
+		parent.taskDepth = 0;
+		parent.taskFamily = leaf;
+		try {
+			await expect(runStructuredSubagent(request({ session: parent }))).rejects.toThrow("family_depth");
+		} finally {
+			await root.shutdown();
+		}
+	});
+
 	it("resolves user-tagged model agents for task and eval but rejects untagged names", async () => {
 		mockDiscovery();
 		const taggedSession = session();
@@ -284,6 +389,48 @@ describe("structured subagent primitive", () => {
 				}),
 			);
 			expect(overridden.modelOverride).toEqual(["anthropic/claude-sonnet-4-5"]);
+			caller.taskFamily = createTaskFamily("seance-guard", undefined, true);
+			caller.getActiveModel = () => getBundledModel("openai", "gpt-4o");
+			const foreignHook = vi.fn(async () => ({ model: "openai/gpt-4o" }));
+			caller.emitBeforeSubagentSpawn = foreignHook;
+			const execute = vi.spyOn(executorModule, "runSubprocess");
+			try {
+				await expect(runStructuredSubagent(
+					request({ session: caller, agent: "seance", sourceSession: sourceFile }),
+				)).rejects.toThrow("Cross-provider seance");
+				expect(execute).not.toHaveBeenCalled();
+				expect(foreignHook).toHaveBeenCalledTimes(1);
+			} finally {
+				await caller.taskFamily.shutdown();
+			}
+			caller.taskFamily = createTaskFamily("seance-allowed", undefined, true);
+			caller.getActiveModel = () => getBundledModel("anthropic", "claude-sonnet-4-5");
+			let guardedEvent: BeforeSubagentSpawnEvent | undefined;
+			caller.emitBeforeSubagentSpawn = async event => {
+				guardedEvent = event;
+				return { model: "anthropic/claude-sonnet-4-5" };
+			};
+			execute.mockResolvedValue(result());
+			try {
+				const execution = await runStructuredSubagent(request({
+					session: caller, agent: "seance", sourceSession: sourceFile,
+					model: "anthropic/claude-sonnet-4-5", retainArtifacts: true,
+				}));
+				expect(guardedEvent?.identity?.depth).toBe(1);
+				expect(execute.mock.calls[0][0]).toMatchObject({
+					exactModel: true, modelOverride: ["anthropic/claude-sonnet-4-5"],
+					perCallModelGrants: { agentName: "seance" },
+				});
+				const grants = execute.mock.calls[0][0].perCallModelGrants;
+				const own = getBundledModel("anthropic", "claude-sonnet-4-5");
+				const other = getBundledModel("anthropic", "claude-sonnet-4-6");
+				if (!grants || !own || !other) throw new Error("Expected seance model grants and fixtures");
+				expect(() => assertPerCallModelApproved(own, grants, modelRegistry)).not.toThrow();
+				expect(() => assertPerCallModelApproved(other, grants, modelRegistry)).toThrow(/not approved/);
+				await fs.rm(execution.artifactsDir, { recursive: true, force: true });
+			} finally {
+				await caller.taskFamily.shutdown();
+			}
 		} finally {
 			authStorage.close();
 			await fs.rm(tempDir, { recursive: true, force: true });

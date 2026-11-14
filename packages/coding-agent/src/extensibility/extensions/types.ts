@@ -8,6 +8,9 @@
  * - Interact with the user via UI primitives
  */
 
+import type { SessionSwitchingAPI } from "../../session/session-switching";
+export * from "../../session/session-switching";
+import type { TaskNestedBenefit } from "../../task/family-budget";
 import {
 	type ExtensionUiComponent,
 	type ExtensionUiComponentFactory,
@@ -789,6 +792,8 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
+	/** Native held-boundary switching; absent on hosts without this contract. */
+	sessionSwitching?: SessionSwitchingAPI;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
@@ -1217,9 +1222,44 @@ export interface BeforeAgentStartEvent {
 	systemPrompt: string[];
 }
 
+export interface TaskSpawnIdentity {
+	attemptId: string;
+	rootSessionId: string;
+	parentSessionId: string;
+	depth: number;
+	reservationId: string | null;
+}
+export interface SubagentStartedEvent {
+	type: "subagent_started";
+	identity: TaskSpawnIdentity;
+	agent: string;
+	id: string;
+	sessionId?: string;
+}
+export interface SubagentCompleteEvent {
+	type: "subagent_complete";
+	identity: TaskSpawnIdentity;
+	agent: string;
+	id: string;
+	sessionId?: string;
+	status?: "completed" | "failed" | "aborted" | "cancelled" | "denied";
+}
+export interface SubagentSpawnTerminalEvent {
+	type: "subagent_spawn_terminal";
+	identity: TaskSpawnIdentity;
+	nestedBenefit?: TaskNestedBenefit;
+	agent: string;
+	id?: string;
+	status: "completed" | "failed" | "aborted" | "cancelled" | "denied";
+	reason?: string;
+}
+
 /** Fired in the parent session before a subagent (task tool or eval `agent()`) resolves its model. */
 export interface BeforeSubagentSpawnEvent {
 	type: "before_subagent_spawn";
+	identity?: TaskSpawnIdentity;
+	nestedBenefit?: TaskNestedBenefit;
+	familyBudget?: { maxInflight: 4; maxDepth: 2 };
 	/** Agent definition name being spawned. */
 	agent: string;
 	invocationKind: "task" | "eval";
@@ -1690,6 +1730,9 @@ export type ExtensionEvent =
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
+	| SubagentStartedEvent
+	| SubagentCompleteEvent
+	| SubagentSpawnTerminalEvent
 	| AgentStartEvent
 	| AgentEndEvent
 	| SessionStopEvent
@@ -1917,6 +1960,9 @@ export interface ExtensionAPI {
 		event: "before_subagent_spawn",
 		handler: ExtensionHandler<BeforeSubagentSpawnEvent, BeforeSubagentSpawnEventResult>,
 	): void;
+	on(event: "subagent_started", handler: ExtensionHandler<SubagentStartedEvent>): void;
+	on(event: "subagent_complete", handler: ExtensionHandler<SubagentCompleteEvent>): void;
+	on(event: "subagent_spawn_terminal", handler: ExtensionHandler<SubagentSpawnTerminalEvent>): void;
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
 	on(event: "session_stop", handler: ExtensionHandler<SessionStopEvent, SessionStopEventResult>): void;
@@ -2452,6 +2498,7 @@ export interface ExtensionActions {
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
+	sessionSwitching?: SessionSwitchingAPI;
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
 	abort: () => void;

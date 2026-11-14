@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -100,6 +101,7 @@ describe("issue #986 compaction auth fallback", () => {
 	async function createAutoNativeFallbackSession(options?: {
 		sameProviderNativeEnabled?: boolean;
 		includeSoftFallback?: boolean;
+		durable?: boolean;
 	}) {
 		const currentModel = getTestModel(
 			"openai",
@@ -151,7 +153,7 @@ describe("issue #986 compaction auth fallback", () => {
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 		session = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager: options?.durable ? SessionManager.create(tempDir.path(), tempDir.path()) : SessionManager.inMemory(),
 			settings,
 			modelRegistry,
 		});
@@ -199,6 +201,32 @@ describe("issue #986 compaction auth fallback", () => {
 
 		return { apiKeySpy, crossProviderModel, currentModel, sameProviderModel, triggerAutoCompaction };
 	}
+
+	it("does not try another model when held switch compaction fails", async () => {
+		const { currentModel, sameProviderModel } = await createAutoNativeFallbackSession({ durable: true });
+		const attempted: string[] = [];
+		vi.spyOn(compactionModule, "compact").mockImplementation(async (_preparation, model) => {
+			attempted.push(`${model.provider}/${model.id}`);
+			throw new Error("compaction failed");
+		});
+		const switching = session.sessionSwitching;
+		if (!switching) throw new Error("Expected main-session switching");
+		const effort = getSupportedEfforts(sameProviderModel)[0];
+		if (!effort) throw new Error("Expected supported target effort");
+		switching.onBoundary(async snapshot => {
+			await switching.queue({
+				id: "held-failure",
+				target: { provider: sameProviderModel.provider, model: sameProviderModel.id, effort },
+				expected: snapshot,
+				maxContextFraction: 1e-9,
+				compact: { instructions: "preserve task state" },
+			});
+		});
+		const context = { systemPrompt: session.agent.state.systemPrompt, tools: session.agent.state.tools, messages: [...session.agent.state.messages] };
+		await session.agent.inferenceBoundary?.(context, new AbortController().signal);
+		expect(attempted).toEqual([`${currentModel.provider}/${currentModel.id}`]);
+		expect(session.model?.id).toBe(currentModel.id);
+	});
 
 	it("continues same-provider native candidates but stops before crossing providers on non-auth failure", async () => {
 		const { crossProviderModel, currentModel, sameProviderModel, triggerAutoCompaction } =

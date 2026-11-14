@@ -1437,6 +1437,8 @@ async function runLoopBody(
 						directiveResolvedForTurn = true;
 					}
 
+					await config.inferenceBoundary?.(currentContext, signal);
+					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
@@ -1938,6 +1940,9 @@ interface PreparedProviderCall {
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
+	reasoning: AgentLoopConfig["reasoning"];
+	disableReasoning: AgentLoopConfig["disableReasoning"];
+	attemptId: string;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 }
@@ -2010,6 +2015,10 @@ async function prepareProviderCall(
 	signal: AbortSignal | undefined,
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
+	const reasoning = config.getReasoning ? config.getReasoning() : config.reasoning;
+	const disableReasoning = config.getDisableReasoning ? config.getDisableReasoning() : config.disableReasoning;
+	const attemptId = crypto.randomUUID();
+	config.onRequestAttempt?.(attemptId, model, typeof reasoning === "string" ? reasoning : undefined);
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
@@ -2061,7 +2070,7 @@ async function prepareProviderCall(
 		if (llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, reasoning, disableReasoning, attemptId };
 }
 
 /**
@@ -2089,8 +2098,8 @@ async function streamAssistantResponse(
 
 	const streamFunction = streamFn || streamSimple;
 
-	const dynamicReasoning = config.getReasoning?.();
-	const dynamicDisableReasoning = config.getDisableReasoning?.();
+	const dynamicReasoning = providerCall.reasoning;
+	const dynamicDisableReasoning = providerCall.disableReasoning;
 	// `getServiceTier` is authoritative when present (replaces the static tier
 	// for both the wire request and telemetry), so callers can scope priority
 	// per model without touching the shared session `serviceTier`.
@@ -2134,8 +2143,9 @@ async function streamAssistantResponse(
 		harmonyRetryAttempt > 0 && config.temperature !== undefined ? config.temperature + 0.05 : config.temperature;
 	// Owned tool calling sends no native tools, so any tool_choice would error.
 	const effectiveToolChoice = ownedDialect ? undefined : (hostToolChoice ?? forcedToolChoice ?? config.toolChoice);
-	const effectiveReasoning = dynamicReasoning ?? config.reasoning;
-	const effectiveDisableReasoning = dynamicDisableReasoning ?? config.disableReasoning;
+	const effectiveReasoning = dynamicReasoning;
+	const effectiveDisableReasoning = dynamicDisableReasoning;
+	const nativeRequestAttemptId = providerCall.attemptId;
 	// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;
@@ -2372,6 +2382,7 @@ async function streamAssistantResponse(
 							}
 						}
 						finalMessage = snapshotAssistantMessage(finalMessage);
+						Object.assign(finalMessage, { nativeRequestAttemptId });
 						// Unhealed DSML markup must not reach history, including reasoning
 						// and turns with a valid structured call. Only a failed text-only
 						// call needs the recovery nudge.
@@ -2667,6 +2678,7 @@ async function streamAssistantResponse(
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
+				Object.assign(trailing, { nativeRequestAttemptId });
 				trailing = snapshotAssistantMessage(trailing);
 				const finalToolCallsCanDispatch =
 					!requestSignal?.aborted &&

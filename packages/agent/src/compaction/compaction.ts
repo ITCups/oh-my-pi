@@ -50,6 +50,7 @@ import {
 	withAnthropicCompactionPreserveData,
 } from "./anthropic";
 import {
+	type CompactionRequestObserver,
 	buildCompactionV2Request,
 	buildCompactionV2RequestFromBody,
 	getCompactionV2PreserveData,
@@ -689,6 +690,7 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
  * If previousSummary is provided, uses the update prompt to merge.
  */
 export interface SummaryOptions {
+	onRemoteCompactionAttempt?: CompactionRequestObserver;
 	promptOverride?: string;
 	extraContext?: string[];
 	/** Additional summary context fetched only when a compaction request consumes it. */
@@ -1037,13 +1039,23 @@ async function summarizeConversationWindow(
 		const endpoint = options.remoteEndpoint;
 		const remote = await withAuth(
 			apiKey,
-			key =>
-				requestRemoteCompaction(
-					endpoint,
-					{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-					signal,
-					{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
-				),
+			async key => {
+				const id = crypto.randomUUID();
+				let result;
+				try {
+					result = await requestRemoteCompaction(
+						endpoint,
+						{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
+						signal,
+						{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+					);
+				} catch (error) {
+					options.onRemoteCompactionAttempt?.(model, id, undefined, "failed");
+					throw error;
+				}
+				options.onRemoteCompactionAttempt?.(model, id, undefined, "completed");
+				return result;
+			},
 			{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 		);
 		return remote.summary;
@@ -1268,13 +1280,23 @@ async function generateShortSummary(
 			const endpoint = options.remoteEndpoint;
 			const remote = await withAuth(
 				apiKey,
-				key =>
-					requestRemoteCompaction(
-						endpoint,
-						{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-						signal,
-						{ fetch: options?.fetch, model, apiKey: key, onPayload: options?.onPayload },
-					),
+				async key => {
+					const id = crypto.randomUUID();
+					let result;
+					try {
+						result = await requestRemoteCompaction(
+							endpoint,
+							{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
+							signal,
+							{ fetch: options?.fetch, model, apiKey: key, onPayload: options?.onPayload },
+						);
+					} catch (error) {
+						options?.onRemoteCompactionAttempt?.(model, id, undefined, "failed");
+						throw error;
+					}
+					options?.onRemoteCompactionAttempt?.(model, id, undefined, "completed");
+					return result;
+				},
 				{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 			);
 			outcome = { kind: "text", text: remote.summary };
@@ -1795,6 +1817,7 @@ export async function compact(
 		buildProviderContext: options?.buildProviderContext,
 		isUserAuthored: options?.isUserAuthored,
 		telemetry: options?.telemetry,
+		onRemoteCompactionAttempt: options?.onRemoteCompactionAttempt,
 		// Honor /model thinking selection on every fan-out summarizer.
 		// Without this propagation, generateSummary / generateTurnPrefixSummary
 		// see options?.thinkingLevel === undefined and resolveCompactionEffort
@@ -2056,6 +2079,7 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						onAttempt: summaryOptions.onRemoteCompactionAttempt,
 					}),
 				{ signal },
 			);
@@ -2109,8 +2133,12 @@ export async function compact(
 		const sendV1 = async (remoteHistory: Array<Record<string, unknown>>, rewriteOutputs: boolean): Promise<void> => {
 			const remote = await withAuth(
 				apiKey,
-				key =>
-					requestOpenAiRemoteCompaction(
+				async key => {
+					const attemptId = crypto.randomUUID();
+					let observed = false;
+					let observedUsage: Parameters<CompactionRequestObserver>[2];
+					try {
+						const result = await requestOpenAiRemoteCompaction(
 						model,
 						key,
 						remoteHistory,
@@ -2122,12 +2150,23 @@ export async function compact(
 							promptCacheKey: summaryOptions.remotePromptCacheKey,
 							providerSessionState: summaryOptions.providerSessionState,
 							codexCompaction: summaryOptions.codexCompaction,
+							onUsage: usage => { observedUsage = usage; },
 							rewriteOutputs,
 						},
-					),
+						);
+						observed = true;
+						summaryOptions.onRemoteCompactionAttempt?.(model, attemptId, observedUsage ?? result.usage, "completed");
+						return result;
+					} catch (error) {
+						if (!observed) summaryOptions.onRemoteCompactionAttempt?.(model, attemptId, observedUsage, "failed");
+						throw error;
+					}
+				},
 				{ signal },
 			);
-			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
+			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, {
+				provider: remote.provider, replacementHistory: remote.replacementHistory, compactionItem: remote.compactionItem,
+			});
 		};
 		const whole = buildOpenAiNativeHistory(
 			convertToLlm(remoteMessages),

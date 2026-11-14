@@ -13,6 +13,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -103,6 +104,7 @@ describe("switch after an OpenAI remote compaction", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	const sessions: AgentSession[] = [];
+	const managers: SessionManager[] = [];
 
 	beforeAll(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-compaction-switch-"));
@@ -110,12 +112,13 @@ describe("switch after an OpenAI remote compaction", () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		await Promise.all(sessions.splice(0).map(session => session.dispose()));
+		await Promise.all(managers.splice(0).map(manager => manager.close()));
 	});
 
 	afterAll(async () => {
@@ -143,9 +146,42 @@ describe("switch after an OpenAI remote compaction", () => {
 			streamFn: mock.stream,
 		});
 		const session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+		managers.push(sessionManager);
 		sessions.push(session);
 		return { session, mock };
 	}
+	it.each([
+		{ turns: 6, fraction: 1, shouldSwitch: true },
+		{ turns: 160, fraction: 0.15, shouldSwitch: false },
+	])("gates and sends the exact target replay for $turns compacted turns", async ({ turns, fraction, shouldSwitch }) => {
+		const manager = SessionManager.create(tempDir, tempDir);
+		seedRemoteCompaction(manager, turns);
+		const target: Model = { ...claude, provider: gpt.provider, id: "guarded-replay-target", contextWindow: 64_000 };
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([gpt, target]);
+		const { session, mock } = startSession(manager, gpt, Settings.isolated({ "compaction.enabled": false }));
+		const switching = session.sessionSwitching;
+		const effort = getSupportedEfforts(target)[0];
+		if (!switching || !effort) throw new Error("Expected switching and a target effort");
+		switching.onBoundary(async snapshot => {
+			await switching.queue({
+				id: "replay-transition",
+				target: { provider: target.provider, model: target.id, effort },
+				expected: snapshot,
+				maxContextFraction: fraction,
+			});
+		});
+		await session.prompt("What came before?");
+		const sent = requestText(mock.calls[0]?.context);
+		if (shouldSwitch) {
+			expect(session.model?.id).toBe(target.id);
+			expect(countFacts(sent)).toBe(turns);
+			expect(sent).not.toContain(NATIVE_STATE);
+		} else {
+			expect(session.model?.id).toBe(gpt.id);
+			expect(countFacts(sent)).toBe(0);
+		}
+	});
+
 
 	it("sends the history behind the compaction to Claude, and the native payload after a switch back", async () => {
 		const sessionManager = SessionManager.inMemory();

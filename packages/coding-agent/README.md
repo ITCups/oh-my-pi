@@ -15,6 +15,16 @@ Package-specific references:
 - [MCP server/tool authoring](../../docs/mcp-server-tool-authoring.md)
 - [DEVELOPMENT](./DEVELOPMENT.md)
 
+## Session switching for extensions
+
+Main-session extension contexts expose `sessionSwitching` when supported, including the local root sessions used by TUI, ACP, print, and RPC modes. Worker-homed subagent handles do not expose this main-session facade; their profiles remain fixed. Version 1 provides `snapshot`, `resolveExact`, `queue`, `cancel`, `onBoundary`, `onSelection`, `onReceipt`, `persistState`, and `readState`. A queued exact model/effort pair is considered at an awaited inference boundary, not while a foreground tool batch is running. Selection notifications describe intent, including owner reselection of the same value; they do not themselves prove the resulting selection.
+
+For model-identity changes, admission also estimates the replay history and tools prepared for the exact target. If a native compaction boundary cannot be reconstructed safely, the switch is refused. Switch-driven compaction uses only the current authorized model; it does not fall back to another model or an unverified custom remote endpoint. Ordinary manual compaction keeps its configured fallback behavior.
+
+Automated transitions require a durable native session journal; ordinary in-memory selection remains available without one. Context counts are estimates, and resolved effort is not provider attestation. Session entries include `session_switching_receipt`, `session_selection_intent`, `session_request_selection`, and `session_switching_state`; switch-compaction requests are recorded as `session_switch_compaction_request` and link to a `model_usage` entry when sufficient counters are available. Missing provider counters remain unknown.
+
+If the applied receipt cannot be persisted after the model/effort pair has changed, the facade emits an in-memory `failed` receipt with `reason: "applied_receipt_persistence_failed"` and `durable: false`, then disables further automatic transitions for that session. The pair may already have changed; no rollback over a newer owner selection is attempted. Owner selection and ordinary inference remain available. Partial compaction counters are retained with `usageComplete: false` and are not promoted to complete native usage.
+
 ## Bash visualization
 
 Embedded-shell calls default to Python-like **Pseudo**; switch to **Raw** for the original command. Syntax appears incrementally as the shell compiles it. Active commands retain their colors while inactive code fades; only failures get `×`. Values appear beside each variable's latest observed setter.

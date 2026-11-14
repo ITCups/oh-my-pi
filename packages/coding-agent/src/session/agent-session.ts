@@ -92,7 +92,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
 import {
@@ -166,7 +166,13 @@ import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } fr
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
+import type { AgentContext } from "@oh-my-pi/pi-agent-core";
+import { ManualCompactionNoOpError } from "./session-maintenance";
+import { SessionSwitching, type SessionSwitchingAPI, type SessionSwitchTarget, type SelectionOrigin } from "./session-switching";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
+import type { TaskFamilyContext } from "../task/family-budget";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import {
@@ -1097,7 +1103,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Last observed auto-QA gate; the system prompt advertises `xd://report_issue` only while it holds. */
 	#autoQaEnabled = false;
 	/** Teardowns registered via {@link addDisposer} (including settings listeners bound to this session); drained on dispose. */
-	#disposers: Array<() => void> = [];
+	#disposers: Array<() => void | Promise<void>> = [];
+	#asyncDisposers: Promise<void>[] = [];
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
 	#idleMaintenance: IdleMaintenance | undefined;
 	/** Last (enable, providerId) tuple resolved by `#syncAppendOnlyContext` — used to skip no-op invalidations. */
@@ -1307,6 +1314,56 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** `<lane>#<window>` of the wrap-up window this session already told the model about. */
 	#anthropicWrapUpHinted: string | undefined;
 
+	#switching?: SessionSwitching;
+	readonly #selectionScope = new AsyncLocalStorage<{ revision: number }>();
+	readonly #switchEpoch = crypto.randomUUID();
+	#switchBoundaryRevision = 0;
+	#switchBoundaryContext?: AgentContext;
+	#switchProjectedContext?: AgentContext;
+	#switchProjectedTokens?: number;
+	#switchRequestUnsafe = false;
+	#switchCaptureRevision?: number;
+	readonly #selectionSettlements = new Set<Promise<unknown>>();
+
+	/** Local native family authority; remote handles may not expose a live reference. */
+	taskFamily?: TaskFamilyContext;
+	get sessionSwitching(): SessionSwitchingAPI | undefined { return this.#switching; }
+
+	#assertSelectionCurrent(): void {
+		const scope = this.#selectionScope.getStore();
+		if (scope && this.#switching && !this.#switching.isCurrent(scope.revision)) {
+			throw new Error("Selection superseded");
+		}
+	}
+
+	#select<T>(origin: SelectionOrigin, action: () => T): T {
+		if (this.#selectionScope.getStore()) { this.#assertSelectionCurrent(); return action(); }
+		const revision = this.#switching?.selectionIntent(origin) ?? 0;
+		const result = this.#selectionScope.run({ revision }, action);
+		if (result instanceof Promise) {
+			this.#selectionSettlements.add(result);
+			void result.finally(() => this.#selectionSettlements.delete(result)).catch(() => {});
+		}
+		return result;
+	}
+
+	#resolveSwitchTarget(provider: string, id: string, effort: string | null): SessionSwitchTarget | undefined {
+		const model = this.#models.getAvailableModels().find(candidate => candidate.provider === provider && candidate.id === id);
+		if (!model || !this.#modelRegistry.hasConfiguredAuth(model)) return undefined;
+		const fitted = this.#modelRegistry.fitContextWindow(model, this.settings);
+		const supportedEfforts = [...getSupportedEfforts(fitted)];
+		const ceiling = this.#models.thinkingLevelCeiling;
+		if (effort === null ? fitted.reasoning : !supportedEfforts.some(value => value === effort)) return undefined;
+		if (effort !== null && ceiling !== undefined && THINKING_EFFORTS.indexOf(effort as Effort) > THINKING_EFFORTS.indexOf(ceiling)) return undefined;
+		if (typeof fitted.contextWindow !== "number" || !Number.isFinite(fitted.contextWindow) || fitted.contextWindow <= 0) return undefined;
+		return { provider, model: id, effort, contextWindow: fitted.contextWindow, supportedEfforts };
+	}
+
+	#switchJournal(customType: string, data: unknown): void {
+		if (!this.sessionManager.getSessionFile()) throw new Error("Session switching requires a durable native session");
+		this.sessionManager.appendCustomEntry(customType, data);
+		this.sessionManager.flushSync();
+	}
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	#onResponse: SimpleStreamOptions["onResponse"] | undefined;
@@ -2265,7 +2322,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			setModelTemporary: (model, thinkingLevel) =>
-				this.#models.setModelTemporary(model, thinkingLevel, { prewalk: true }, "automatic"),
+				this.#select("native", () => this.#models.setModelTemporary(model, thinkingLevel, { prewalk: true }, "automatic")),
 			setActiveToolsByName: names => this.setActiveToolsByName(names),
 			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames) =>
 				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames),
@@ -2338,6 +2395,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
+			assertSelectionCurrent: () => this.#assertSelectionCurrent(),
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
 			syncAfterModelChange: previousEditMode => this.#tools.syncAfterModelChange(previousEditMode),
 			setModelWithProviderSessionReset: async (model, selection = "explicit") => {
@@ -2389,7 +2447,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			textOutputCommitted: () => this.#textOutputCommitted,
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
-			setThinkingLevel: level => this.#models.setThinkingLevel(level),
+			setThinkingLevel: level => this.#select("native", () => this.#models.setThinkingLevel(level)),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			isDisposed: () => this.#isDisposed,
@@ -3048,11 +3106,176 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.runRecoveryCompactionWithRollback(reason, message, options),
 			parseRetryAfterMsFromError: errorMessage => this.#recovery.parseRetryAfterMsFromError(errorMessage),
 			setModelTemporary: (model, thinkingLevel, options) =>
-				this.#models.setModelTemporary(model, thinkingLevel, options, "automatic"),
+				this.#select("native", () => this.#models.setModelTemporary(model, thinkingLevel, options, "automatic")),
 			abort: options => this.abort(options),
 			abortHandoff: () => this.abortHandoff(),
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
+		if (this.#agentKind === "main") {
+			this.#switching = new SessionSwitching({
+				snapshot: () => {
+					const pending = this.#switchBoundaryContext?.messages.slice(this.agent.state.messages.length);
+					const usage = this.#stats.getContextBreakdown({ pendingMessages: pending });
+					return {
+						sessionId: this.sessionId,
+						sessionRevision: `${this.#switchEpoch}:${this.sessionId}:${this.#promptGeneration}`,
+						contextRevision: `${this.#switchBoundaryRevision}:${this.#stats.revision}:${this.agent.state.messages.length}:${pending?.length ?? 0}`,
+						provider: this.model?.provider ?? "", model: this.model?.id ?? "",
+						configuredEffort: this.configuredThinkingLevel() ?? null,
+						resolvedEffort: this.thinkingLevel ?? null,
+						contextTokens: usage?.usedTokens ?? Number.NaN,
+						contextWindow: usage?.contextWindow ?? Number.NaN,
+						contextEstimate: true,
+					};
+				},
+				resolveExact: (provider, id, effort) => this.#resolveSwitchTarget(provider, id, effort),
+				projectTarget: target => {
+					const context = this.#switchBoundaryContext;
+					const model = this.#models.getAvailableModels().find(candidate => candidate.provider === target.provider && candidate.id === target.model);
+					if (!context || !model) return Number.NaN;
+					const fitted = this.#modelRegistry.fitContextWindow(model, this.settings);
+					const pending = context.messages.slice(this.agent.state.messages.length);
+					let messages = context.messages;
+					if (this.#providerBoundary.readsOtherCompaction(this.model, fitted)) {
+						for (const message of this.agent.state.messages) this.#persistSessionMessageIfMissing(message);
+						const source = this.buildDisplaySessionContext(this.model).messages;
+						const sourceMessages = new Set(source.map(message => JSON.stringify(message)));
+						if (this.agent.state.messages.some(message => !sourceMessages.has(JSON.stringify(message)))) return Number.NaN;
+						messages = [...this.buildDisplaySessionContext(fitted).messages, ...pending.filter(message => !this.#sessionMessageAlreadyPersisted(message))];
+					}
+					const projected: AgentContext = { ...context, messages, tools: this.agent.toolsForModel(fitted) };
+					this.#switchProjectedContext = projected;
+					this.#switchProjectedTokens = this.#stats.estimateProjectedContext(fitted, projected);
+					return this.#switchProjectedTokens;
+				},
+				journal: value => this.#switchJournal("status" in value ? "session_switching_receipt" : "session_selection_intent", value),
+				apply: (target, current) => {
+					const model = this.#models.getAvailableModels().find(candidate => candidate.provider === target.provider && candidate.id === target.model);
+					if (!model || !current()) throw new Error("Selection superseded or unavailable");
+					const revision = this.#switching!.snapshot().selectionRevision;
+					const projected = this.#switchProjectedContext;
+					const projectedTokens = this.#switchProjectedTokens;
+					return this.#selectionScope.run({ revision }, async () => {
+						const previousEditMode = this.#tools.resolveActiveEditMode();
+						this.#recovery.clearActiveRetryFallback();
+						const reconciliation = this.#setModelWithProviderSessionReset(this.#modelRegistry.fitContextWindow(model, this.settings));
+						// Both mutations happen synchronously, before any inference can resume.
+						if (!current()) { this.#switchRequestUnsafe = true; await reconciliation; return; }
+						this.#models.setThinkingLevel(target.effort === null ? undefined : target.effort as ThinkingLevel);
+						if (projected && this.#switchBoundaryContext) this.#switchBoundaryContext.messages = projected.messages;
+						this.sessionManager.appendModelChange(`${target.provider}/${target.model}`, "temporary");
+						try {
+							await reconciliation;
+							this.#assertSelectionCurrent();
+							await this.#tools.syncAfterModelChange(previousEditMode);
+							this.#assertSelectionCurrent();
+						} catch (error) {
+							this.#switchRequestUnsafe = true;
+							throw error;
+						}
+						if (this.#switchBoundaryContext) {
+							this.#switchBoundaryContext.systemPrompt = this.agent.state.systemPrompt;
+							this.#switchBoundaryContext.tools = this.agent.toolsForModel(model);
+						}
+						if (projected && projectedTokens !== undefined && this.#switchBoundaryContext) {
+							const finalTokens = this.#stats.estimateProjectedContext(model, this.#switchBoundaryContext);
+							if (!Number.isFinite(finalTokens) || finalTokens > projectedTokens || (this.model?.contextWindow ?? 0) < target.contextWindow) {
+								this.#switchRequestUnsafe = true;
+								throw new Error("Prepared target context changed after switch admission");
+							}
+						}
+					});
+				},
+				compact: async (instructions, signal, switchId) => {
+					if (!this.#switchBoundaryContext) throw new Error("No held inference boundary");
+					const sessionId = this.sessionId;
+					await this.settleInFlightMessagePersistence();
+					for (const message of this.#switchBoundaryContext.messages) this.#persistSessionMessageIfMissing(message);
+					try {
+						await this.#maintenance.compactAtInferenceBoundary(instructions, signal, (model, message, attemptId) => {
+							const usageEntryId = this.sessionManager.appendModelUsage({
+								purpose: "switch-compaction", api: message.api, provider: model.provider,
+								model: model.id, usage: message.usage, stopReason: message.stopReason,
+								errorMessage: message.errorMessage,
+							}, { sessionId, parentId: this.sessionManager.getLeafId() });
+							this.#switchJournal("session_switch_compaction_request", {
+								version: 1, sessionId, switchId, attemptId, usageEntryId: usageEntryId ?? null,
+								purpose: "switch-compaction", provider: model.provider, model: model.id,
+							});
+						}, (model, attemptId, usage, status) => {
+							const cached = usage?.cachedInputTokens;
+							const normalized = usage && cached !== undefined && usage.inputTokens !== undefined && usage.outputTokens !== undefined && usage.totalTokens !== undefined ? {
+								input: Math.max(0, usage.inputTokens - cached), output: usage.outputTokens,
+								cacheRead: cached, cacheWrite: 0, totalTokens: usage.totalTokens,
+								...(usage.reasoningOutputTokens === undefined ? {} : { reasoningTokens: usage.reasoningOutputTokens }),
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							} : undefined;
+							if (normalized) normalized.cost = calculateCost(model, normalized);
+							const usageEntryId = normalized ? this.sessionManager.appendModelUsage({
+								purpose: "switch-compaction", api: model.api, provider: model.provider,
+								model: model.id, usage: normalized, stopReason: status === "completed" ? "stop" : "error",
+							}, { sessionId, parentId: this.sessionManager.getLeafId() }) : undefined;
+							this.#switchJournal("session_switch_compaction_request", {
+								version: 1, sessionId, switchId, attemptId, usageEntryId: usageEntryId ?? null,
+								purpose: "switch-compaction", provider: model.provider, model: model.id,
+								status, usage: usage ?? null, usageComplete: normalized !== undefined,
+							});
+						});
+						this.#switchBoundaryContext.messages = [...this.agent.state.messages];
+						return "completed";
+					} catch (error) {
+						if (error instanceof ManualCompactionNoOpError) return "noop";
+						throw error;
+					}
+				},
+				persistState: (key, data) => this.#switchJournal("session_switching_state", { key, data }),
+				readState: key => {
+					const entries = this.sessionManager.getBranchView();
+					for (let i = entries.length - 1; i >= 0; i--) {
+						const entry = entries[i];
+						if (entry.type === "custom" && entry.customType === "session_switching_state" && isRecord(entry.data) && entry.data.key === key) return entry.data.data;
+					}
+					return undefined;
+				},
+			});
+			this.agent.onSelectionMutation = () => {
+				if (this.#selectionScope.getStore()) this.#assertSelectionCurrent();
+				else this.#switching?.selectionIntent("unknown");
+			};
+			this.agent.inferenceBoundary = async (context, signal) => {
+				await Promise.allSettled(this.#selectionSettlements);
+				await this.settleInFlightMessagePersistence();
+				this.#switchBoundaryRevision++;
+				this.#switchBoundaryContext = context;
+				try { await this.#switching!.boundary(signal); }
+				finally { this.#switchBoundaryContext = undefined; }
+				this.#switchProjectedContext = undefined;
+				this.#switchProjectedTokens = undefined;
+				if (this.#switchRequestUnsafe) {
+					this.#switchRequestUnsafe = false;
+					throw new Error("Target context changed after switching; inference was not sent");
+				}
+				this.#switchCaptureRevision = this.#switching!.snapshot().selectionRevision;
+			};
+			this.agent.onRequestAttempt = (attemptId, model, effort) => {
+				const revision = this.#switchCaptureRevision;
+				this.#switchCaptureRevision = undefined;
+				if (revision !== undefined && !this.#switching!.isCurrent(revision)) {
+					throw new Error("Selection changed after the held boundary; inference was not sent");
+				}
+				if (!this.sessionManager.getSessionFile()) return;
+				try {
+					this.#switchJournal("session_request_selection", {
+						version: 1, attemptId, snapshot: this.#switching!.snapshot(),
+						provider: model.provider, model: model.id,
+						configuredEffort: this.configuredThinkingLevel() ?? null, resolvedEffort: effort ?? null,
+						providerAttestedEffort: null, timestamp: Date.now(),
+					});
+				} catch {
+					this.#switching!.evidenceUnavailable();
+				}
+			};
+		}
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context) =>
 				this.#maintenance.renderArchiveForModel(context.messages),
@@ -3154,7 +3377,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Registers teardown to run when this session is disposed (e.g. handle listeners bound to it). */
-	addDisposer(dispose: () => void): void {
+	addDisposer(dispose: () => void | Promise<void>): void {
 		this.#disposers.push(dispose);
 	}
 
@@ -6659,7 +6882,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
-		for (const dispose of this.#disposers.splice(0)) dispose();
+		for (const dispose of this.#disposers.splice(0)) {
+			const result = dispose();
+			if (result && typeof result.catch === "function") this.#asyncDisposers.push(result.catch(error => logger.warn("Session disposer failed", { error: String(error) })));
+		}
 		this.#modelDiscoveryAbortController.abort();
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
@@ -6889,6 +7115,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
 			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
 			sharpshooterFlushed,
+			...this.#asyncDisposers.splice(0),
 		]);
 		for (const result of results) {
 			if (result.status === "rejected") {
@@ -6940,7 +7167,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// so events past the deadline are neither forwarded nor persisted.
 		this.#disconnectFromAgent();
 		// beginDispose() drained the rest; this catches registrations made during teardown.
-		for (const dispose of this.#disposers.splice(0)) dispose();
+		for (const dispose of this.#disposers.splice(0)) {
+			const result = dispose();
+			if (result) this.#asyncDisposers.push(result.catch(error => logger.warn("Session disposer failed", { error: String(error) })));
+		}
+		await Promise.allSettled(this.#asyncDisposers.splice(0));
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#ircWakeHoldListeners.clear();
@@ -12626,23 +12857,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			origin?: SelectionOrigin;
 		},
 	): Promise<{ switched: boolean }> {
-		return this.#models.setModel(model, role, options);
+		return this.#select(options?.origin ?? "owner", () => this.#models.setModel(model, role, options));
 	}
+	/** Reserve extension intent before asynchronous credential lookup. */
+	setModelFromExtension(model: Model): Promise<boolean> {
+		return this.#select("extension", async () => {
+			const key = await this.#modelRegistry.getApiKey(model);
+			this.#assertSelectionCurrent();
+			if (!key) return false;
+			await this.#models.setModel(model, "default");
+			return true;
+		});
+	}
+
 
 	/** Selects a model for this session without updating persisted model settings. */
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; origin?: SelectionOrigin },
 	): Promise<void> {
-		return this.#models.setModelTemporary(model, thinkingLevel, options);
+		return this.#select(options?.origin ?? "owner", () => this.#models.setModelTemporary(model, thinkingLevel, options));
 	}
 
 	/** Cycles the scoped model set, or all available models when no scope exists. */
 	cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
-		return this.#models.cycleModel(direction);
+		return this.#select("owner", () => this.#models.cycleModel(direction));
 	}
 
 	/** Resolves configured role models and the currently active role index. */
@@ -12652,7 +12895,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Applies a resolved role model without changing global settings. */
 	applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		return this.#models.applyRoleModel(entry);
+		return this.#select("owner", () => this.#models.applyRoleModel(entry));
 	}
 
 	/** Cycles the configured role models in the supplied order. */
@@ -12660,7 +12903,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		roleOrder: readonly string[],
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
-		return this.#models.cycleRoleModels(roleOrder, direction);
+		return this.#select("owner", () => this.#models.cycleRoleModels(roleOrder, direction));
 	}
 
 	/** Lists available models after applying the configured enabled-model filter. */
@@ -12669,15 +12912,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Selects the session thinking level and optionally persists it as the default. */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false, origin: SelectionOrigin = "owner"): void {
 		this.#prewalk.releaseHandoff();
-		this.#models.setThinkingLevel(level, persist);
+		this.#select(origin, () => this.#models.setThinkingLevel(level, persist));
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		this.#prewalk.releaseHandoff();
-		return this.#models.cycleThinkingLevel();
+		return this.#select("owner", () => this.#models.cycleThinkingLevel());
 	}
 
 	/** Lists all selectable effort selectors for the active model. */
@@ -13254,6 +13497,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+		if (!this.#selectionScope.getStore()) return this.#select("native", () => this.#setModelWithProviderSessionReset(model));
+		this.#assertSelectionCurrent();
 		const currentModel = this.model;
 		const isChanging = !currentModel || !modelsAreEqual(currentModel, model);
 		if (currentModel) {

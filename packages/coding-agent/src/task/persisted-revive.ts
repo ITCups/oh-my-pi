@@ -28,6 +28,7 @@ import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
+import { currentThreadId } from "../thread/identity";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import {
 	extractSessionInit,
@@ -46,6 +47,7 @@ import {
 	subagentRetryFallbackRole,
 } from "./executor";
 import { isCompletionProbeEnabled } from "./completion-probe";
+import type { TaskFamilyContext } from "./family-budget";
 import { discoverAgents, getAgent } from "./discovery";
 import {
 	assertPerCallModelApproved,
@@ -54,7 +56,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, cfgTaskMaxEffort } from "./settings";
+import { cfgTaskAgentAccountPools, cfgTaskFamilyBudget, cfgTaskMaxEffort } from "./settings";
 import { type RestoredSeanceSession, restoreSeanceSession } from "./seance";
 import { seanceIsolationOptions } from "./seance-policy";
 import type { AgentDefinition } from "./types";
@@ -98,6 +100,7 @@ export interface PersistedReviveSpec {
 	readonly restoredSeance: RestoredSeanceSession | undefined;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
+	readonly taskFamily?: TaskFamilyContext;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	readonly costGate: CostGateApi;
@@ -223,6 +226,7 @@ export function createPersistedSubagentReviverFactory(
 				taskDepth,
 				restoredSeance,
 				root: ctx.session,
+				taskFamily: ctx.session.taskFamily,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
@@ -249,6 +253,9 @@ export function createPersistedSubagentReviverFactory(
  * worker that will home it) and claim `expectedRef` for it.
  */
 export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
+	if (cfgTaskFamilyBudget.get(spec.settings) && !spec.taskFamily?.budget) {
+		throw new Error("lineage_unavailable: guarded cold revival requires the live native root family");
+	}
 	const ref = { id: spec.id, displayName: spec.displayName, parentId: spec.parentId };
 	const { sessionFile, taskDepth, restoredSeance } = spec;
 	const seanceOptions = restoredSeance ? seanceIsolationOptions(restoredSeance.cwd) : {};
@@ -432,7 +439,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 
 	let session: AgentSession;
+	let revivedFamily: TaskFamilyContext | undefined;
 	try {
+		if (cfgTaskFamilyBudget.get(spec.settings) && spec.taskFamily) {
+			revivedFamily = await spec.taskFamily.revive(reopened.getSessionId(), currentThreadId());
+		}
 		({ session } = await createAgentSession({
 			cwd: restoredSeance?.cwd ?? spec.root.sessionManager.getCwd(),
 			costGate: spec.costGate,
@@ -446,6 +457,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			modelPatternAuthFallback: restoredSeance || init.perCallModel ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
+			taskFamily: revivedFamily,
 			agentId: ref.id,
 			agentDisplayName: ref.displayName,
 			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
@@ -503,6 +515,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		}));
 	} catch (error) {
 		mcpFollower?.dispose();
+		await revivedFamily?.shutdown();
+		await reopened.close();
 		throw error;
 	}
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.

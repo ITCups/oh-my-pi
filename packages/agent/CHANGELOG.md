@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Expose held inference-boundary switching and per-attempt native compaction usage observations.
+
 ## [18.20.0] - 2026-11-12
 
 ### Changed

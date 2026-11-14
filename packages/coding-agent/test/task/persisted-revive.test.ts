@@ -272,6 +272,19 @@ afterEach(async () => {
 });
 
 describe("persisted subagent revival", () => {
+	it("refuses guarded cold revival without the live native family rather than running uncounted", async () => {
+		const cwd = makeTempDir("@pi-revive-missing-family-");
+		const sessionFile = await createPersistedSession(cwd);
+		const ref = createRef(sessionFile);
+		const create = vi.spyOn(sdkModule, "createAgentSession");
+		const reviver = await createFactory(cwd, undefined, {
+			settings: Settings.isolated({ "task.familyBudget": true }),
+		})(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+		await expect(reviver(ref)).rejects.toThrow("lineage_unavailable");
+		expect(create).not.toHaveBeenCalled();
+	});
+
 	it("initializes the extension runtime on cold revival so tool_call handlers are not fail-closed blocked", async () => {
 		const cwd = makeTempDir("@pi-revive-ext-init-");
 		const sessionFile = await createPersistedSession(cwd);
@@ -673,7 +686,7 @@ describe("persisted subagent revival", () => {
 			.spyOn(discoveryModule, "discoverAgents")
 			.mockResolvedValue({ agents: [reviewer], projectAgentsDir: null });
 		let options: CreateAgentSessionOptions | undefined;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async created => {
+		const create = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async created => {
 			options = created;
 			return {
 				session: Object.assign(createRevivedSession([]).session, { model: own }),
@@ -702,12 +715,14 @@ describe("persisted subagent revival", () => {
 
 		// The spawn approved the model through the agent's frontmatter; revival keeps that grant.
 		expect((await revive(Settings.isolated()))(own)).toBeUndefined();
+		const creationsAfterAuthorizedRevive = create.mock.calls.length;
 		// A disabled, removed or project-sourced agent no longer grants its model.
 		await expect(revive(Settings.isolated({ "task.disabledAgents": ["reviewer"] }))).rejects.toThrow(/not approved/);
 		discover.mockResolvedValue({ agents: [{ ...reviewer, source: "project" }], projectAgentsDir: null });
 		await expect(revive(Settings.isolated())).rejects.toThrow(/not approved/);
 		discover.mockResolvedValue({ agents: [], projectAgentsDir: null });
 		await expect(revive(Settings.isolated())).rejects.toThrow(/not approved/);
+		expect(create.mock.calls.length).toBe(creationsAfterAuthorizedRevive);
 	});
 
 	it("refuses before session creation when a per-call model cannot run at or below task.maxEffort", async () => {

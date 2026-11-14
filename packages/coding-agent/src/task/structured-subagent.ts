@@ -27,6 +27,7 @@ import type { Settings } from "../config/settings";
 import { isProviderEnabled, isUserSourceEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import type { TaskSpawnIdentity } from "../extensibility/extensions/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -41,6 +42,8 @@ import type { ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
+import { currentThreadId } from "../thread/identity";
+import type { TaskNestedBenefit, TaskSpawnStatus } from "./family-budget";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import { type ExecutorOptions, runSubprocess, type SubagentToolResult } from "./executor";
@@ -85,6 +88,7 @@ import {
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
 	cfgTaskMaxRecursionDepth,
+	cfgTaskFamilyBudget,
 	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
@@ -171,6 +175,10 @@ export interface StructuredSubagentRequest {
 	effort?: TaskEffort;
 	/** Caller's description of how open-ended the work is; steers the child's `auto` thinking classification. */
 	solutionSpace?: string;
+	/** Structured estimate supplied unchanged to native and extension nested admission. */
+	nestedBenefit?: TaskNestedBenefit;
+	/** Native attempt identity allocated once for the actual dispatch. */
+	spawnIdentity?: TaskSpawnIdentity;
 	identity?: StructuredSubagentIdentity;
 	index?: number;
 	parentToolCallId?: string;
@@ -221,6 +229,9 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
+	/** Guarded extension selection must not fall back or prewalk. */
+	exactModel?: boolean;
+	exactParentProvider?: string;
 	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
@@ -344,7 +355,7 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 }
 
 function assertDepthAndSpawnAllowed(request: StructuredSubagentRequest, agentName: string): void {
-	const taskDepth = request.session.taskDepth ?? 0;
+	const taskDepth = request.session.taskFamily?.depth ?? request.session.taskDepth ?? 0;
 	const maxDepth = cfgTaskMaxRecursionDepth.get(request.session.settings);
 	if (!canSpawnAtDepth(maxDepth, taskDepth)) {
 		throw new StructuredSubagentError(
@@ -693,14 +704,19 @@ async function applySpawnHook(
 	request: StructuredSubagentRequest,
 	policy: EffectiveSubagentPolicy,
 ): Promise<EffectiveSubagentPolicy> {
-	if (policy.preparedSession !== undefined) return policy;
+	const guarded = request.session.taskFamily?.budget !== undefined;
+	if (policy.preparedSession !== undefined && !guarded) return policy;
+	const parentProvider = guarded ? request.session.getActiveModel?.()?.provider : undefined;
+	if (guarded && !parentProvider) {
+		throw new StructuredSubagentError("preflight", "lineage_unavailable: guarded spawn requires the immediate parent's active provider");
+	}
 	const emit = request.session.emitBeforeSubagentSpawn;
-	if (!emit) return policy;
+	if (!emit && !guarded) return policy;
 	const spawnKey =
 		request.identity?.id ??
 		request.identity?.label ??
 		(request.parentToolCallId !== undefined ? `${request.parentToolCallId}:${request.index ?? 0}` : undefined);
-	const spawnResult = await emit(
+	const spawnResult = await emit?.(
 		{
 			type: "before_subagent_spawn",
 			agent: policy.agentName,
@@ -708,16 +724,43 @@ async function applySpawnHook(
 			modelRole: policy.modelRole,
 			patterns: policy.modelOverride ?? [],
 			spawnKey,
+			identity: request.spawnIdentity,
+			familyBudget: request.session.taskFamily?.budget,
+			nestedBenefit: request.nestedBenefit,
 		},
 		request.signal,
 	);
 	if (spawnResult?.block) {
 		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
 	}
-	if (spawnResult?.model === undefined) return policy;
-	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
-	if (replacement.length === 0) return policy;
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	// A seance's saved selectors are its original request: never silently replace a foreign source model.
+	if (guarded && policy.preparedSession && policy.modelOverride?.some(pattern => !pattern.startsWith(`${parentProvider}/`))) {
+		throw new StructuredSubagentError("preflight", "Cross-provider seance source denied; choose an authorized same-provider model.");
+	}
+	if (guarded && request.session.getActiveModel?.()?.provider !== parentProvider) {
+		throw new StructuredSubagentError("preflight", "lineage_unavailable: parent provider changed during guarded admission");
+	}
+	if (!guarded && spawnResult?.model === undefined) return policy;
+	const replacement = spawnResult?.model === undefined
+		? policy.modelOverride ?? []
+		: resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
+	if (replacement.length === 0 && !guarded) return policy;
+	if (guarded && (replacement.length !== 1 || !/^[^\s/*?:]+\/[^\s*?:]+(?::[a-z0-9_]+)?$/i.test(replacement[0]))) {
+		throw new StructuredSubagentError("preflight", "Guarded spawn requires one exact provider/model selector.");
+	}
+	if (guarded && !replacement[0].startsWith(`${parentProvider}/`)) {
+		throw new StructuredSubagentError("preflight", "Cross-provider guarded spawn denied for the immediate parent provider.");
+	}
+	const parentModel = request.session.getActiveModel?.();
+	const perCallModelGrants = guarded && policy.preparedSession ? {
+		settings: request.session.settings,
+		agentName: policy.agent.name,
+		agentModel: policy.agent.model,
+		agentSource: policy.agent.source,
+		parentModelPattern: parentModel ? parentModelGrantPattern(parentModel) : undefined,
+		matchPreferences: structuredClone(getModelMatchPreferences(request.session.settings.grantAuthority())),
+	} : policy.perCallModelGrants;
+	return { ...policy, modelOverride: replacement, modelRoute: spawnResult?.note, exactModel: guarded, exactParentProvider: parentProvider, perCallModelGrants };
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -784,6 +827,9 @@ function buildExecutorOptions(
 	id: string,
 ): ExecutorOptions {
 	const { session } = request;
+	if (policy.exactModel && session.getActiveModel?.()?.provider !== policy.exactParentProvider) {
+		throw new StructuredSubagentError("preflight", "lineage_unavailable: parent provider changed before guarded dispatch");
+	}
 	const preparedSession = policy.preparedSession;
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
@@ -812,6 +858,8 @@ function buildExecutorOptions(
 		detached: request.detached,
 		id,
 		taskDepth: session.taskDepth ?? 0,
+		taskFamily: session.taskFamily,
+		spawnIdentity: request.spawnIdentity,
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
@@ -821,8 +869,9 @@ function buildExecutorOptions(
 		compactionThresholdOverride: policy.compactionThresholdOverride,
 		oauthAccountPools: policy.oauthAccountPools,
 		parentActiveModelPattern: policy.parentActiveModelPattern,
-		parentActiveProvider: session.getActiveModel?.()?.provider,
+		parentActiveProvider: policy.exactModel ? policy.exactParentProvider : session.getActiveModel?.()?.provider,
 		perCallModelGrants: policy.perCallModelGrants,
+		exactModel: policy.exactModel,
 		thinkingLevel: policy.effectiveAgent.thinkingLevel,
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,
@@ -1041,6 +1090,44 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
+	const family = request.session.taskFamily;
+	const nativeSessionId = request.session.getSessionId?.();
+	if (family && nativeSessionId && family.sessionId !== nativeSessionId) {
+		throw new StructuredSubagentError("preflight", "lineage_unavailable: native session changed without family reattachment");
+	}
+	if (!family) {
+		if (cfgTaskFamilyBudget.get(request.session.settings) && (request.session.taskDepth ?? 0) > 0) {
+			throw new StructuredSubagentError("preflight", "lineage_unavailable: nested spawning requires native root-family authority");
+		}
+		return runAdmittedStructuredSubagent(request);
+	}
+	const attemptId = crypto.randomUUID();
+	const admission = await family.acquire(attemptId, currentThreadId(), request.agent ?? "task", request.nestedBenefit);
+	const admittedRequest = { ...request, spawnIdentity: admission.identity };
+	let status: TaskSpawnStatus = "failed";
+	let reason: string | undefined;
+	try {
+		if (admission.denial) {
+			status = "denied";
+			throw new StructuredSubagentError("preflight", admission.denial);
+		}
+		request.signal?.throwIfAborted();
+		const execution = await runAdmittedStructuredSubagent(admittedRequest);
+		status = execution.result.aborted ? "aborted" : execution.result.exitCode !== 0 || execution.result.error ? "failed" : "completed";
+		reason = execution.result.stderr;
+		await family.complete(attemptId, execution.result.id, status);
+		return execution;
+	} catch (error) {
+		if (request.signal?.aborted) status = "cancelled";
+		else if (error instanceof StructuredSubagentError && error.kind === "preflight") status = "denied";
+		reason = error instanceof Error ? error.message : String(error);
+		throw error;
+	} finally {
+		await family.finish(attemptId, status, reason);
+	}
+}
+
+async function runAdmittedStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	let changesApplied: boolean | null = null;
