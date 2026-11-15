@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Agent } from "@oh-my-pi/pi-agent-core";
-import { createTaskFamily, registerTaskFamilyAgent, releaseTaskFamiliesForWorker, type TaskFamilyEvent, type TaskNestedBenefit } from "../../src/task/family-budget";
+import { createTaskFamily, registerTaskFamilyAgent, releaseTaskFamiliesForWorker, sealTaskFamily, type TaskFamilyEvent, type TaskNestedBenefit } from "../../src/task/family-budget";
 
 const benefit: TaskNestedBenefit = {
 	comparator: "inline",
@@ -13,6 +13,67 @@ const benefit: TaskNestedBenefit = {
 };
 
 describe("native root-family admission", () => {
+	test("an unrelated worker exit does not poison a root observation", async () => {
+		const root = createTaskFamily("unrelated-loss", undefined, true);
+		await releaseTaskFamiliesForWorker("w998");
+		expect(sealTaskFamily(root).sessionIds).toEqual(["unrelated-loss"]);
+		await root.shutdown();
+	});
+
+	test("untracked inference prevents closure and is fenced after sealing", async () => {
+		const used = createTaskFamily("untracked", undefined, true);
+		await used.untrackedRequest();
+		expect(() => sealTaskFamily(used)).toThrow("family_not_settled");
+		await used.shutdown();
+		const sealed = createTaskFamily("untracked-after", undefined, true);
+		sealTaskFamily(sealed);
+		await expect(sealed.untrackedRequest()).rejects.toThrow("lineage_unavailable");
+		await sealed.shutdown();
+	});
+
+	test("finite seal requires actual descendant settlement and fences later admissions", async () => {
+		const root = createTaskFamily("sealed-root", undefined, true);
+		await root.request("root-request");
+		await root.acquire("spawn", "main", "task");
+		const child = await root.attach("spawn", "child", "main");
+		await child.request("child-request");
+		await root.complete("spawn", "agent", "completed");
+		await root.finish("spawn", "completed");
+		expect(() => sealTaskFamily(root)).toThrow("family_not_settled");
+		await root.childSettled("spawn", "agent", "completed");
+		const closure = sealTaskFamily(root);
+		expect(closure).toMatchObject({
+			rootSessionId: "sealed-root", sessionIds: ["sealed-root", "child"],
+			requests: [{ attemptId: "root-request", sessionId: "sealed-root" }, { attemptId: "child-request", sessionId: "child" }],
+		});
+		await expect(root.request("continued")).rejects.toThrow("lineage_unavailable");
+		expect((await root.acquire("late", "main", "task")).denial).toContain("family_shutdown");
+		await expect(child.request("resumed")).rejects.toThrow("lineage_unavailable");
+		await root.shutdown();
+	});
+
+	test("worker loss does not establish finite closure", async () => {
+		const root = createTaskFamily("lost-observation", undefined, true);
+		await root.acquire("spawn", "w901", "task");
+		await root.attach("spawn", "child", "w901");
+		await releaseTaskFamiliesForWorker("w901");
+		expect(() => sealTaskFamily(root)).toThrow("family_not_settled");
+		await root.shutdown();
+	});
+
+	test("native request admission rejects replay and retired child contexts", async () => {
+		const root = createTaskFamily("request-root", undefined, true);
+		await root.request("root-request");
+		await root.acquire("child-spawn", "main", "task");
+		const child = await root.attach("child-spawn", "child-session", "main");
+		await child.request("child-request");
+		await expect(root.request("child-request")).rejects.toThrow("attempt_replay");
+		await child.shutdown();
+		await expect(child.request("late")).rejects.toThrow("lineage_unavailable");
+		await root.shutdown();
+		await expect(root.request("after-shutdown")).rejects.toThrow("lineage_unavailable");
+	});
+
 	test("native session attachment establishes depth; a fifth family slot never waits", async () => {
 		const root = createTaskFamily("root", undefined, true);
 		const first = await root.acquire("a", "main", "task");

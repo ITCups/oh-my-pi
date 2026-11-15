@@ -23,6 +23,12 @@ For model-identity changes, admission also estimates the replay history and tool
 
 Automated transitions require a durable native session journal; ordinary in-memory selection remains available without one. Context counts are estimates, and resolved effort is not provider attestation. Session entries include `session_switching_receipt`, `session_selection_intent`, `session_request_selection`, and `session_switching_state`; switch-compaction requests are recorded as `session_switch_compaction_request` and link to a `model_usage` entry when sufficient counters are available. Missing provider counters remain unknown.
 
+After a captured main or descendant request or conventional switch-compaction request is persisted, `session_request_usage` links its native attempt and selection to the exact assistant or `model_usage` entry. Its `requestId` is the observed provider response ID, or null when unavailable; neither that ID nor the selected effort is provider attestation. Remote compaction and missing or mismatched responses do not produce this link.
+
+New switching journal records carry `journalRevision`, the entry's zero-based append position in the full native session journal, including off-branch entries. Older records without this field have no native ordering witness.
+
+Trusted native SDK owners of a finite root observation may call `sealTaskFamilyObservation()` after the root and descendants settle. It fences later family requests and admissions and journals `session_family_closure` membership; it does not imply success. Sealing is refused for active or unwitnessed descendants, family worker loss, or untracked side inference and ordinary compaction. Remote switch compaction also prevents sealing. Interactive sessions do not seal automatically.
+
 If the applied receipt cannot be persisted after the model/effort pair has changed, the facade emits an in-memory `failed` receipt with `reason: "applied_receipt_persistence_failed"` and `durable: false`, then disables further automatic transitions for that session. The pair may already have changed; no rollback over a newer owner selection is attempted. Owner selection and ordinary inference remain available. Partial compaction counters are retained with `usageComplete: false` and are not promoted to complete native usage.
 
 ## Bash visualization

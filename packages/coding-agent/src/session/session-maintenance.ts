@@ -421,6 +421,10 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/** Native capture may distinguish an already-admitted switch compaction. */
+	switchSideStreamFn?: StreamFn;
+	onUntrackedInference?: () => Promise<void>;
+	assertInferenceOpen?: () => Promise<void>;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -564,6 +568,7 @@ export class SessionMaintenance {
 	readonly #switchCompaction = new AsyncLocalStorage<{
 		onUsage: (model: Model, message: AssistantMessage, attemptId: string) => void;
 		onRemote: NonNullable<SummaryOptions["onRemoteCompactionAttempt"]>;
+		onStart: (model: Model, attemptId: string, effort: string | undefined) => Promise<() => void>;
 	}>();
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
@@ -1230,8 +1235,9 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		onUsage: (model: Model, message: AssistantMessage, attemptId: string) => void,
 		onRemote: NonNullable<SummaryOptions["onRemoteCompactionAttempt"]>,
+		onStart: (model: Model, attemptId: string, effort: string | undefined) => Promise<() => void>,
 	): Promise<CompactionResult> {
-		return this.#switchCompaction.run({ onUsage, onRemote }, () =>
+		return this.#switchCompaction.run({ onUsage, onRemote, onStart }, () =>
 			this.compact(instructions, { suppressContinuation: true }, 0, undefined, undefined, signal));
 	}
 
@@ -3806,6 +3812,8 @@ export class SessionMaintenance {
 		options?: SummaryOptions,
 		precomputedCandidates?: Model[],
 	): Promise<CompactionResult> {
+		if (this.#switchCompaction.getStore()) await this.#host.assertInferenceOpen?.();
+		else await this.#host.onUntrackedInference?.();
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
@@ -3868,7 +3876,10 @@ export class SessionMaintenance {
 						// #3751).
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
 							const attemptId = crypto.randomUUID();
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const observer = this.#switchCompaction.getStore();
+							const checkAdmission = observer ? await observer.onStart(requestModel, attemptId, typeof requestOptions?.reasoning === "string" ? requestOptions.reasoning : undefined) : undefined;
+							checkAdmission?.();
+							const stream = await (observer ? this.#host.switchSideStreamFn ?? this.#host.sideStreamFn : this.#host.sideStreamFn)(requestModel, requestContext, requestOptions);
 							const message = await stream.result();
 							this.#switchCompaction.getStore()?.onUsage(requestModel, message, attemptId);
 							return message;
@@ -5958,6 +5969,9 @@ export class SessionMaintenance {
 				details = snapcompactResult.details;
 				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
 			} else {
+				// Automatic summaries bypass the observed switch-compaction transport, including
+				// provider-native remote compaction. Fence before credential lookup or dispatch.
+				await this.#host.onUntrackedInference?.();
 				const liveModel = this.#model;
 				const candidates = this.#getCompactionModelCandidates(
 					availableModels,

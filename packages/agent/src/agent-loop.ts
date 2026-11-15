@@ -2018,7 +2018,9 @@ async function prepareProviderCall(
 	const reasoning = config.getReasoning ? config.getReasoning() : config.reasoning;
 	const disableReasoning = config.getDisableReasoning ? config.getDisableReasoning() : config.disableReasoning;
 	const attemptId = crypto.randomUUID();
-	config.onRequestAttempt?.(attemptId, model, typeof reasoning === "string" ? reasoning : undefined);
+	const admission = config.onRequestAttempt?.(attemptId, model, typeof reasoning === "string" ? reasoning : undefined);
+	if (admission) await admission;
+	config.onRequestAdmissionComplete?.();
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);

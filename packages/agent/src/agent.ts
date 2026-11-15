@@ -524,6 +524,7 @@ export class Agent {
 	/** Native session owner only; executes after all ordinary preparation hooks. */
 	inferenceBoundary?: AgentLoopConfig["inferenceBoundary"];
 	onRequestAttempt?: AgentLoopConfig["onRequestAttempt"];
+	onRequestAdmissionComplete?: AgentLoopConfig["onRequestAdmissionComplete"];
 	onSelectionMutation?: () => void;
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
@@ -2068,6 +2069,7 @@ export class Agent {
 			getToolContext: this.#getToolContext,
 			inferenceBoundary: (context, signal) => this.inferenceBoundary?.(context, signal),
 			onRequestAttempt: (attemptId, model, effort) => this.onRequestAttempt?.(attemptId, model, effort),
+			onRequestAdmissionComplete: () => this.onRequestAdmissionComplete?.(),
 			syncContextBeforeModelCall: async (context, signal) => {
 				await this.#runBeforeModelCallHooks(signal, context);
 				if (this.#listeners.size > 0) {

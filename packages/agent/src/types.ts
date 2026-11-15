@@ -428,8 +428,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
 	/** Held after native preparation, before a model/effort snapshot is captured. */
 	inferenceBoundary?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
-	/** Synchronous durable request-selection receipt before provider dispatch. */
-	onRequestAttempt?: (attemptId: string, model: Model, effort: Effort | undefined) => void;
+	/** Native request admission, before provider context transformation. */
+	onRequestAttempt?: (attemptId: string, model: Model, effort: Effort | undefined) => void | Promise<void>;
+	onRequestAdmissionComplete?: () => void;
 
 	/**
 	 * Asked after the complete provider context has been built, including

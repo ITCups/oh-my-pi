@@ -4,6 +4,7 @@
 
 ### Added
 
+- Link main, descendant and switch-compaction requests to persisted usage, record native journal ordinals and response IDs, and fence finite family observations against untracked inference.
 - Add the native `sessionSwitching` extension facade and selection-intent journal for held-boundary model and effort changes.
 - Recount the target model's rebuilt replay before held switches, preserve model-specific tools, and prevent compaction fallback to another model.
 - Add opt-in root-family depth and concurrency admission, exact guarded hook dispatch, and fail-closed revival of delegated agents.

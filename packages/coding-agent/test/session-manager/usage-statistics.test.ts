@@ -21,6 +21,16 @@ describe("SessionManager usage statistics", () => {
 			cost: { input: 0.0011, output: 0.0004, cacheRead: 0.00003, cacheWrite: 0, total: 0.00153 },
 		},
 	} as const;
+	it("retains an observed provider response ID on the exact usage entry", () => {
+		const session = SessionManager.inMemory();
+		const usageId = session.appendModelUsage({ ...modelUsage, purpose: "switch-compaction", responseId: "response-1" }, {
+			sessionId: session.getSessionId(), parentId: session.getLeafId(),
+		});
+		expect(session.getBranchView().find(entry => entry.id === usageId)).toMatchObject({
+			type: "model_usage", responseId: "response-1",
+		});
+	});
+
 
 	it("counts non-transcript model calls without adding conversation messages", () => {
 		const session = SessionManager.inMemory();

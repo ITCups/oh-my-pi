@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createTaskFamily } from "@oh-my-pi/pi-coding-agent/task/family-budget";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 /**
@@ -176,6 +177,34 @@ describe("AgentSession idle compaction async-job deferral", () => {
 			await tempDir.remove();
 		} catch {}
 		vi.restoreAllMocks();
+	});
+
+	it("marks idle automatic compaction as untracked before its provider request", async () => {
+		const compactSpy = mockCompaction();
+		const family = createTaskFamily(session.sessionId);
+		session.taskFamily = family;
+		try {
+			await session.runIdleCompaction();
+			await session.waitForIdle();
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			await expect(session.sealTaskFamilyObservation()).rejects.toThrow("family_not_settled");
+		} finally {
+			await family.shutdown();
+		}
+	});
+
+	it("fences idle automatic compaction before dispatch after a family seal", async () => {
+		const compactSpy = mockCompaction();
+		const family = createTaskFamily(session.sessionId);
+		session.taskFamily = family;
+		try {
+			await session.sealTaskFamilyObservation();
+			await session.runIdleCompaction();
+			await session.waitForIdle();
+			expect(compactSpy).not.toHaveBeenCalled();
+		} finally {
+			await family.shutdown();
+		}
 	});
 
 	it("defers idle compaction while an owned async job is running", async () => {

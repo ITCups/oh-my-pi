@@ -168,11 +168,11 @@ import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import type { AgentContext } from "@oh-my-pi/pi-agent-core";
 import { ManualCompactionNoOpError } from "./session-maintenance";
-import { SessionSwitching, type SessionSwitchingAPI, type SessionSwitchTarget, type SelectionOrigin } from "./session-switching";
+import { SessionSwitching, type SessionSwitchingAPI, type SessionSwitchSnapshot, type SessionSwitchTarget, type SelectionOrigin } from "./session-switching";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
-import type { TaskFamilyContext } from "../task/family-budget";
+import { sealTaskFamily, type TaskFamilyClosure, type TaskFamilyContext } from "../task/family-budget";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import {
@@ -1323,11 +1323,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#switchProjectedTokens?: number;
 	#switchRequestUnsafe = false;
 	#switchCaptureRevision?: number;
+	#switchDispatchRevision?: number;
+	#childSelectionRevision = 0;
+	#childDispatchRevision?: number;
+	readonly #requestSelections = new Map<string, { sessionId: string; selectionId: string; snapshot: SessionSwitchSnapshot; provider: string; model: string }>();
+	readonly #requestAttemptIds = new Set<string>();
+	#switchRemoteCompactionObserved = false;
+	#untrackedSideInference = false;
 	readonly #selectionSettlements = new Set<Promise<unknown>>();
 
 	/** Local native family authority; remote handles may not expose a live reference. */
 	taskFamily?: TaskFamilyContext;
 	get sessionSwitching(): SessionSwitchingAPI | undefined { return this.#switching; }
+	/** Trusted native owner: permanently fence a finite root observation before publishing membership. */
+	async sealTaskFamilyObservation(): Promise<TaskFamilyClosure> {
+		const family = this.taskFamily;
+		if (this.#agentKind !== "main" || !family || family.rootSessionId !== this.sessionId ||
+			this.#isDisposed || this.isStreaming || this.hasAdmittedSubmission || this.isCompacting ||
+			this.#switchRemoteCompactionObserved || this.#untrackedSideInference || !this.sessionManager.getSessionFile()) {
+			throw new Error("family_not_settled: root observation cannot be sealed");
+		}
+		const closure = sealTaskFamily(family);
+		this.#switchJournal("session_family_closure", { ...closure, timestamp: Date.now() });
+		return closure;
+	}
+	async #admitUntrackedInference(): Promise<void> {
+		this.#untrackedSideInference = true;
+		await this.taskFamily?.untrackedRequest();
+	}
+
+
 
 	#assertSelectionCurrent(): void {
 		const scope = this.#selectionScope.getStore();
@@ -1361,7 +1386,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#switchJournal(customType: string, data: unknown): void {
 		if (!this.sessionManager.getSessionFile()) throw new Error("Session switching requires a durable native session");
-		this.sessionManager.appendCustomEntry(customType, data);
+		if (!isRecord(data)) throw new Error("Session switching journal requires structural data");
+		this.sessionManager.appendCustomEntry(customType, { ...data, journalRevision: this.sessionManager.getEntries().length });
 		this.sessionManager.flushSync();
 	}
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
@@ -2550,7 +2576,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
-		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		const rawSideStreamFn = config.sideStreamFn ?? streamSimple;
+		this.#sideStreamFn = async (...args) => {
+			await this.#admitUntrackedInference();
+			return rawSideStreamFn(...args);
+		};
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -2988,6 +3018,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			switchSideStreamFn: rawSideStreamFn,
+			onUntrackedInference: () => this.#admitUntrackedInference(),
+			assertInferenceOpen: async () => { await this.taskFamily?.assertOpen(); },
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
@@ -3189,20 +3222,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				compact: async (instructions, signal, switchId) => {
 					if (!this.#switchBoundaryContext) throw new Error("No held inference boundary");
 					const sessionId = this.sessionId;
+					const compactionSelections = new Map<string, { selectionId: string; selection: SessionSwitchSnapshot }>();
 					await this.settleInFlightMessagePersistence();
 					for (const message of this.#switchBoundaryContext.messages) this.#persistSessionMessageIfMissing(message);
 					try {
 						await this.#maintenance.compactAtInferenceBoundary(instructions, signal, (model, message, attemptId) => {
 							const usageEntryId = this.sessionManager.appendModelUsage({
 								purpose: "switch-compaction", api: message.api, provider: model.provider,
-								model: model.id, usage: message.usage, stopReason: message.stopReason,
+								model: model.id, responseId: message.responseId, usage: message.usage, stopReason: message.stopReason,
 								errorMessage: message.errorMessage,
 							}, { sessionId, parentId: this.sessionManager.getLeafId() });
 							this.#switchJournal("session_switch_compaction_request", {
 								version: 1, sessionId, switchId, attemptId, usageEntryId: usageEntryId ?? null,
 								purpose: "switch-compaction", provider: model.provider, model: model.id,
+								...compactionSelections.get(attemptId), providerResponseId: message.responseId ?? null,
 							});
+							const selection = compactionSelections.get(attemptId);
+							if (usageEntryId && selection && message.provider === model.provider && message.model === model.id) {
+								this.#switchJournal("session_request_usage", {
+									version: 1, sessionId, attemptId, usageEntryId, requestId: message.responseId ?? null,
+									...selection, purpose: "compaction", timestamp: Date.now(),
+								});
+							}
 						}, (model, attemptId, usage, status) => {
+							this.#switchRemoteCompactionObserved = true;
 							const cached = usage?.cachedInputTokens;
 							const normalized = usage && cached !== undefined && usage.inputTokens !== undefined && usage.outputTokens !== undefined && usage.totalTokens !== undefined ? {
 								input: Math.max(0, usage.inputTokens - cached), output: usage.outputTokens,
@@ -3220,6 +3263,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								purpose: "switch-compaction", provider: model.provider, model: model.id,
 								status, usage: usage ?? null, usageComplete: normalized !== undefined,
 							});
+						}, async (model, attemptId, effort) => {
+							const snapshot = this.#switching!.snapshot();
+							await this.taskFamily?.request(attemptId);
+							if (sessionId !== this.sessionId || !this.#switching!.isCurrent(snapshot.selectionRevision)) {
+								throw new Error("Selection changed during compaction admission");
+							}
+							const selection = { selectionId: crypto.randomUUID(), selection: { ...snapshot, provider: model.provider, model: model.id, resolvedEffort: effort ?? null } };
+							this.#switchJournal("session_request_selection", {
+								version: 1, sessionId, switchId, attemptId, selectionId: selection.selectionId, selectionRevision: snapshot.selectionRevision, snapshot: selection.selection,
+								purpose: "switch-compaction", provider: model.provider, model: model.id,
+								configuredEffort: selection.selection.configuredEffort, resolvedEffort: selection.selection.resolvedEffort,
+								providerAttestedEffort: null, timestamp: Date.now(),
+							});
+							compactionSelections.set(attemptId, selection);
+							return () => {
+								if (sessionId !== this.sessionId || !this.#switching!.isCurrent(snapshot.selectionRevision)) {
+									throw new Error("Selection changed during compaction admission");
+								}
+							};
 						});
 						this.#switchBoundaryContext.messages = [...this.agent.state.messages];
 						return "completed";
@@ -3243,6 +3305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else this.#switching?.selectionIntent("unknown");
 			};
 			this.agent.inferenceBoundary = async (context, signal) => {
+				await this.taskFamily?.assertOpen();
 				await Promise.allSettled(this.#selectionSettlements);
 				await this.settleInFlightMessagePersistence();
 				this.#switchBoundaryRevision++;
@@ -3257,23 +3320,70 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				this.#switchCaptureRevision = this.#switching!.snapshot().selectionRevision;
 			};
-			this.agent.onRequestAttempt = (attemptId, model, effort) => {
-				const revision = this.#switchCaptureRevision;
+			this.agent.onRequestAttempt = async (attemptId, model, effort) => {
+				const revision = this.#switchCaptureRevision ?? this.#switching!.snapshot().selectionRevision;
 				this.#switchCaptureRevision = undefined;
+				await this.taskFamily?.request(attemptId);
+				this.#switchDispatchRevision = revision;
 				if (revision !== undefined && !this.#switching!.isCurrent(revision)) {
 					throw new Error("Selection changed after the held boundary; inference was not sent");
 				}
 				if (!this.sessionManager.getSessionFile()) return;
 				try {
+					if (this.#requestAttemptIds.has(attemptId)) throw new Error("Duplicate native request attempt");
+					this.#requestAttemptIds.add(attemptId);
+					const snapshot = { ...this.#switching!.snapshot(), provider: model.provider, model: model.id, resolvedEffort: effort ?? null };
+					const selectionId = crypto.randomUUID();
 					this.#switchJournal("session_request_selection", {
-						version: 1, attemptId, snapshot: this.#switching!.snapshot(),
+						version: 1, attemptId, selectionId, selectionRevision: snapshot.selectionRevision, snapshot,
 						provider: model.provider, model: model.id,
-						configuredEffort: this.configuredThinkingLevel() ?? null, resolvedEffort: effort ?? null,
+						configuredEffort: snapshot.configuredEffort, resolvedEffort: snapshot.resolvedEffort,
 						providerAttestedEffort: null, timestamp: Date.now(),
 					});
+					this.#requestSelections.set(attemptId, { sessionId: snapshot.sessionId, selectionId, snapshot, provider: model.provider, model: model.id });
 				} catch {
 					this.#switching!.evidenceUnavailable();
 				}
+			};
+			this.agent.onRequestAdmissionComplete = () => {
+				const revision = this.#switchDispatchRevision;
+				this.#switchDispatchRevision = undefined;
+				if (revision !== undefined && !this.#switching!.isCurrent(revision)) {
+					throw new Error("Selection changed after the held boundary; inference was not sent");
+				}
+			};
+		}
+		if (this.#agentKind !== "main") {
+			this.agent.onSelectionMutation = () => { this.#childSelectionRevision++; };
+			this.agent.onRequestAttempt = async (attemptId, model, effort) => {
+				const revision = this.#childSelectionRevision;
+				await this.taskFamily?.request(attemptId);
+				if (revision !== this.#childSelectionRevision) throw new Error("Child selection changed during request admission");
+				this.#childDispatchRevision = revision;
+				if (this.#requestAttemptIds.has(attemptId)) throw new Error("attempt_replay: native request already captured");
+				this.#requestAttemptIds.add(attemptId);
+				if (!this.sessionManager.getSessionFile()) return;
+				const selectionId = crypto.randomUUID();
+				const snapshot: SessionSwitchSnapshot = {
+					sessionId: this.sessionId, sessionRevision: `${this.#switchEpoch}:${this.sessionId}:${this.#promptGeneration}`,
+					selectionRevision: revision, contextRevision: `${this.#switchEpoch}:${this.#promptGeneration}`,
+					provider: model.provider, model: model.id, configuredEffort: this.configuredThinkingLevel() ?? null,
+					resolvedEffort: effort ?? null, origin: "unknown", contextTokens: Number.NaN,
+					contextWindow: model.contextWindow ?? Number.NaN, contextEstimate: true, receiptId: null,
+				};
+				try {
+					this.#switchJournal("session_request_selection", {
+						version: 1, attemptId, selectionId, selectionRevision: revision, snapshot,
+						provider: model.provider, model: model.id, configuredEffort: snapshot.configuredEffort,
+						resolvedEffort: snapshot.resolvedEffort, providerAttestedEffort: null, timestamp: Date.now(),
+					});
+					this.#requestSelections.set(attemptId, { sessionId: snapshot.sessionId, selectionId, snapshot, provider: model.provider, model: model.id });
+				} catch { /* Ordinary child inference must not depend on local evidence availability. */ }
+			};
+			this.agent.onRequestAdmissionComplete = () => {
+				const revision = this.#childDispatchRevision;
+				this.#childDispatchRevision = undefined;
+				if (revision !== undefined && revision !== this.#childSelectionRevision) throw new Error("Child selection changed during request admission");
 			};
 		}
 		this.addDisposer(
@@ -4581,6 +4691,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
+			const attemptId = (message as AssistantMessage & { nativeRequestAttemptId?: string }).nativeRequestAttemptId;
+			const selection = attemptId ? this.#requestSelections.get(attemptId) : undefined;
+			if (attemptId && selection) {
+				this.#requestSelections.delete(attemptId);
+				if (selection.sessionId === this.sessionId && selection.provider === message.provider && selection.model === message.model) {
+					try {
+						this.#switchJournal("session_request_usage", {
+							version: 1, sessionId: selection.sessionId, attemptId, selectionId: selection.selectionId,
+							selection: selection.snapshot, usageEntryId: entryId, requestId: message.responseId ?? null,
+							purpose: "main", timestamp: Date.now(),
+						});
+					} catch { this.#switching?.evidenceUnavailable(); }
+				} else {
+					this.#switching?.evidenceUnavailable();
+				}
+			}
 		}
 		const key = sessionMessagePersistenceKey(message);
 		if (wasFresh && cache && key) {

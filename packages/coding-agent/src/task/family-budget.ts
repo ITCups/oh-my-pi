@@ -23,6 +23,13 @@ export interface TaskFamilyTurnAdmission extends TaskFamilyAdmission {
 	/** The spawn/earlier request already owns this agent's slot; no second release is owed. */
 	reused: boolean;
 }
+export interface TaskFamilyClosure {
+	version: 1;
+	rootSessionId: string;
+	sessionIds: string[];
+	requests: { attemptId: string; sessionId: string }[];
+}
+
 
 /** All operations execute on the root's owner, including when called from another worker. */
 export interface TaskFamilyContext {
@@ -30,6 +37,11 @@ export interface TaskFamilyContext {
 	readonly sessionId: string;
 	readonly depth: number;
 	readonly budget: { maxInflight: 4; maxDepth: 2 } | undefined;
+	/** Register a native inference attempt before provider dispatch. */
+	request(attemptId: string): Promise<void>;
+	/** Fence inference lanes not represented by native request captures. */
+	untrackedRequest(): Promise<void>;
+	assertOpen(): Promise<void>;
 	acquire(attemptId: string, owner: ThreadId, agent: string, benefit?: TaskNestedBenefit): Promise<TaskFamilyAdmission>;
 	attach(attemptId: string, sessionId: string, owner: ThreadId): Promise<TaskFamilyContext>;
 	revive(sessionId: string, owner: ThreadId): Promise<TaskFamilyContext>;
@@ -69,6 +81,7 @@ interface Attempt {
 
 /** Main-thread registry is only for worker-exit notification; each root owns its admission state. */
 const owners = new Set<FamilyAuthority>();
+const rootAuthorities = new WeakMap<TaskFamilyContext, FamilyAuthority>();
 
 export function nestedBenefitDenial(benefit: TaskNestedBenefit | undefined): string | undefined {
 	if (!benefit || (benefit.comparator !== "inline" && benefit.comparator !== "root_delegation")) {
@@ -90,9 +103,11 @@ export function nestedBenefitDenial(benefit: TaskNestedBenefit | undefined): str
 class FamilyAuthority {
 	readonly #nodes = new Map<string, FamilyNode>();
 	readonly #attempts = new Map<string, Attempt>();
+	readonly #requests = new Map<string, string>();
 	readonly #exitedWorkers = new Set<ThreadId>();
 	#inflight = 0;
 	#closed = false;
+	#untracked = false;
 	constructor(
 		readonly rootSessionId: string,
 		readonly emit: ((event: TaskFamilyEvent) => Promise<void>) | undefined,
@@ -100,6 +115,20 @@ class FamilyAuthority {
 	) {
 		this.#nodes.set(rootSessionId, { depth: 0, owner: "main", closed: false, generation: 0 });
 	}
+	seal(): TaskFamilyClosure {
+		if (this.#closed || this.#untracked || this.#inflight !== 0 || this.#exitedWorkers.size !== 0 ||
+			[...this.#attempts.values()].some(attempt => attempt.sessionId && !attempt.settled)) {
+			throw new Error("family_not_settled: family closure cannot be established");
+		}
+		this.#closed = true;
+		return {
+			version: 1,
+			rootSessionId: this.rootSessionId,
+			sessionIds: [...this.#nodes.keys()],
+			requests: [...this.#requests].map(([attemptId, sessionId]) => ({ attemptId, sessionId })),
+		};
+	}
+
 
 	context(sessionId: string): TaskFamilyContext {
 		const node = this.#nodes.get(sessionId);
@@ -113,6 +142,21 @@ class FamilyAuthority {
 			sessionId,
 			depth: node.depth,
 			budget: this.enabled ? { maxInflight: 4, maxDepth: 2 } : undefined,
+			request: async attemptId => {
+				current();
+				if (this.#closed || node.closed) throw new Error("lineage_unavailable: family is closed");
+				if (this.#requests.has(attemptId)) throw new Error("attempt_replay: native request already registered");
+				this.#requests.set(attemptId, sessionId);
+			},
+			untrackedRequest: async () => {
+				current();
+				if (this.#closed || node.closed) throw new Error("lineage_unavailable: family is closed");
+				this.#untracked = true;
+			},
+			assertOpen: async () => {
+				current();
+				if (this.#closed || node.closed) throw new Error("lineage_unavailable: family is closed");
+			},
 			acquire: async (attemptId, owner, agent, benefit) => { current(); return this.acquire(sessionId, attemptId, owner, agent, benefit); },
 			attach: async (attemptId, childSessionId, owner) => { current(); return this.attach(sessionId, attemptId, childSessionId, owner); },
 			revive: async (childSessionId, owner) => { current(); return this.revive(sessionId, childSessionId, owner); },
@@ -133,7 +177,7 @@ class FamilyAuthority {
 			},
 			childSettled: async (attemptId, id, status, reason) => {
 				const attempt = this.ownedAttempt(sessionId, attemptId);
-				if (attempt.terminal) return;
+				if (attempt.settled) return;
 				attempt.settled = { id, status, reason };
 				if (this.#exitedWorkers.has(attempt.callerOwner)) await this.finish(attempt, status, reason);
 			},
@@ -256,6 +300,8 @@ class FamilyAuthority {
 	}
 
 	async workerExited(owner: ThreadId): Promise<void> {
+		if (![...this.#nodes.values()].some(node => node.owner === owner) &&
+			![...this.#attempts.values()].some(attempt => attempt.owner === owner || attempt.callerOwner === owner)) return;
 		this.#exitedWorkers.add(owner);
 		for (const node of this.#nodes.values()) if (node.owner === owner) node.closed = true;
 		await Promise.all([...this.#attempts.values()].filter(attempt =>
@@ -279,7 +325,16 @@ export function createTaskFamily(
 	if (!isMainThread()) throw new Error("lineage_unavailable: task family authorities must be created on the main thread");
 	const authority = new FamilyAuthority(rootSessionId, emit, enabled);
 	owners.add(authority);
-	return authority.context(rootSessionId);
+	const context = authority.context(rootSessionId);
+	rootAuthorities.set(context, authority);
+	return context;
+}
+
+/** Only the local native root context can seal; worker RPC proxies have no authority. */
+export function sealTaskFamily(family: TaskFamilyContext): TaskFamilyClosure {
+	const authority = rootAuthorities.get(family);
+	if (!authority) throw new Error("lineage_unavailable: local root family authority required");
+	return authority.seal();
 }
 
 /** Called by the existing worker lifecycle service, not by an extension-local counter. */
