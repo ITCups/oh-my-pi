@@ -12,6 +12,7 @@ import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/ext
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -20,7 +21,7 @@ import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { activateTodoTool, createAssistantMessage } from "./helpers/agent-session-setup";
-import { flush as flushEventLoop, until } from "./helpers/fake-clock";
+import { drive, flush as flushEventLoop, until } from "./helpers/fake-clock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 import {
@@ -42,6 +43,8 @@ import {
 	cfgRetryMaxDelayMs,
 	cfgRetryMaxRetries,
 	cfgRetryModelFallback,
+	cfgRetryTransportRecoveryWindowMs,
+	cfgRetryUsageAwareFallback,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 const runtimeSignalStoreKey = "__ompRuntimeSignals";
@@ -189,6 +192,34 @@ describe("AgentSession auto-compaction queue resume", () => {
 			modelRegistry,
 			extensionRunner,
 		});
+	});
+
+	it("does not dispatch a connection retry whose window expires during usage preflight", async () => {
+		cfgRetryTransportRecoveryWindowMs.override(session.settings, 300_000);
+		cfgRetryUsageAwareFallback.override(session.settings, true);
+		cfgRetryEnabled.override(session.settings, true);
+		cfgRetryModelFallback.override(session.settings, false);
+		mockSchedulerWaitWithClock();
+		let retryAnnounced = false;
+		let finalError: string | undefined;
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryAnnounced = true;
+			if (event.type === "auto_retry_end") finalError = event.finalError;
+		});
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(async () => {
+			if (retryAnnounced) vi.advanceTimersByTime(300_001);
+			return false;
+		});
+		const mock = createMockModel({
+			responses: [
+				{ throw: new Error("EPROTO: The TLS handshake failed. Does the server speak TLS on this port?") },
+				{ content: ["This request must not be sent after the deadline"] },
+			],
+		});
+		session.agent.streamFn = mock.stream;
+		await drive(session.prompt("Exercise connection recovery deadline"));
+		expect(mock.calls).toHaveLength(1);
+		expect(finalError).toContain("Connection recovery exhausted");
 	});
 
 	afterEach(async () => {

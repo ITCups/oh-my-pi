@@ -1,0 +1,70 @@
+{
+  "date": "2026-11-25",
+  "baseline": "35ca6e343db639ba8ce410fea875f80b31117381",
+  "branch": "itcups/transport-recovery",
+  "scope": "source implementation; no runtime or persistent-settings activation",
+  "capability": "transport-recovery-v1",
+  "checks": {
+    "focused_native": {
+      "command": "bun test packages/ai/test/error-connection-recovery.test.ts packages/ai/test/error-transient-status-boundary.test.ts packages/coding-agent/test/turn-recovery-replay-unsafe.test.ts packages/coding-agent/test/agent-session-retry-recovery.test.ts",
+      "passed": 142,
+      "failed": 0,
+      "assertions": 555
+    },
+    "post_preflight_deadline": {
+      "command": "bun test packages/coding-agent/test/agent-session-auto-compaction-queue.test.ts --test-name-pattern 'window expires during usage preflight'",
+      "passed": 1,
+      "failed": 0,
+      "observed_requests": 1,
+      "outcome": "No second model request when the recovery window expires during asynchronous usage preflight"
+    },
+    "real_adapter_print_smoke": {
+      "adapter": "openai-responses",
+      "transport": "Injected fetch rejection/SSE fixture; no external host",
+      "fetch_attempts": 19,
+      "native_retry_starts": 3,
+      "model_switches": 0,
+      "recovery": "Recovered through the same provider adapter.",
+      "cancellation": "No further request after cancellation at the native retry announcement",
+      "visible_progress": "Retrying (attempt 2, 16s elapsed, 285s recovery left)",
+      "temporary_script_removed": true
+    },
+    "capability_cli": {
+      "command": "bun packages/coding-agent/src/cli.ts --capabilities",
+      "capabilities": ["completion-validation-native-v1", "transport-recovery-v1"]
+    },
+    "changed_path_lint": {
+      "exit_code": 0,
+      "warning": "Existing no-useless-spread warning in agent-session.ts:6452"
+    },
+    "package_typechecks": {
+      "commands": ["bun check --no-script -p packages/coding-agent/tsconfig.json", "bun check --no-script -p packages/ai/tsconfig.json"],
+      "result": "failed",
+      "reported_errors": [
+        "packages/agent/src/agent-loop.ts:1283 TS2554",
+        "packages/ai/src/providers/openai-codex-responses.ts:1345 TS2345",
+        "packages/ai/src/providers/openai-codex-responses.ts:1906 TS2345",
+        "packages/coding-agent/src/session/agent-session.ts:11562 TS2367",
+        "packages/coding-agent/src/session/agent-session.ts:11567 TS2367"
+      ],
+      "limit": "These diagnostics are outside the retry edits; no clean full-package typecheck is claimed. Baseline typechecks were not rerun."
+    }
+  },
+  "independent_review": {
+    "native_findings": 5,
+    "status": "Main repaired all identified boundaries. Four findings closed on independent recheck; final cancellation repair established with a deterministic failing-then-passing deferred-end regression and the focused native suite.",
+    "installer_findings": 3,
+    "installer_status": "All closed on independent recheck; four focused installer tests passed in AI-Agents.",
+    "requested_routes": ["openai-codex/gpt-6.1-terra:medium", "openai-codex/gpt-6.1-terra:low"],
+    "observed_native_child_usage": null
+  },
+  "completion_gate": {
+    "result": "registration blocked",
+    "error": "Task input is not a file",
+    "diagnosis": "Installed worktreeIdentity includes ignored nested Git worktree directory entries in the inputs passed to file-only snapshotInputs. No guard bypass or validator patch was performed.",
+    "receipt": null
+  },
+  "external_model_requests": 0,
+  "deployed": false,
+  "settings_changed": false
+}

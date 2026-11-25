@@ -113,6 +113,8 @@ export const eventDefs = {
 		delayMs: "number.integer",
 		errorMessage: "string",
 		"errorId?": "number.integer",
+		"recoveryElapsedMs?": "number.integer",
+		"recoveryRemainingMs?": "number.integer",
 	},
 	AutoRetryEndEvent: {
 		type: "'auto_retry_end'",

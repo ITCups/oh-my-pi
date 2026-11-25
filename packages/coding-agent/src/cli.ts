@@ -469,13 +469,20 @@ export async function runCli(argv: string[]): Promise<void> {
 	if (argv.length === 1 && argv[0] === "--capabilities") {
 		// Runtime-selected capability introspection avoids loading session modules on ordinary startup.
 		const [{ ExtensionRunner }, { AgentSession }] = await Promise.all([
-			import("./extensibility/extensions/runner"), import("./session/agent-session"),
+			import("./extensibility/extensions/runner"),
+			import("./session/agent-session"),
 		]);
-		const native = typeof ExtensionRunner.prototype.checkCompletionValidation === "function" &&
+		const native =
+			typeof ExtensionRunner.prototype.checkCompletionValidation === "function" &&
 			typeof ExtensionRunner.prototype.dispatchCompletionValidator === "function" &&
 			typeof AgentSession.prototype.completionValidationContract === "function" &&
 			AgentSession.prototype.completionValidationContract() === "completion-validation-native-v1";
-		process.stdout.write(JSON.stringify({schema: 1, capabilities: native ? ["completion-validation-native-v1"] : []}) + "\n");
+		process.stdout.write(
+			JSON.stringify({
+				schema: 1,
+				capabilities: [...(native ? ["completion-validation-native-v1"] : []), "transport-recovery-v1"],
+			}) + "\n",
+		);
 		return;
 	}
 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,

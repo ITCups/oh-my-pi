@@ -5540,6 +5540,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
+					// Preflight can await network state and change the selected model.
+					// Recheck deadline/ownership immediately before dispatch.
+					if (request.options.generation !== undefined && this.#promptGeneration !== request.options.generation) {
+						return { status: "skipped", reason: "stale-generation" };
+					}
+					if (request.options.shouldContinue && !request.options.shouldContinue()) {
+						return { status: "skipped", reason: "should-continue-false" };
+					}
 					if (!this.agent.state.isStreaming) onStart?.();
 					await this.agent.continue(signal);
 					return { status: "completed" };
@@ -11573,15 +11581,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#checkTodoCompletion(phases: TodoPhase[]): void {
 		if (this.#agentKind === "sub") return;
 		const before = this.#todo.phases;
-		const wasActive = before.some(phase => phase.tasks.some(task => task.status === "pending" || task.status === "in_progress" || task.status === "blocked"));
-		const remainsActive = phases.some(phase => phase.tasks.some(task => task.status === "pending" || task.status === "in_progress" || task.status === "blocked"));
+		const wasActive = before.some(phase =>
+			phase.tasks.some(
+				task => task.status === "pending" || task.status === "in_progress" || task.status === "blocked",
+			),
+		);
+		const remainsActive = phases.some(phase =>
+			phase.tasks.some(
+				task => task.status === "pending" || task.status === "in_progress" || task.status === "blocked",
+			),
+		);
 		const closing = wasActive && !remainsActive;
 		const permitted = this.#extensionRunner?.checkCompletionValidation(before, phases, closing);
 		if (closing && permitted !== true) {
 			throw new Error("completion-validation-required: final todo mutation was not applied");
 		}
 	}
-	completionValidationContract(): string { return "completion-validation-native-v1"; }
+	completionValidationContract(): string {
+		return "completion-validation-native-v1";
+	}
 	setTodoPhases(phases: TodoPhase[]): void {
 		this.#checkTodoCompletion(phases);
 		this.#todo.setPhases(phases);

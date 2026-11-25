@@ -395,7 +395,18 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/** Changes only when a new saga begins, not when agent_end releases its wait promise. */
+	#retrySagaEpoch = 0;
 	#genericAbortStreak = 0;
+	#transportRecovery:
+		| {
+				startedAt: number;
+				deadline: number;
+				generation: number;
+				model: Model;
+				thinking: ThinkingLevel | undefined;
+		  }
+		| undefined;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
 	 * bound below. Cleared in `resolveRetry()`, which every end of a saga goes through (an answer,
@@ -553,6 +564,7 @@ export class TurnRecovery {
 
 	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
 	resetForNewPrompt(): void {
+		this.#transportRecovery = undefined;
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
@@ -898,6 +910,7 @@ export class TurnRecovery {
 
 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
 	resolveRetry(): void {
+		this.#transportRecovery = undefined;
 		this.#refusalWalkTried.clear();
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
@@ -922,20 +935,28 @@ export class TurnRecovery {
 		record: { terminalTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
 	): Promise<void> {
 		let retryErrors: RetryErrorUpdate[] | undefined;
+		const saga = this.#retrySagaEpoch;
 		try {
 			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
-			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			if (record.retryErrors && this.#retrySagaEpoch === saga)
+				retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
 		} finally {
-			try {
-				await this.#host.emitSessionEvent({
-					type: "auto_retry_end",
-					...end,
-					...(retryErrors ? { retryErrors } : {}),
-				});
-			} finally {
-				this.#clearPendingRetryErrors();
-				this.#retryAttempt = 0;
-				this.resolveRetry();
+			if (this.#retrySagaEpoch === saga) {
+				try {
+					await this.#host.emitSessionEvent({
+						type: "auto_retry_end",
+						...end,
+						...(retryErrors ? { retryErrors } : {}),
+					});
+				} finally {
+					// Successful recovery promises include end-event delivery. Fence the
+					// cleanup so a subscriber cannot hand us a newer saga to close.
+					if (this.#retrySagaEpoch === saga) {
+						this.#clearPendingRetryErrors();
+						this.#retryAttempt = 0;
+						this.resolveRetry();
+					}
+				}
 			}
 		}
 	}
@@ -995,8 +1016,10 @@ export class TurnRecovery {
 		message: AssistantMessage,
 		id: number,
 		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number },
+		stillCurrent?: () => boolean,
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
+		if (stillCurrent && !stillCurrent()) return;
 		const persistenceKey = sessionMessagePersistenceKey(message);
 		if (!persistenceKey) return;
 		const branch = this.#host.sessionManager.getBranchView();
@@ -2480,6 +2503,9 @@ export class TurnRecovery {
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
+		if (AIError.classifyNetworkCause(message.errorMessage)?.kind === "tls") return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
@@ -2509,6 +2535,7 @@ export class TurnRecovery {
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (AIError.classifyNetworkCause(message.errorMessage)?.kind === "tls") return false;
 		const model = this.#host.model();
 		if (!model) return false;
 		const immutableAnthropicThinkingError =
@@ -2681,6 +2708,34 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
+		const model = this.#host.model();
+		const transportFailure =
+			retrySettings.transportRecoveryWindowMs > 0 &&
+			model !== undefined &&
+			message.stopReason === "error" &&
+			message.errorStatus === undefined &&
+			!message.content.some(block => block.type !== "thinking") &&
+			AIError.isTransientConnectionError(message.errorMessage) &&
+			this.isRetryableError(message);
+		const previousTransport = this.#transportRecovery;
+		if (!transportFailure) {
+			this.#transportRecovery = undefined;
+		} else if (
+			!previousTransport ||
+			previousTransport.generation !== generation ||
+			previousTransport.model !== model ||
+			previousTransport.thinking !== this.#host.thinkingLevel()
+		) {
+			const startedAt = performance.now();
+			this.#transportRecovery = {
+				startedAt,
+				deadline: startedAt + retrySettings.transportRecoveryWindowMs,
+				generation,
+				model,
+				thinking: this.#host.thinkingLevel(),
+			};
+		}
+		const transport = this.#transportRecovery;
 		if (this.#retryAttempt === 0) this.#genericAbortStreak = 0;
 		this.#retryAttempt++;
 		this.#genericAbortStreak =
@@ -2693,6 +2748,7 @@ export class TurnRecovery {
 		if (!this.#retryPromise) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			this.#retryPromise = promise;
+			this.#retrySagaEpoch++;
 			this.#retryResolve = resolve;
 		}
 
@@ -2706,7 +2762,8 @@ export class TurnRecovery {
 			? Math.min(retrySettings.maxRetries, 1)
 			: retrySettings.maxRetries;
 		const retryBudgetExhausted =
-			this.#retryAttempt > maxRetries || this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
+			(transport ? performance.now() >= transport.deadline : this.#retryAttempt > maxRetries) ||
+			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
 
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
@@ -3018,6 +3075,7 @@ export class TurnRecovery {
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
 			if (
 				allowModelFallback &&
+				!transport &&
 				retrySettings.modelFallback &&
 				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
 				!staleUsageLimit &&
@@ -3071,7 +3129,14 @@ export class TurnRecovery {
 			// of the role-fallback setting: it's intrinsic to the Fast contract (speed
 			// best-effort, degrade to Standard on failure) and triggers on hard router
 			// errors the generic retry classifier would otherwise reject.
-			if (!switchedModel && allowModelFallback && options?.fireworksFastFallback) {
+			if (
+				!transport &&
+				!switchedModel &&
+				allowModelFallback &&
+				options?.fireworksFastFallback &&
+				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
+				AIError.classifyNetworkCause(message.errorMessage)?.kind !== "tls"
+			) {
 				switchedModel = await this.#tryFireworksFastFallback(currentSelector);
 			}
 			if (switchedModel) {
@@ -3090,6 +3155,7 @@ export class TurnRecovery {
 		} else if (retryBudgetExhausted) {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
+				if (transport) return this.#endTransportRecovery(message, errorMessage);
 				message.errorMessage = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${errorMessage}`;
 				await this.#closeRetrySaga(
 					{ success: false, attempt, finalError: errorMessage },
@@ -3145,6 +3211,16 @@ export class TurnRecovery {
 			return false;
 		}
 
+		if (transport) {
+			const remainingMs = transport.deadline - performance.now();
+			if (remainingMs <= 0) return this.#endTransportRecovery(message, errorMessage);
+			delayMs = Math.min(
+				Math.max(1, delayMs),
+				15_000,
+				retrySettings.maxDelayMs > 0 ? retrySettings.maxDelayMs : 15_000,
+				remainingMs,
+			);
+		}
 		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
 		if (exceedsDelayCap(delayMs) && !switchedCredential && !switchedModel) {
 			const attempt = this.#retryAttempt;
@@ -3164,18 +3240,37 @@ export class TurnRecovery {
 			return false;
 		}
 
-		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
+		await this.#recordPendingRetryError(
+			message,
+			id,
+			{ switchedCredential, switchedModel, delayMs },
+			transport ? () => this.#transportRecovery === transport : undefined,
+		);
+		if (transport && this.#transportRecovery !== transport) {
+			return !this.#transportRecovery && !this.#retryPromise ? this.#endCancelledRetry() : false;
+		}
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
 
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
 			attempt: this.#retryAttempt,
-			maxAttempts: maxRetries,
-			delayMs,
+			maxAttempts: transport ? 0 : maxRetries,
+			delayMs: Math.ceil(delayMs),
 			errorMessage,
 			errorId: message.errorId,
+			...(transport
+				? {
+						recoveryElapsedMs: Math.max(0, Math.floor(performance.now() - transport.startedAt)),
+						recoveryRemainingMs: Math.max(0, Math.ceil(transport.deadline - performance.now())),
+					}
+				: {}),
 		});
+		if (transport && this.#transportRecovery !== transport) {
+			// Direct abort during event delivery has no wait controller yet.
+			// Never close a newer episode that took ownership while we awaited it.
+			return !this.#transportRecovery && !this.#retryPromise ? this.#endCancelledRetry() : false;
+		}
 		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
 			return this.#endCancelledRetry();
 		}
@@ -3213,6 +3308,18 @@ export class TurnRecovery {
 		if (this.#retryAbortController === retryAbortController) {
 			this.#retryAbortController = undefined;
 		}
+		if (transport) {
+			if (this.#transportRecovery !== transport) return false;
+			if (
+				this.#host.abortInProgress() ||
+				this.#host.isDisposed() ||
+				this.#host.promptGeneration() !== generation ||
+				this.#host.model() !== transport.model ||
+				this.#host.thinkingLevel() !== transport.thinking
+			)
+				return this.#endCancelledRetry();
+			if (performance.now() >= transport.deadline) return this.#endTransportRecovery(message, errorMessage);
+		}
 
 		// The identity-keyed removal above can miss when a context rebuild
 		// recreated the failed turn's message object between settle and retry
@@ -3235,7 +3342,28 @@ export class TurnRecovery {
 			source: "automatic-retry",
 			delayMs: 1,
 			generation,
-			shouldContinue: () => this.#retryAttempt > 0,
+			shouldContinue: () => {
+				if (this.#retryAttempt <= 0) return false;
+				if (!transport) return true;
+				if (this.#transportRecovery !== transport) return false;
+				if (
+					this.#host.abortInProgress() ||
+					this.#host.isDisposed() ||
+					this.#host.promptGeneration() !== generation ||
+					this.#host.model() !== transport.model ||
+					this.#host.thinkingLevel() !== transport.thinking
+				) {
+					void this.#endCancelledRetry();
+					return false;
+				}
+				if (performance.now() >= transport.deadline) {
+					void this.#endTransportRecovery(message, errorMessage).catch(error =>
+						logger.error("Closing expired connection recovery failed", { error: String(error) }),
+					);
+					return false;
+				}
+				return true;
+			},
 			onError: error =>
 				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
 					logger.error("Closing a retry saga after a failed local continuation threw", {
@@ -3247,19 +3375,30 @@ export class TurnRecovery {
 		return true;
 	}
 
+	async #endTransportRecovery(message: AssistantMessage, originalError: string): Promise<false> {
+		const elapsedMs = Math.max(0, performance.now() - (this.#transportRecovery?.startedAt ?? performance.now()));
+		const finalError = `Connection recovery exhausted after ${Math.ceil(elapsedMs / 1000)}s; selected model unchanged. Check the VPN/proxy and retry. Original error: ${originalError}`;
+		message.errorMessage = finalError;
+		await this.#closeRetrySaga(
+			{ success: false, attempt: Math.max(0, this.#retryAttempt - 1), finalError },
+			{ terminalTurn: message, retryErrors: { status: "superseded" } },
+		);
+		return false;
+	}
+
 	/** Closes a retry saga whose credential wait or backoff sleep was aborted. */
 	async #endCancelledRetry(): Promise<false> {
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
+		this.#clearPendingRetryErrors();
+		this.resolveRetry();
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_end",
 			success: false,
 			attempt,
 			finalError: "Retry cancelled",
 		});
-		this.#clearPendingRetryErrors();
-		this.resolveRetry();
 		return false;
 	}
 
@@ -3356,6 +3495,12 @@ export class TurnRecovery {
 	 * Cancel in-progress retry.
 	 */
 	abortRetry(): void {
+		// Cancellation during persistence/event delivery has no sleep catch to reset
+		// the saga. Release its budget now so a new prompt cannot inherit it.
+		if (this.#transportRecovery && !this.#retryAbortController) {
+			this.#retryAttempt = 0;
+			this.#clearPendingRetryErrors();
+		}
 		this.#retryAbortController?.abort();
 		// Note: _retryAttempt is reset in the catch block of _autoRetry
 		this.resolveRetry();

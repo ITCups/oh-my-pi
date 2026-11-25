@@ -10,6 +10,7 @@ import {
 	status,
 	TRANSIENT_TRANSPORT_PATTERN,
 } from "./flags";
+import { classifyNetworkCause, isTransientConnectionError } from "./network-cause";
 
 /**
  * Whether a numeric HTTP status is in the canonical transient/retryable set:
@@ -49,6 +50,7 @@ function isTransientTransportMessage(message: string): boolean {
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
+	if (classifyNetworkCause(error)?.kind === "tls") return false;
 	if (isUsageLimit(error)) return false;
 	const verdict = getShouldRetryFromHeaders(getHeadersFromError(error));
 	if (verdict !== undefined) return verdict;
@@ -62,6 +64,7 @@ export function isProviderRetryableError(error: unknown): boolean {
 	if (
 		isUnexpectedSocketCloseMessage(msg) ||
 		isTransientTransportMessage(msg) ||
+		isTransientConnectionError(error) ||
 		TRANSIENT_TRANSPORT_PATTERN.test(msg) ||
 		CODEX_HTTP_BODY_READ_ERROR_PATTERN.test(msg) ||
 		PROVIDER_TRANSIENT_EXTRA_PATTERN.test(msg) ||

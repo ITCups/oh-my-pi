@@ -6,6 +6,10 @@
 
 - Report distinct Codex transport-attempt identities and retry relationships without changing token counters.
 
+### Fixed
+
+- Retry transient Bun TLS handshake failures without retrying certificate verification errors hidden by connection wrappers.
+
 ## [18.19.0] - 2026-11-12
 
 ### Added
