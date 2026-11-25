@@ -240,6 +240,8 @@ export interface SessionStorage {
 	 * another process writes a session.
 	 */
 	claimSession?(sessionId: string, sessionPath: string): (() => void) | null;
+	/** Exact native host ownership: unavailable OS leases must fail closed. */
+	claimExclusiveSession?(sessionId: string, sessionPath: string): (() => void) | null;
 	/**
 	 * Atomically delete a session and its artifacts only when `shouldDelete`
 	 * accepts the current session content. Optional because backends without a
@@ -1353,6 +1355,14 @@ export class FileSessionStorage implements SessionStorage {
 	 * owned, so it never moves a session off its file.
 	 */
 	claimSession(sessionId: string, sessionPath: string): (() => void) | null {
+		return this.#claimSession(sessionId, sessionPath, false);
+	}
+
+	claimExclusiveSession(sessionId: string, sessionPath: string): (() => void) | null {
+		return this.#claimSession(sessionId, sessionPath, true);
+	}
+
+	#claimSession(sessionId: string, sessionPath: string, failClosed: boolean): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
 		let held = sessionLeases.get(sessionId);
@@ -1362,7 +1372,7 @@ export class FileSessionStorage implements SessionStorage {
 				lease = tryAcquireSessionLease(sessionId);
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
-				return () => {};
+				return failClosed ? null : () => {};
 			}
 			if (!lease) return null;
 			held = { lease, holders: 0 };

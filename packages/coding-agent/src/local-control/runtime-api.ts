@@ -48,7 +48,10 @@ export function recordNativeActivity(): void {
 
 export function assertNativePromptAdmission(session: unknown): void {
   if (session === hostSession && stopRequested) throw new Error("Persistent native host is stopping");
-  if (session === hostSession) recordNativeActivity();
+  if (session === hostSession) {
+    if (process.env.ATLAS_HOST_ROOT) hostSession.sessionManager.requireExclusiveOwnership?.();
+    recordNativeActivity();
+  }
 }
 
 export function nativeIdleState() { return {...idleState}; }
@@ -116,28 +119,51 @@ export function requestNativeIdleStop(binding: HostBinding, epoch: number): bool
   if (stopRequested || current?.binding.generation !== binding.generation ||
       current.binding.sessionId !== binding.sessionId || current.binding.machine !== binding.machine ||
       idleEpoch !== epoch || !idleAdmission?.() || idleEpoch !== epoch) return false;
-  requestNativeStop(binding);
+  if (attachments instanceof WindowsAttachments) {
+    if (!attachments.stopIfIdle(binding)) {
+      recordNativeActivity();
+      return false;
+    }
+    stopRequested = true;
+    current.cancelPending();
+  } else {
+    requestNativeStop(binding);
+  }
   return true;
 }
 
 /** Native SDK transition hook, restricted to the owning interactive session. */
 export function fenceNativeSessionTransition(session: unknown): (() => void) | undefined {
-  if (session !== hostSession) return undefined;
+  if (!hostSession || session !== hostSession) return undefined;
   assertNativePromptAdmission(session);
+  const releaseHistory = hostSession.sessionManager.retainExclusiveOwnership?.();
   const root = process.env.ATLAS_HOST_ROOT;
-  if (root && !transitionDepth) fs.writeFileSync(path.join(root, "transition.json"), JSON.stringify({binding: current?.binding}) + "\n", {mode: 0o600, flag: "wx"});
-  try { attachments?.suspend(); }
-  catch (error) {
-    if (root && !transitionDepth) fs.unlinkSync(path.join(root, "transition.json"));
+  let createdMarker = false;
+  try {
+    if (root && !transitionDepth) {
+      fs.writeFileSync(path.join(root, "transition.json"), JSON.stringify({binding: current?.binding}) + "\n", {mode: 0o600, flag: "wx"});
+      createdMarker = true;
+    }
+    attachments?.suspend();
+  } catch (error) {
+    try {
+      if (createdMarker) fs.unlinkSync(path.join(root!, "transition.json"));
+    } finally {
+      releaseHistory?.();
+    }
     throw error;
   }
   transitionDepth++;
   return () => {
-    transitionDepth--;
-    attachments?.release();
-    if (root && !transitionDepth) {
-      try { fs.unlinkSync(path.join(root, "transition.json")); }
-      catch { logger.error("native-control transition marker cleanup failed; force-stop remains unavailable"); }
+    try {
+      transitionDepth--;
+      attachments?.release();
+      if (root && !transitionDepth) {
+        try { fs.unlinkSync(path.join(root, "transition.json")); }
+        catch { logger.error("native-control transition marker cleanup failed; force-stop remains unavailable"); }
+      }
+    } finally {
+      releaseHistory?.();
     }
   };
 }
@@ -148,13 +174,21 @@ export function nativeAttachmentState() {
 
 /** Minimal public AgentSession boundary, supplied by the owning TUI controller. */
 export interface NativePromptSession {
-  sessionManager: {getSessionId(): string};
+  sessionManager: {
+    getSessionId(): string;
+    requireExclusiveOwnership?(): void;
+    retainExclusiveOwnership?(): (() => void) | undefined;
+  };
   nativeIdleEvidence?(): "idle" | "busy" | "unknown";
   asyncJobManager?: {onJobSettled(listener: () => void): () => void};
   prompt(text: string, options: {streamingBehavior: "followUp"; expandPromptTemplates: false; runCommands: false; throwOnDrop: true; onPromptAdmitted(): void}): Promise<boolean>;
 }
 
 export function bindNativeControlSession(session: NativePromptSession, stop: () => Promise<void>): void {
+  if (process.env.ATLAS_HOST_ROOT) {
+    if (!session.sessionManager.requireExclusiveOwnership || !session.sessionManager.retainExclusiveOwnership) throw new Error("Native history ownership API required");
+    session.sessionManager.requireExclusiveOwnership();
+  }
   hostSession = session;
   stopHost = stop;
   activityUnsubscribe?.();

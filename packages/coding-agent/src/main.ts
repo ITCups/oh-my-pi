@@ -130,6 +130,7 @@ import {
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { forkIfMovedAway } from "./session/session-transfer";
+import { withNativeHistoryOwnership } from "./local-control/native-history";
 import { shouldShowStartupSplash } from "./startup-splash";
 import {
 	discoverSystemPromptOverride,
@@ -1274,9 +1275,15 @@ export async function createSessionManager(
 	askToMoveSession: SessionPrompt = promptMoveSession,
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
+		exclusiveOwnership?: boolean;
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
+	if (options.exclusiveOwnership) {
+		return withNativeHistoryOwnership(() => createSessionManager(
+			parsed, cwd, activeSettings, askToMoveSession, { ...options, exclusiveOwnership: false },
+		));
+	}
 	if (parsed.fork) {
 		if (parsed.noSession) {
 			throw new SessionResolutionError("--fork requires session persistence");
@@ -2216,6 +2223,7 @@ export async function runRootCommand(
 					promptMoveSession,
 					{
 						nativeFlagOwnership: "preliminary",
+						exclusiveOwnership: isInteractive && !!process.env.ATLAS_HOST_ROOT,
 						onSessionContinuation: continuation => resumedContinuations.push(continuation),
 					},
 				);
@@ -2225,6 +2233,9 @@ export async function runRootCommand(
 				exitForSessionResolutionError(error);
 			}
 			throw error;
+		}
+		if (isInteractive && process.env.ATLAS_HOST_ROOT && parsedArgs.resume !== true) {
+			sessionManager?.requireExclusiveOwnership();
 		}
 		// Only createSessionManager's implicit auto-resume promotes continue here.
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
@@ -2317,11 +2328,14 @@ export async function runRootCommand(
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
 			try {
-				sessionManager = await forkIfMovedAway(
-					(await SessionManager.isFromRemovedWorktree(chosen, cwd, parsedArgs.sessionDir))
-						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
-					parsedArgs.sessionDir,
+				sessionManager = await withNativeHistoryOwnership(
+					async () => forkIfMovedAway(
+						(await SessionManager.isFromRemovedWorktree(chosen, cwd, parsedArgs.sessionDir))
+							? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
+							: await SessionManager.open(chosen.path),
+						parsedArgs.sessionDir,
+					),
+					isInteractive && !!process.env.ATLAS_HOST_ROOT,
 				);
 			} catch (error: unknown) {
 				if (error instanceof SessionResolutionError) exitForSessionResolutionError(error);

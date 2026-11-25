@@ -678,6 +678,10 @@ export async function markSessionMoved(sessionFile: string, label: string): Prom
 export async function forkIfMovedAway(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
 	const marker = lastSessionTransfer(manager.getEntries());
 	if (marker?.kind !== "departed") return manager;
+	if (manager.exclusiveOwnershipRequired) {
+		await manager.close();
+		throw new SessionTransferError("Native history moved away; automatic fork fallback is forbidden");
+	}
 	const source = manager.getSessionFile();
 	if (!source) return manager;
 	const cwd = manager.getCwd();

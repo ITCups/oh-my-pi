@@ -9,6 +9,7 @@ import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	lastSessionTransfer,
 	markSessionMoved,
@@ -52,6 +53,38 @@ describe("resuming a session that moved away", () => {
 		await markSessionMoved(file, "cloud");
 		return { file, id };
 	}
+
+	it("native resume refuses the stale moved copy instead of implicitly forking", async () => {
+		const { file, id } = await movedSession();
+		const original = await Bun.file(file).text();
+		const before = fs.readdirSync(path.dirname(file)).filter(name => name.endsWith(".jsonl")).sort();
+		await expect(createSessionManager(
+			parseArgs(["--resume", file]), cwd, Settings.isolated({}), undefined, { exclusiveOwnership: true },
+		)).rejects.toThrow("automatic fork fallback is forbidden");
+		expect(await Bun.file(file).text()).toBe(original);
+		expect(fs.readdirSync(path.dirname(file)).filter(name => name.endsWith(".jsonl")).sort()).toEqual(before);
+		const released = tryAcquireSessionLease(id);
+		expect(released).not.toBeNull();
+		released?.release();
+	});
+
+	it("native SDK switching refuses moved history before replacing its active identity", async () => {
+		const { file } = await movedSession();
+		const active = SessionManager.create(cwd);
+		active.requireExclusiveOwnership();
+		await active.ensureOnDisk();
+		const previousId = active.getSessionId();
+		const previousFile = active.getSessionFile();
+		const original = await Bun.file(file).text();
+		try {
+			await expect(active.setSessionFile(file)).rejects.toThrow("automatic fork fallback is forbidden");
+			expect(active.getSessionId()).toBe(previousId);
+			expect(active.getSessionFile()).toBe(previousFile);
+			expect(await Bun.file(file).text()).toBe(original);
+		} finally {
+			await active.close();
+		}
+	});
 
 	it("forks the stale copy with a visible notice instead of continuing it", async () => {
 		const { file, id } = await movedSession();

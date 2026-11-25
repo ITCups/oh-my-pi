@@ -11,7 +11,7 @@ function binding(value: unknown): value is HostBinding {
 }
 function state(value: unknown): {attendance: number; activity: number; views: View[]} {
   if (!record(value) || !Number.isSafeInteger(value.attendance) || Number(value.attendance) < 0 ||
-      !Number.isSafeInteger(value.activity) || !Array.isArray(value.views) || value.views.length > 16) throw new Error("Invalid native attachment state");
+      !Number.isSafeInteger(value.activity) || Number(value.activity) < 0 || !Array.isArray(value.views) || value.views.length > 16) throw new Error("Invalid native attachment state");
   const views = value.views.map((view: unknown) => {
     if (!record(view) || typeof view.requestId !== "string" || typeof view.clientIdentity !== "string" ||
         typeof view.writable !== "boolean" || !binding(view.binding)) throw new Error("Invalid native view receipt");
@@ -56,6 +56,15 @@ export class WindowsAttachments {
   }
   stop(binding: HostBinding): void {
     this.#api.fence(this.#access, "stopping", {binding}); this.#stopping = true;
+  }
+  stopIfIdle(binding: HostBinding): boolean {
+    if (this.#previousActivity < 0) return false;
+    const outcome = this.#api.fence(this.#access, "idle-stopping", {
+      binding, expectedActivity: this.#previousActivity,
+    });
+    if (!record(outcome) || typeof outcome.admitted !== "boolean") throw new Error("Invalid idle Stop admission");
+    if (outcome.admitted) this.#stopping = true;
+    return outcome.admitted;
   }
   invalidate(): void { if (!this.#stopping) this.#api.fence(this.#access, "invalidate"); }
   close(): void { this.invalidate(); }

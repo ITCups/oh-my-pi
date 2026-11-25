@@ -28,6 +28,8 @@ import { isTaskToolDetails, type StructuredSubagentSchemaMode } from "@oh-my-pi/
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { nativeHistoryOwnershipRequired } from "../local-control/native-history";
+import { lastSessionTransfer } from "./session-transfer";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -1063,6 +1065,7 @@ export class SessionManager {
 	 * after {@link close} gave the claim up.
 	 */
 	#sessionClaim: { sessionId: string; release: (() => void) | undefined } | undefined;
+	#exclusiveOwnership = nativeHistoryOwnershipRequired();
 	/**
 	 * The background artifact copy a move or branch to `sessionFile` started (see
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
@@ -1157,14 +1160,43 @@ export class SessionManager {
 	#claimSession(): void {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
-		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
+		if (!this.#persist || !sessionFile) return;
+		const acquire = this.#exclusiveOwnership ? this.#storage.claimExclusiveSession : this.#storage.claimSession;
+		if (!acquire) {
+			if (this.#exclusiveOwnership) throw new Error("Native history requires authoritative OS ownership");
+			return;
+		}
 		const current = this.#sessionClaim;
 		if (current?.sessionId === sessionId && current.release) return;
+		const release = acquire.call(this.#storage, sessionId, sessionFile) ?? undefined;
+		if (this.#exclusiveOwnership && !release) {
+			throw new Error("Native history is owned elsewhere or its ownership is unknown; no replacement session started");
+		}
 		if (current && current.sessionId !== sessionId) current.release?.();
-		// The storage also checks that the path still holds this session: if
-		// another session was moved onto it, the claim fails and the next write
-		// moves this session to a sibling instead of appending into that journal.
-		this.#sessionClaim = { sessionId, release: this.#storage.claimSession(sessionId, sessionFile) ?? undefined };
+		this.#sessionClaim = { sessionId, release };
+	}
+
+	get exclusiveOwnershipRequired(): boolean {
+		return this.#exclusiveOwnership;
+	}
+
+	/** Opt-in persistent hosts never turn an ownership collision into a new history. */
+	requireExclusiveOwnership(): void {
+		if (!this.#exclusiveOwnership) {
+			this.#sessionClaim?.release?.();
+			this.#sessionClaim = undefined;
+			this.#exclusiveOwnership = true;
+		}
+		this.#claimSession();
+	}
+
+	/** Keep rollback's original history reserved until the outer SDK transition settles. */
+	retainExclusiveOwnership(): (() => void) | undefined {
+		if (!this.#exclusiveOwnership || !this.#persist || !this.#sessionFile) return undefined;
+		this.#claimSession();
+		const release = this.#storage.claimExclusiveSession?.(this.#sessionId, this.#sessionFile);
+		if (!release) throw new Error("Native rollback history ownership is unavailable");
+		return release;
 	}
 
 	/**
@@ -1317,6 +1349,9 @@ export class SessionManager {
 	 * await it. Returns the sibling.
 	 */
 	#moveOffSessionFile(reason: SessionPersistenceNotice["reason"]): string {
+		if (this.#exclusiveOwnership) {
+			throw new Error("Native history ownership changed; automatic history fallback is forbidden");
+		}
 		const from = this.#sessionFile as string;
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
@@ -2314,6 +2349,7 @@ export class SessionManager {
 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage);
+		clone.#exclusiveOwnership = this.#exclusiveOwnership;
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
 		if (!persist) {
@@ -2354,6 +2390,7 @@ export class SessionManager {
 		this.#adoptedArtifactManager = null;
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		if (this.#exclusiveOwnership) this.#claimSession();
 	}
 
 	/**
@@ -2405,12 +2442,61 @@ export class SessionManager {
 		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
 	): Promise<void> {
 		await this.#drainAndCloseWriter();
+		if (!this.#exclusiveOwnership || !this.#persist) {
+			return this.#adoptSessionFile(sessionFile, loadedSession, options);
+		}
+		const loaded = loadedSession ?? (await loadSessionFile(path.resolve(sessionFile), this.#storage));
+		const header = loaded.entries[0];
+		if (loaded.invalidHeader || !header || header.type !== "session" || !header.id) {
+			throw new Error("Native history must exist with a valid session identity; no fallback session started");
+		}
+		const release = this.#storage.claimExclusiveSession?.(header.id, path.resolve(sessionFile));
+		if (!release) {
+			throw new Error("Native history is owned elsewhere or its ownership is unknown; no replacement session started");
+		}
+		const claim = { sessionId: header.id, release };
+		const previousState = this.captureState();
+		let retainPrevious: (() => void) | undefined;
+		try {
+			retainPrevious = this.retainExclusiveOwnership();
+			// The former owner may have appended before releasing its lease. Read under ours.
+			const fresh = await loadSessionFile(path.resolve(sessionFile), this.#storage, {
+				throwIfMissing: options?.throwIfMissing,
+			});
+			const freshHeader = fresh.entries[0];
+			if (fresh.invalidHeader || !freshHeader || freshHeader.type !== "session" || freshHeader.id !== header.id) {
+				throw new Error("Native history identity changed during ownership admission");
+			}
+			if (lastSessionTransfer(fresh.entries)?.kind === "departed") {
+				throw new Error("Native history moved away; automatic fork fallback is forbidden");
+			}
+			await this.#adoptSessionFile(sessionFile, fresh, options, claim);
+		} catch (error) {
+			if (this.#sessionClaim === claim) {
+				this.#sessionClaim = undefined;
+				release();
+				this.restoreState(previousState);
+			} else {
+				release();
+			}
+			throw error;
+		} finally {
+			retainPrevious?.();
+		}
+	}
+
+	async #adoptSessionFile(
+		sessionFile: string,
+		loadedSession?: SessionLoadResult,
+		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
+		exclusiveClaim?: { sessionId: string; release: () => void },
+	): Promise<void> {
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
-		// A switch gives up the previous file. Opening claims nothing: the first
-		// write does, so inspecting a session never counts as owning it.
+		// The next exclusive claim was acquired before releasing the old history.
+		// Ordinary readers preserve their lazy first-write ownership semantics.
 		this.#sessionClaim?.release?.();
-		this.#sessionClaim = undefined;
+		this.#sessionClaim = exclusiveClaim;
 
 		const resolvedSessionFile = path.resolve(sessionFile);
 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
@@ -2598,9 +2684,16 @@ export class SessionManager {
 		// refcounted, never contended.
 		const claimDestination = async (file: string): Promise<void> => {
 			const id = await readSessionHeaderId(file);
-			if (id === undefined || id === destination?.id) return;
-			const release = this.#storage.claimSession?.(id, file);
-			if (release === null) {
+			if (id === undefined) {
+				if (this.#exclusiveOwnership && this.#storage.existsSync(file)) {
+					throw new SessionMoveRefusedError("Native destination history ownership is unknown; nothing was moved");
+				}
+				return;
+			}
+			if (id === destination?.id) return;
+			const acquire = this.#exclusiveOwnership ? this.#storage.claimExclusiveSession : this.#storage.claimSession;
+			const release = acquire?.call(this.#storage, id, file);
+			if (release === null || (this.#exclusiveOwnership && !release)) {
 				throw new SessionMoveRefusedError(
 					`Cannot move session to "${file}": another live omp process writes the session there. Nothing was moved.`,
 				);
@@ -2619,7 +2712,7 @@ export class SessionManager {
 				);
 			}
 		};
-		if (this.#persist && this.#sessionFile && this.#storage.claimSession) {
+		if (this.#persist && this.#sessionFile && (this.#exclusiveOwnership || this.#storage.claimSession)) {
 			// Every persisted move rewrites the journal (at least its header cwd),
 			// even when the path stays the same.
 			await assertSourceIsOurs(this.#sessionFile);
@@ -2799,6 +2892,7 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage);
+		manager.#exclusiveOwnership = this.#exclusiveOwnership;
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
 		manager.#sessionName = this.#sessionName;

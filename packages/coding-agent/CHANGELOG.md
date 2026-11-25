@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Keep enrolled Atlas history ownership exclusive through startup, direct adoption, SDK rollback and relocation; reject unknown ownership and departed histories without creating replacement sessions.
 - Preserve configured streaming head/tail and line limits without losing recoverable artifacts.
 
 ## [18.19.0] - 2026-11-12
