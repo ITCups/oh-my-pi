@@ -40,6 +40,7 @@ import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
+import { assertCompletionSnapshot } from "../../task/completion-snapshot";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
@@ -65,6 +66,7 @@ import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
 	CompactOptions,
+	CompletionValidationSnapshot,
 	ContextEvent,
 	ContextEventResult,
 	ContextUsage,
@@ -762,14 +764,24 @@ export class ExtensionRunner {
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
 	#completionGate?: (before: unknown, after: unknown, closing: boolean) => boolean;
+	#completionCommit?: (before: unknown, after: unknown) => void;
 	#completionRole?: {path: string; sha256: string};
 	checkCompletionValidation(before: unknown, after: unknown, closing = true): boolean {
-		return this.#completionGate?.(before, after, closing) === true;
+		return this.#completionGate ? this.#completionGate(before, after, closing) === true : !closing;
+	}
+	commitCompletionValidation(before: unknown, after: unknown): void {
+		this.#completionCommit?.(before, after);
 	}
 	completionValidationCapabilities() {
 		return {gateRegistered: !!this.#completionGate, taskAvailable: !!this.#nativeToolResolver?.("task"), settingsAvailable: !!this.sessionSettings};
 	}
-	async dispatchCompletionValidator(assignment: string, selector: string, signal?: AbortSignal): Promise<{toolCallId: string; result: unknown}> {
+	async dispatchCompletionValidator(assignment: string, selector: string, signal?: AbortSignal, snapshot?: CompletionValidationSnapshot): Promise<{toolCallId: string; result: unknown; snapshotId?: string}> {
+		snapshot = snapshot && structuredClone(snapshot);
+		signal?.throwIfAborted();
+		if (snapshot) {
+			await assertCompletionSnapshot(snapshot);
+		}
+		signal?.throwIfAborted();
 		if (!assignment.trim()) throw new Error("Missing completion validator assignment");
 		const resolved = this.#nativeToolResolver?.("task");
 		if (!resolved || !this.sessionSettings) throw new Error("Native task dispatch unavailable");
@@ -788,7 +800,7 @@ export class ExtensionRunner {
 		const original = resolved.tool;
 		if (!this.#completionRole || !("assertCompletionValidator" in original) || typeof original.assertCompletionValidator !== "function") throw new Error("Trusted completion validator role unavailable");
 		original.assertCompletionValidator(this.#completionRole);
-		const role = this.#completionRole;
+		const role = {...this.#completionRole, ...(snapshot ? {snapshotCwd: snapshot.cwd, snapshotRoots: snapshot.roots.filter(root => root.path !== snapshot.cwd).map(root => root.path)} : {})};
 		// Defer the task execution graph until an internal dispatch is requested.
 		const { withCompletionValidatorRole } = await import("../../task/structured-subagent");
 		const restricted = new Proxy(original, {
@@ -827,7 +839,11 @@ export class ExtensionRunner {
 			throw new Error("Completion validator wrapper refused or changed native evidence");
 		}
 		// Provider metadata may be added by the wrapper; findings and child details may not change.
-		return {toolCallId, result: nativeEvidence};
+		if (snapshot) {
+			await assertCompletionSnapshot(snapshot);
+		}
+		signal?.throwIfAborted();
+		return {toolCallId, result: nativeEvidence, ...(snapshot ? {snapshotId: snapshot.id} : {})};
 	}
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
@@ -1929,9 +1945,10 @@ export class ExtensionRunner {
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
 			completionValidation: {
-				setGate: (gate, role) => { this.#completionGate = gate; this.#completionRole = role; },
+				version: 2,
+				setGate: (gate, role, onCommit) => { this.#completionGate = gate; this.#completionRole = role; this.#completionCommit = onCommit; },
 				capabilities: () => this.completionValidationCapabilities(),
-				dispatch: (assignment, selector, signal) => this.dispatchCompletionValidator(assignment, selector, signal),
+				dispatch: (assignment, selector, signal, snapshot) => this.dispatchCompletionValidator(assignment, selector, signal, snapshot),
 			},
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
 			invokeTool:

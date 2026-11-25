@@ -476,11 +476,11 @@ export async function runCli(argv: string[]): Promise<void> {
 			typeof ExtensionRunner.prototype.checkCompletionValidation === "function" &&
 			typeof ExtensionRunner.prototype.dispatchCompletionValidator === "function" &&
 			typeof AgentSession.prototype.completionValidationContract === "function" &&
-			AgentSession.prototype.completionValidationContract() === "completion-validation-native-v1";
+			AgentSession.prototype.completionValidationContract() === "completion-validation-native-v2";
 		process.stdout.write(
 			JSON.stringify({
 				schema: 1,
-				capabilities: [...(native ? ["completion-validation-native-v1"] : []), "transport-recovery-v1"],
+				capabilities: [...(native ? ["completion-validation-native-v1", "completion-validation-native-v2"] : []), "transport-recovery-v1"],
 			}) + "\n",
 		);
 		return;

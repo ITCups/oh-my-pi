@@ -11636,24 +11636,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		const closing = wasActive && !remainsActive;
-		const permitted = this.#extensionRunner?.checkCompletionValidation(before, phases, closing);
-		if (closing && permitted !== true) {
-			throw new Error("completion-validation-required: final todo mutation was not applied");
+		const permitted = this.#extensionRunner?.checkCompletionValidation(before, phases, closing) ?? !closing;
+		if (permitted !== true) {
+			throw new Error("completion-validation-required: todo mutation was not applied");
 		}
 	}
 	completionValidationContract(): string {
-		return "completion-validation-native-v1";
+		return "completion-validation-native-v2";
 	}
 	setTodoPhases(phases: TodoPhase[]): void {
+		const before = structuredClone(this.#todo.phases);
 		this.#checkTodoCompletion(phases);
 		this.#todo.setPhases(phases);
+		if (this.#agentKind !== "sub") this.#extensionRunner?.commitCompletionValidation(before, structuredClone(this.#todo.phases));
 	}
 
 	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
 	commitTodoPhases(phases: TodoPhase[]): void {
+		const before = structuredClone(this.#todo.phases);
 		this.#checkTodoCompletion(phases);
 		this.#todo.setPhases(phases);
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+		if (this.#agentKind !== "sub") this.#extensionRunner?.commitCompletionValidation(before, structuredClone(this.#todo.phases));
 	}
 
 	/** Active item labels accepted by this pooled turn's incremental yield tool. */

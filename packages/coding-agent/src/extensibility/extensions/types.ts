@@ -789,6 +789,14 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface CompletionValidationSnapshot {
+	id: string;
+	path: string;
+	cwd: string;
+	roots: { key: string; path: string }[];
+	inputs: { key: string; digest: string }[];
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -922,9 +930,10 @@ export interface ExtensionContext {
 	 * net-new tool that shadows no built-in). Recursion is depth-guarded per call chain.
 	 */
 	completionValidation?: {
-		setGate: (gate: (before: unknown, after: unknown, closing: boolean) => boolean, role?: {path: string; sha256: string}) => void;
+		readonly version: 2;
+		setGate: (gate: (before: unknown, after: unknown, closing: boolean) => boolean, role?: {path: string; sha256: string}, onCommit?: (before: unknown, after: unknown) => void) => void;
 		capabilities: () => { gateRegistered: boolean; taskAvailable: boolean; settingsAvailable: boolean };
-		dispatch: (assignment: string, selector: string, signal?: AbortSignal) => Promise<{toolCallId: string; result: unknown}>;
+		dispatch: (assignment: string, selector: string, signal?: AbortSignal, snapshot?: CompletionValidationSnapshot) => Promise<{toolCallId: string; result: unknown; snapshotId?: string}>;
 	};
 	invokeTool?<TDetails = unknown>(
 		params: Record<string, unknown>,

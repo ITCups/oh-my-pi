@@ -10,9 +10,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { parseAgent } from "./agents";
 
-const completionRole = new AsyncLocalStorage<{path: string; sha256: string}>();
-export function withCompletionValidatorRole<T>(role: {path: string; sha256: string}, run: () => T): T {
-	return completionRole.run({path: role.path, sha256: role.sha256}, run);
+const completionRole = new AsyncLocalStorage<{path: string; sha256: string; snapshotCwd?: string; snapshotRoots?: string[]}>();
+export function withCompletionValidatorRole<T>(role: {path: string; sha256: string; snapshotCwd?: string; snapshotRoots?: string[]}, run: () => T): T {
+	return completionRole.run({path: role.path, sha256: role.sha256, snapshotCwd: role.snapshotCwd, snapshotRoots: role.snapshotRoots}, run);
 }
 function bindCompletionValidator(agent: AgentDefinition, effectiveAgent: AgentDefinition): AgentDefinition {
 	const expected = completionRole.getStore();
@@ -815,9 +815,10 @@ function buildExecutorOptions(
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	const steps = request.steps?.length ? renderStepPrompts(request.steps, policy.structured) : undefined;
 	return {
-		cwd: session.cwd,
+		cwd: completionRole.getStore()?.snapshotCwd ?? session.cwd,
 		costGate: session.costGate,
-		additionalDirectories: session.additionalDirectories,
+		additionalDirectories: completionRole.getStore()?.snapshotCwd ? completionRole.getStore()?.snapshotRoots : session.additionalDirectories,
+		completionSnapshot: !!completionRole.getStore()?.snapshotCwd,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		agent: policy.effectiveAgent,
@@ -1088,6 +1089,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		});
 		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		if (completionRole.getStore()?.snapshotCwd && policy.isIsolated) throw new Error("Completion snapshot cannot use isolation, merge, or apply");
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
