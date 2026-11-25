@@ -62,7 +62,7 @@ finalization belongs after that acknowledgment, never during stop-hook proposals
 The AI-Agents adapter persists registration/snapshot failures separately from
 successful receipts. Preserve its failed input scope, repair the reported cause,
 then explicitly retry registration. Refresh its bundle through AI-Agents'
-`python3 oh-my-pi/install.py --integrations-only --preview`; apply only after owner
+`bash ./install-omp.sh --integrations-only --preview`; apply only after owner
 approval, retaining the printed restore manifest. A source CLI needs no global
 package rebuild. Already loaded sessions retain their modules; use a fresh session
 after an approved refresh rather than restarting existing work.
