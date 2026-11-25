@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- Hide noninteractive Windows image-exposure, direnv and captured Git/hook subprocesses when hosted without an ordinary console; preserve redirected streams and Unix terminal policy. Source-only Atlas safety repair; native execution remains held.
 - Keep enrolled Atlas history ownership exclusive through startup, direct adoption, SDK rollback and relocation; reject unknown ownership and departed histories without creating replacement sessions.
 - Preserve configured streaming head/tail and line limits without losing recoverable artifacts.
 

@@ -242,7 +242,7 @@ async function spawnUrlTunnel(
 	const fd = fs.openSync(logPath, "w");
 	let proc: Bun.Subprocess;
 	try {
-		proc = Bun.spawn(argv, { env: process.env, stdin: "ignore", stdout: fd, stderr: fd, cwd: getSafeProjectCwd() });
+		proc = Bun.spawn(argv, { env: process.env, stdin: "ignore", stdout: fd, stderr: fd, cwd: getSafeProjectCwd(), windowsHide: true });
 	} finally {
 		fs.closeSync(fd);
 	}
@@ -504,7 +504,7 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 					`${remotePort}:127.0.0.1:${port}`,
 					config.sshTarget,
 				],
-				{ env: process.env, stdin: "ignore", stdout: "ignore", stderr: "ignore", cwd: os.homedir() },
+				{ env: process.env, stdin: "ignore", stdout: "ignore", stderr: "ignore", cwd: os.homedir(), windowsHide: true },
 			);
 			const early = await Promise.race([
 				proc.exited.then(code => code),

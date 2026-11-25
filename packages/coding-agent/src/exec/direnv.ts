@@ -231,6 +231,7 @@ async function runDirenv(
 		env,
 		stdout: "pipe",
 		stderr: "pipe",
+		windowsHide: true,
 		signal: abortSignal,
 	});
 	// Drain stdout AND stderr concurrently: a cold `use devenv`/Nix load emits
