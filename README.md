@@ -4,6 +4,8 @@
 > [fork maintenance and migration inventory](docs/itcups-maintenance.md).
 > AI-Agents owns managed installation/policy and consumes this checkout; do not
 > develop native patches in installed packages, temporary runtime copies or AI-Agents.
+> Completion/reminder recovery preserves unfinished work; see the
+> [bounded stop guards and managed refresh procedure](docs/itcups-maintenance.md#completion-and-reminder-recovery).
 
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">

@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Bound stop-hook blocks and todo reminders across hidden turns; let infrastructure pauses and owner Stop yield without completing unfinished todos, rearm only on admitted owner input, and acknowledge completion settlement only after every stop guard permits it.
 - Preserve configured streaming head/tail and line limits without losing recoverable artifacts.
 
 ## [18.19.0] - 2026-11-12

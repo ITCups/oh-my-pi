@@ -2156,9 +2156,13 @@ export class ExtensionRunner {
 
 					if (event.type === "session_stop" && handlerResult) {
 						const stopResult = handlerResult as SessionStopEventResult;
+						if (stopResult.decision === "pause") return stopResult as RunnerEmitResult<TEvent>;
 						if (stopResult.decision === "block") {
-							return stopResult as RunnerEmitResult<TEvent>;
+							// Keep looking: a later infrastructure pause must dominate a block.
+							if ((result as SessionStopEventResult | undefined)?.decision !== "block") result = stopResult;
+							continue;
 						}
+						if ((result as SessionStopEventResult | undefined)?.decision === "block") continue;
 						const continuationContext = stopResult.additionalContext || stopResult.reason;
 						if (stopResult.continue === true && continuationContext) {
 							if (result) {

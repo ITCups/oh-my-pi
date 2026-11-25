@@ -28,6 +28,8 @@ export type AgentSessionEvent =
 			 * guaranteed: a cancelled or suppressed job never delivers one.
 			 */
 			awaitingAsyncWork?: boolean;
+			/** Normal final stop guards settled with no unfinished native todos; not completion permission. */
+			stopGuardsSettled?: boolean;
 	  })
 	| {
 			type: "auto_compaction_start";

@@ -44,6 +44,30 @@ bash ./install-omp.sh --omp-source "$(phub path oh-my-pi)" --tracker --apply
 
 Existing account/model/proxy choices remain in the managed profile. The installer prints a recovery manifest. New managed launches use this checkout; existing processes are not restarted. Keep recovery copies until old processes exit normally. Do not force-push or replace the upstream branch.
 
+## Completion and reminder recovery
+
+Stop-hook blocks consume a finite continuation allowance, including hidden turns.
+Todo reminder budgets survive hidden/synthetic prompts and intervening quiet stop
+passes. Only admitted owner work (prompt, steer, follow-up or manual continue) may
+rearm them; rejected/dropped input and agent-attributed continuations cannot.
+Owner Stop/abort and infrastructure pauses yield without completing unfinished todos.
+
+Extensions may return `{ decision: "pause", reason: "..." }` from `session_stop`.
+Pause dominates block/continue results and built-in reminders; its reason is shown
+as a warning. It is not a validation receipt or permission to close tasks/plans.
+`agent_end.stopGuardsSettled` acknowledges only a normal guarded settlement with no
+unfinished native todos, queued input, pause or continuation. Side-effectful receipt
+finalization belongs after that acknowledgment, never during stop-hook proposals.
+
+The AI-Agents adapter persists registration/snapshot failures separately from
+successful receipts. Preserve its failed input scope, repair the reported cause,
+then explicitly retry registration. Refresh its bundle through AI-Agents'
+`python3 oh-my-pi/install.py --integrations-only --preview`; apply only after owner
+approval, retaining the printed restore manifest. A source CLI needs no global
+package rebuild. Already loaded sessions retain their modules; use a fresh session
+after an approved refresh rather than restarting existing work.
+
+
 ## Focused verification
 
 From this checkout, proof outputs may be written to a private temporary directory:
@@ -53,6 +77,7 @@ bun maintenance/probes/completion-boundary.ts "$PWD"
 bun maintenance/probes/accounting.ts "$PWD" /tmp/omp-accounting-proof.json
 bun maintenance/probes/provider.ts "$PWD" /tmp/omp-provider-proof.json
 bun test packages/coding-agent/test/native-dialogs.test.ts packages/coding-agent/test/streaming-output-configured-windows.test.ts
+bun test packages/coding-agent/test/agent-session-stop-guard-budget.test.ts packages/coding-agent/test/agent-session-session-stop-will-continue.test.ts packages/coding-agent/test/agent-session-todo-reminder-loop.test.ts packages/coding-agent/test/extensions-runner.test.ts
 bun packages/coding-agent/src/cli.ts --capabilities
 ```
 

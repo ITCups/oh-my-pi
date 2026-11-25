@@ -226,6 +226,8 @@ export interface AgentEndEvent {
 	 * and a background result may already be queued.
 	 */
 	awaitingAsyncWork?: boolean;
+	/** Normal final stop guards settled with no unfinished native todos; not completion permission. */
+	stopGuardsSettled?: boolean;
 }
 
 /** Fired at the start of each turn */
@@ -508,9 +510,9 @@ export interface SessionStopEventResult {
 	continue?: boolean;
 	/** OMP-native model-visible context for the continuation */
 	additionalContext?: string;
-	/** Claude/Codex-compatible block decision; maps to a continuation */
-	decision?: "block";
-	/** Claude/Codex-compatible model-visible continuation reason */
+	/** Block requests another turn; pause yields without declaring work complete until user input. */
+	decision?: "block" | "pause";
+	/** Model-visible continuation reason, or user-visible explanation for a pause. */
 	reason?: string;
 }
 
