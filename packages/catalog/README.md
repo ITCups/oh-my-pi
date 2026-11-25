@@ -30,6 +30,25 @@ bun run gen:models   # upstream sources + rules -> src/models.json
 
 Model- or provider-conditional policy (identity, effort ladders, wire quirks, modality/limit/pricing corrections, API routing, roster exclusions) lives in the KDL tree — see `src/compat/rules/README.md` for the grammar and axis vocabulary. TypeScript changes are only for transport mechanics: provider entries in `provider-models/descriptors.ts`, discovery/request plumbing in `provider-models/openai-compat.ts`, and generator wiring in `scripts/generate-models.ts`. Commit `rules.json` (and a rebaked `models.json` when values change) alongside the `.kdl` edit.
 
+### Codex worker-only discovery
+
+Codex can advertise only a worker-suffixed SKU such as `gpt-6.1-terra-wm`.
+The discovery adapter also exposes its plain route only when that exact plain ID
+is present in the bundled Codex catalog. Known models belong in the curated
+`openai-codex.kdl` seed and generated catalog; do not replace the gate with fuzzy
+matching or strip `-wm` from arbitrary discovered IDs.
+
+The GPT-6.1 Terra seed preserves exact `openai-codex/gpt-6.1-terra:medium`
+resolution while retaining explicit worker routes. Unknown worker-only models
+remain unchanged. Compiled-rule changes invalidate incompatible materialized
+cache rows through the existing policy hash; do not delete private model caches.
+
+Focused synthetic verification (no inference):
+
+```sh
+bun test packages/catalog/test/codex-discovery.test.ts packages/catalog/test/model-catalog-format.test.ts
+```
+
 ## Install
 
 ```sh

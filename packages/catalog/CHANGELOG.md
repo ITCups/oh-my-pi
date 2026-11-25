@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Register the known plain GPT-6.1 Terra Codex SKU so worker-only discovery can materialize its exact plain route under the existing bundled-counterpart safety gate; preserve explicit worker routes and unknown worker-only models.
+
 ## [18.19.0] - 2026-11-12
 
 ### Added

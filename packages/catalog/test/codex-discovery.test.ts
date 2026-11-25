@@ -12,7 +12,7 @@ import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import { modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveModelOverride, resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 
 describe("Codex model discovery", () => {
 	it("normalizes optional maximum context windows separately from the default window", async () => {
@@ -994,16 +994,16 @@ describe("Codex model discovery", () => {
 		expect(plainModel?.contextWindow).toBe(1_000_000);
 	});
 
-	it("keeps the plain route through authoritative discovery that advertises only the `-wm` slug", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-codex-luna-wm-"));
+	it.each(["gpt-5.6-luna", "gpt-6.1-terra"])("keeps exact plain %s resolution through worker-only authoritative discovery", async modelId => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-codex-worker-alias-"));
 		const fetchFn: typeof fetch = Object.assign(
 			async () =>
 				new Response(
 					JSON.stringify({
 						models: [
 							{
-								slug: "gpt-5.6-luna-wm",
-								display_name: "GPT-5.6 Luna",
+								slug: `${modelId}-wm`,
+								display_name: modelId,
 								default_reasoning_level: "medium",
 								supported_reasoning_levels: ["low", "medium", "high"],
 								input_modalities: ["text", "image"],
@@ -1027,18 +1027,22 @@ describe("Codex model discovery", () => {
 			);
 
 			const ids = result.models.map(model => model.id);
-			expect(ids).toContain("gpt-5.6-luna");
-			expect(ids).toContain("gpt-5.6-luna-wm");
-
-			// Same engine the runtime uses: resolving the configured
-			// `openai-codex/gpt-5.6-luna` must bind to the plain route by exact
-			// id, not fall through to the `-wm` fuzzy match.
-			const resolved = resolveProviderModelReference("openai-codex", "gpt-5.6-luna", result.models);
-			expect(resolved?.id).toBe("gpt-5.6-luna");
+			expect(ids).toContain(modelId);
+			expect(ids).toContain(`${modelId}-wm`);
+			const resolved = resolveProviderModelReference("openai-codex", modelId, result.models);
+			expect(resolved?.id).toBe(modelId);
 			expect(resolved?.provider).toBe("openai-codex");
-			// An explicitly configured worker slug still resolves verbatim.
-			const resolvedWm = resolveProviderModelReference("openai-codex", "gpt-5.6-luna-wm", result.models);
-			expect(resolvedWm?.id).toBe("gpt-5.6-luna-wm");
+			const resolvedWm = resolveProviderModelReference("openai-codex", `${modelId}-wm`, result.models);
+			expect(resolvedWm?.id).toBe(`${modelId}-wm`);
+			const exact = resolveModelOverride(
+				[`openai-codex/${modelId}:medium`],
+				{ getAvailable: () => result.models },
+				undefined,
+				{ exactOnly: true },
+			);
+			expect(exact.model?.id).toBe(modelId);
+			const cached = await resolveProviderModels({ ...options, cacheDbPath: path.join(tempDir, "models.db") }, "offline");
+			expect(resolveProviderModelReference("openai-codex", modelId, cached.models)?.id).toBe(modelId);
 		} finally {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
