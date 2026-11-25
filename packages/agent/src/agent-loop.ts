@@ -2,6 +2,7 @@
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
  */
+import { randomUUID } from "node:crypto";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
@@ -2084,6 +2085,8 @@ async function streamAssistantResponse(
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 ): Promise<AssistantMessage> {
+	config.onNativeRequestAttemptId?.(undefined);
+	let nativeRequestAttemptId: string | undefined;
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const { model, context: llmContext, promptToolWireTools, ownedDialect } = providerCall;
 
@@ -2215,6 +2218,7 @@ async function streamAssistantResponse(
 	};
 
 	const finishChat = async (message: AssistantMessage): Promise<void> => {
+		config.onNativeRequestAttemptId?.(undefined);
 		await finishChatSpan(telemetry, chatSpan, message, {
 			stepNumber: chatStepNumber,
 			modelId: model.id,
@@ -2227,8 +2231,11 @@ async function streamAssistantResponse(
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
 			onProviderStart?.();
+			nativeRequestAttemptId = randomUUID();
+			config.onNativeRequestAttemptId?.(nativeRequestAttemptId);
 			let response = await streamFunction(model, llmContext, {
 				...config,
+				nativeRequestAttemptId,
 				apiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
@@ -2310,6 +2317,7 @@ async function streamAssistantResponse(
 					config,
 					stream,
 					requestSignal,
+					nativeRequestAttemptId,
 				);
 				await finishChat(aborted);
 				return aborted;
@@ -2349,6 +2357,7 @@ async function streamAssistantResponse(
 					}
 
 					const event = next.value;
+					if ("partial" in event) event.partial.nativeRequestAttemptId = nativeRequestAttemptId;
 					if (event.type === "done" || event.type === "error") {
 						let finalMessage = recoverTransientErrorToolTurn(
 							retainCompletedToolCalls(await response.result(), completedToolCallIds),
@@ -2371,6 +2380,7 @@ async function streamAssistantResponse(
 								throw new HarmonyLeakInterruption(detection, removed, recovered);
 							}
 						}
+						finalMessage.nativeRequestAttemptId = nativeRequestAttemptId;
 						finalMessage = snapshotAssistantMessage(finalMessage);
 						// Unhealed DSML markup must not reach history, including reasoning
 						// and turns with a valid structured call. Only a failed text-only
@@ -2647,6 +2657,7 @@ async function streamAssistantResponse(
 					retainCompletedToolCalls(await response.result(), completedToolCallIds),
 					context.tools ?? [],
 				);
+				trailing.nativeRequestAttemptId = nativeRequestAttemptId;
 				if (harmonyMitigationEnabled) {
 					const detection = detectHarmonyLeakInAssistantMessage(trailing);
 					if (detection) {
@@ -2860,6 +2871,7 @@ function emitAbortedAssistantMessage(
 	config: AgentLoopConfig,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	requestSignal: AbortSignal | undefined,
+	nativeRequestAttemptId: string | undefined,
 ): AssistantMessage {
 	const model = config.getModel?.() ?? config.model;
 	const errorMessage = abortReasonText(requestSignal);
@@ -2888,6 +2900,7 @@ function emitAbortedAssistantMessage(
 				errorId,
 				timestamp: Date.now(),
 			};
+	base.nativeRequestAttemptId = nativeRequestAttemptId;
 	// Only tool calls that reached `toolcall_end` survive abort/error replay. A
 	// labeled user interrupt still surfaces through `errorMessage`, but partial
 	// tool arguments are unsafe to keep and can carry incomplete provider IDs.

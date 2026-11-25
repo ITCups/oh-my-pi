@@ -4900,12 +4900,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
+				const attemptSessionId = sessionManager.getSessionId();
 				mainRequestProvider = streamModel.provider;
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+					onProviderAttempt: streamModel.api === "openai-codex-responses" &&
+						extensionRunner.hasHandlers("provider_attempt")
+						? (event, eventModel) => extensionRunner.emitProviderAttempt(event, eventModel, attemptSessionId) : undefined,
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
+						if (streamModel.api === "openai-codex-responses" &&
+							extensionRunner.hasHandlers("provider_attempt")) {
+							return extensionRunner.emitBeforeProviderRequest(payload, payloadModel, signal, true);
+						}
 						return onPayload?.(payload, payloadModel, signal);
 					},
 				});

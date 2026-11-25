@@ -56,6 +56,7 @@ import type {
 	ImageContent,
 	Model,
 	ModelSpec,
+	ProviderAttempt,
 	ProviderResponseMetadata,
 	ServiceTier,
 	ServiceTierByFamily,
@@ -920,6 +921,11 @@ export interface ExtensionContext {
 	 * call. Present only when a native built-in of that name exists (undefined otherwise, e.g. for a
 	 * net-new tool that shadows no built-in). Recursion is depth-guarded per call chain.
 	 */
+	completionValidation?: {
+		setGate: (gate: (before: unknown, after: unknown, closing: boolean) => boolean, role?: {path: string; sha256: string}) => void;
+		capabilities: () => { gateRegistered: boolean; taskAvailable: boolean; settingsAvailable: boolean };
+		dispatch: (assignment: string, selector: string, signal?: AbortSignal) => Promise<{toolCallId: string; result: unknown}>;
+	};
 	invokeTool?<TDetails = unknown>(
 		params: Record<string, unknown>,
 		options?: { signal?: AbortSignal; onUpdate?: AgentToolUpdateCallback<TDetails> },
@@ -1195,11 +1201,17 @@ export type {
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
 	payload: unknown;
+	attemptDiagnostics?: boolean;
 }
 
 /** Fired after a provider response is received, before its stream body is consumed. */
 export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
 	type: "after_provider_response";
+}
+
+export interface ProviderAttemptEvent extends ProviderAttempt {
+	type: "provider_attempt";
+	sessionId?: string;
 }
 
 /**
@@ -1688,6 +1700,7 @@ export type ExtensionEvent =
 	| CacheWarmingDecisionEvent
 	| BeforeProviderRequestEvent
 	| AfterProviderResponseEvent
+	| ProviderAttemptEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
 	| AgentStartEvent
@@ -1912,6 +1925,7 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>,
 	): void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
+	on(event: "provider_attempt", handler: ExtensionHandler<ProviderAttemptEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
 	on(
 		event: "before_subagent_spawn",

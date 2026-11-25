@@ -1,0 +1,20 @@
+{
+  "baseline": "76542fb483",
+  "branch": "itcups/18.19.0",
+  "platform": "linux-x64",
+  "checks": {
+    "native_dialog_tests": {"passed": 11},
+    "streaming_tests_initial": {"passed": 85, "failed": 2, "failure": "whole-line head was shortened again at the elision marker"},
+    "repaired_head_alignment_tests": {"passed": 2, "failed": 0},
+    "completion_boundary": {"nativeSetter": true, "nativeCommit": true, "trustedRoleProvenance": true, "noSpawn": true},
+    "accounting": {"passed": true, "cases": 9, "callbacks": 10},
+    "provider_attempts": {"passed": true, "cases": 7, "attempts": 14},
+    "native_bash_rpc": {"passed": true, "rawBytes": 31500, "inlineBytes": 9112, "artifactExact": true, "nativeReadRecoveredMiddle": true, "spillKiB": 1, "headKiB": 12, "tailKiB": 12, "lineLimit": 100},
+    "cli": {"version": "18.19.0", "capabilities": ["completion-validation-native-v1"]}
+  },
+  "prerequisite_failure": "Initial native test loading required linking the exact-version Linux native addon into packages/natives/native; no test bodies failed during that invalid prerequisite run.",
+  "externalModelRequests": 0,
+  "windowsActivated": false,
+  "persistentAtlasVariantActivated": false,
+  "liveValidatorInferencePerformed": false
+}

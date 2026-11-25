@@ -1,4 +1,5 @@
 import { scheduler } from "node:timers/promises";
+import { ProviderAttemptObserver } from "./provider-attempt";
 import { type } from "@oh-my-pi/omptype";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -727,6 +728,7 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	attemptObserver?: ProviderAttemptObserver;
 }
 
 interface CodexRequestSetup {
@@ -1340,6 +1342,7 @@ function createCodexRequestContext(
 		codexClientVersion,
 		transformedBody,
 		rawRequestDump,
+		attemptObserver: options?.onProviderAttempt ? new ProviderAttemptObserver(options, model) : undefined,
 	};
 }
 
@@ -1490,6 +1493,7 @@ async function openInitialCodexEventStream(
 				);
 			} catch (error) {
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
+				requestContext.attemptObserver?.connectionFailed();
 				// Another request owns the shared socket: send this one over SSE and
 				// leave the socket and session state to that request.
 				if (error instanceof CodexWebSocketBusyError) break;
@@ -1848,7 +1852,8 @@ async function openCodexWebSocketTransport(
 			releaseReservation,
 		);
 		return {
-			eventStream,
+			eventStream: requestContext.attemptObserver
+				? requestContext.attemptObserver.websocket(websocketRequest, eventStream) : eventStream,
 			requestBodyForState,
 			transport: "websocket",
 		};
@@ -1898,8 +1903,10 @@ async function openCodexSseTransport(
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
-		return requestSetup.wrapCodexSseStream(
-			await openCodexSseEventStream(
+		const attempt = requestContext.attemptObserver?.sse(wireBody, options?.fetch ?? fetch);
+		let events: AsyncGenerator<Record<string, unknown>>;
+		try {
+			events = await openCodexSseEventStream(
 				requestContext.url,
 				requestContext.requestHeaders,
 				requestContext.accountId,
@@ -1915,9 +1922,14 @@ async function openCodexSseTransport(
 				requestSetup.firstEventTimeoutMs,
 				options?.codexSseMaxAttempts,
 				event => options?.onSseEvent?.(event, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-			),
-		);
+				wrapFetchForRequestCompression(attempt?.fetch ?? options?.fetch ?? fetch, model),
+				attempt?.prepare,
+			);
+		} catch (error) {
+			attempt?.failed();
+			throw error;
+		}
+		return requestSetup.wrapCodexSseStream(attempt ? attempt.observe(events) : events);
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
@@ -3135,6 +3147,7 @@ class CodexStreamProcessor {
 			state.lastTransport = next.transport;
 		} catch (error) {
 			if (!(error instanceof CodexWebSocketTransportError)) throw error;
+			this.requestContext.attemptObserver?.connectionFailed();
 			// Reopen failed at the websocket layer (handshake refused, connect timeout, etc.).
 			// Activate fallback so subsequent turns use SSE, and replay this turn over SSE
 			// instead of surfacing a raw transport error to the caller. A socket busy
@@ -4068,6 +4081,7 @@ async function openCodexSseEventStream(
 	codexSseMaxAttempts: number | undefined,
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
+	prepareAttempt?: () => void,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(
 		requestHeaders,
@@ -4127,6 +4141,7 @@ async function openCodexSseEventStream(
 				// A retried non-2xx attempt leaves its guard armed for the retry-status
 				// body read; disarm it before arming the next attempt's guard.
 				clearPreResponseTimeout?.();
+				prepareAttempt?.();
 				const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs);
 				clearPreResponseTimeout = watchdog.clear;
 				return { signal: watchdog.signal };

@@ -17,6 +17,8 @@ import { taskSubprocessRenderer } from "@oh-my-pi/pi-tui/tools/subprocess";
  *   - Session artifacts for debugging
  */
 import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
 import type {
 	AgentTool,
 	AgentToolResult,
@@ -905,6 +907,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 		});
+	}
+	assertCompletionValidator(expected: {path: string; sha256: string}): void {
+		const agent = this.#discoveredAgents.find(item => item.name === "completion_validator");
+		if (!agent || agent.source !== "user" || !agent.filePath || agent.blocking !== true ||
+			(agent.spawns !== undefined && (!Array.isArray(agent.spawns) || agent.spawns.length !== 0)) ||
+			realpathSync(agent.filePath) !== realpathSync(expected.path) ||
+			createHash("sha256").update(readFileSync(agent.filePath)).digest("hex") !== expected.sha256) {
+			throw new Error("Completion validator role provenance/policy refused");
+		}
 	}
 	private constructor(
 		private readonly session: ToolSession,

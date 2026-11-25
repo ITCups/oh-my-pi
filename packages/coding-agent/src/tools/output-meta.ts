@@ -515,24 +515,15 @@ function getSpillConfig(s: Settings | undefined) {
 	};
 }
 
-/**
- * Resolve the OutputSink `headBytes` budget from session settings.
- * Exposed so streaming executors (bash/python/ssh/eval) can opt into
- * middle elision with the same per-user configuration.
- */
-export function resolveOutputSinkHeadBytes(s: Settings | undefined): number {
-	return getSpillConfig(s).headBytes;
+/** Shared producer budgets; spill trigger and retained preview windows differ. */
+export function resolveOutputSinkOptions(s: Settings | undefined) {
+	const { threshold, headBytes, tailBytes, tailLines } = getSpillConfig(s);
+	return { spillThreshold: threshold, headBytes, tailBytes, tailLines };
 }
 
 /**
- * Slack on top of the configured spill threshold before the final-defense
- * inline byte cap fires. The OutputSink already bounds inline bodies to the
- * threshold; only notice slop (wall time, exit code, elision marker,
- * `[raw output: artifact://N]` footer) rides above it. The slack keeps the
- * cap a genuine last resort for paths that bypass the sink (e.g. ACP
- * client-bridge terminals) instead of re-truncating — and re-saving — every
- * sink-elided result (the double-artifact `Artifact: N+1` vs `artifact://N`
- * mismatch).
+ * Slack above both the spill trigger and configured inline windows for notices.
+ * Paths bypassing the sink remain bounded without re-truncating a valid preview.
  */
 const INLINE_CAP_SLACK_BYTES = 2 * 1024;
 
@@ -545,12 +536,10 @@ export function resolveArtifactSpillThreshold(s: Settings | undefined): number {
 	return getSpillConfig(s).threshold;
 }
 
-/**
- * Resolve the `enforceInlineByteCap` budget for streaming tools (bash/ssh)
- * from session settings: the user's spill threshold plus notice slack.
- */
+/** Final-defense budget includes the configured preview and notice overhead. */
 export function resolveInlineByteCapBudget(s: Settings | undefined): number {
-	return resolveArtifactSpillThreshold(s) + INLINE_CAP_SLACK_BYTES;
+	const { threshold, headBytes, tailBytes } = getSpillConfig(s);
+	return Math.max(threshold, headBytes + tailBytes) + INLINE_CAP_SLACK_BYTES;
 }
 
 /**

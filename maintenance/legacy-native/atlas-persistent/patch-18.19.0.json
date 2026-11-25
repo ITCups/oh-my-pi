@@ -1,0 +1,38 @@
+{
+  "version": "18.19.0",
+  "path": "src/modes/controllers/extension-ui-controller.ts",
+  "originalSha256": "21df277009033d75b8cca2aa18db6c87ce796a2c343f35677eaddfba1059c0d9",
+  "patchedSha256": "a74db1ca2022fd2f6e5f489b0c8caff0b3cf51cc6e657e4576a6693e2838d307",
+  "edits": [
+    {
+      "startByte": 328,
+      "old": "",
+      "replacement": "import { bindNativeControlSession, nativeDialogsForSession } from \"../../local-control/runtime-api\";\n"
+    },
+    {
+      "startByte": 8349,
+      "old": "",
+      "replacement": "\t\tbindNativeControlSession(this.ctx.session, () => this.ctx.shutdown({ cancellable: false }));\n"
+    },
+    {
+      "startByte": 33707,
+      "old": "\t\treturn this.#raceGuestDialog(\n\t\t\tdialogOptions,\n",
+      "replacement": "\t\tconst local = (signal: AbortSignal | undefined) => this.#raceGuestDialog(\n\t\t\t{ ...dialogOptions, signal },\n"
+    },
+    {
+      "startByte": 33818,
+      "old": "\t\t\t(host, signal) => this.#runGuestAskDialog(host, normalized, signal),\n",
+      "replacement": "\t\t\t(host, remoteSignal) => this.#runGuestAskDialog(host, normalized, remoteSignal),\n"
+    },
+    {
+      "startByte": 33895,
+      "old": "",
+      "replacement": "\t\tconst broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());\n\t\tif (!broker) return local(dialogOptions?.signal);\n\t\tlet localResult: ExtensionAskDialogResult | undefined;\n\t\tconst outcome = await broker.raceWithWinner(\n\t\t\t{ kind: \"ask\", questions: normalized.map(question => ({\n\t\t\t\tid: question.id, question: question.question, multi: question.multi,\n\t\t\t\toptions: question.options.map(option => ({ label: option.label, description: option.description })),\n\t\t\t})) },\n\t\t\tasync localSignal => {\n\t\t\t\tconst result = await local(localSignal);\n\t\t\t\tif (!localSignal.aborted) localResult = result;\n\t\t\t\treturn result;\n\t\t\t},\n\t\t\tdialogOptions?.signal,\n\t\t);\n\t\t// Native local notes/media/timeouts retain their full shape; remote answers are canonicalized below.\n\t\tif (outcome.source === \"local\") return localResult;\n\t\tconst answer = outcome.answer;\n\t\tif (answer === undefined) return undefined;\n\t\tif (typeof answer !== \"object\") throw new Error(\"Unexpected native ask result\");\n\t\tif (answer.kind === \"chat\") return answer;\n\t\treturn { kind: \"submit\", results: normalized.map(question => {\n\t\t\tconst result = answer.results.find(item => item.id === question.id);\n\t\t\tif (!result) throw new Error(\"Missing native ask answer\");\n\t\t\treturn { ...result, question: question.question,\n\t\t\t\toptions: question.options.map(option => option.label), multi: question.multi ?? false };\n\t\t}) };\n"
+    },
+    {
+      "startByte": 48876,
+      "old": "",
+      "replacement": "\t\trequest: CollabUiRequestDraft,\n\t\tsignal: AbortSignal | undefined,\n\t\tlocal: (signal: AbortSignal | undefined) => Promise<string | undefined>,\n\t): Promise<string | undefined> {\n\t\tconst broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());\n\t\tif (broker) {\n\t\t\tconst spec = request.kind === \"select\"\n\t\t\t\t? { kind: \"select\" as const, title: request.title,\n\t\t\t\t\toptions: request.options.map(option => typeof option === \"string\" ? option : option.label) }\n\t\t\t\t: { kind: \"input\" as const, title: request.title, maxLength: 65536 };\n\t\t\tconst answer = await broker.race(spec,\n\t\t\t\tlocalSignal => this.#raceExistingCollabDialog(request, localSignal, local), signal);\n\t\t\tif (answer !== undefined && typeof answer !== \"string\") throw new Error(\"Unexpected native dialog answer\");\n\t\t\treturn answer;\n\t\t}\n\t\treturn this.#raceExistingCollabDialog(request, signal, local);\n\t}\n\n\tasync #raceExistingCollabDialog(\n"
+    }
+  ]
+}

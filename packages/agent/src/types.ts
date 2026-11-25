@@ -190,6 +190,8 @@ export interface SteeringQueueState {
  */
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model;
+	/** Per-loop native stream invocation identity; cleared outside an active invocation. */
+	onNativeRequestAttemptId?: (attemptId: string | undefined) => void;
 
 	/** Reports whether this loop has reached a safe process-pause boundary. */
 	onPauseChange?: (paused: boolean) => void;

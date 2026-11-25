@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Honor independent streaming preview windows and line limits, report tail-only clipping, and retain complete boundary lines.
+
 ## [18.19.0] - 2026-11-12
 
 ### Added

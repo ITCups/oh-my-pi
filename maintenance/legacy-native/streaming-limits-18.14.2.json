@@ -1,0 +1,212 @@
+{
+  "schema_version": 1,
+  "patch_id": "streaming-limits-18.14.2",
+  "packages": {
+    "agent": {
+      "name": "@oh-my-pi/pi-coding-agent",
+      "version": "18.14.2"
+    },
+    "tui": {
+      "name": "@oh-my-pi/pi-tui",
+      "version": "18.14.2"
+    }
+  },
+  "files": [
+    {
+      "package": "tui",
+      "path": "src/tools/streaming-output.ts",
+      "original_sha256": "5da9d25954d60a6898e5cf45de40add6b254ce2739af44a3046f3be8f2cc2225",
+      "patched_sha256": "70989409797de75ac0c0eab2c2789718f377f53436e2e0b1c2bd650c2f56b83d",
+      "edits": [
+        {
+          "old": "\telidedBytes?: number;\n\t/** Lines elided from the middle when head-retain mode is active. */\n\telidedLines?: number;\n\t/** Bytes dropped by the per-line column cap (sum across all lines). */\n\tcolumnDroppedBytes?: number;\n\t/** Number of distinct lines that hit the per-line column cap. */\n",
+          "new": "\telidedBytes?: number;\n\t/** Lines elided from the middle when head-retain mode is active. */\n\telidedLines?: number;\n\t/** Exact source-line counts retained before/after a middle marker. */\n\theadLines?: number;\n\ttailLines?: number;\n\t/** A retained byte window may begin/end within a source line. */\n\tpartialByteWindows?: boolean;\n\t/** Bytes dropped by the per-line column cap (sum across all lines). */\n\tcolumnDroppedBytes?: number;\n\t/** Number of distinct lines that hit the per-line column cap. */\n"
+        },
+        {
+          "old": "\tartifactPath?: string;\n\tartifactId?: string;\n\t/**\n\t * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head\n\t * window and rolling tail window share this budget, so a composed\n\t * `dump()` body never exceeds it (plus the elision marker).\n\t */\n\tspillThreshold?: number;\n\t/**\n\t * When > 0, the sink keeps the first `headBytes` of output in addition to\n\t * the rolling tail window. Output between the two windows is elided\n\t * (middle elision). Clamped to `spillThreshold / 2` so the tail keeps at\n\t * least half the inline budget. Default 0 = tail-only behavior.\n\t */\n\theadBytes?: number;\n\t/**\n\t * Per-line byte cap. When > 0, lines wider than `maxColumns` bytes are\n\t * truncated with an ellipsis at write time; remaining bytes up to the next\n",
+          "new": "\tartifactPath?: string;\n\tartifactId?: string;\n\t/**\n\t * Spill trigger in UTF-8 bytes. Default DEFAULT_MAX_BYTES. Without explicit\n\t * tail options, this is also the shared head/tail inline budget. Explicit\n\t * tail options preserve complete output up to this threshold, then apply\n\t * independent preview windows (plus an elision marker).\n\t */\n\tspillThreshold?: number;\n\t/**\n\t * Retain the first `headBytes` in addition to the rolling tail. Default 0\n\t * means tail-only. With no tail options, clamped to `spillThreshold / 2`\n\t * for compatibility; otherwise this is an independent preview budget.\n\t */\n\theadBytes?: number;\n\t/** Independent tail preview byte budget, applied only after spilling. */\n\ttailBytes?: number;\n\t/** Maximum preview lines per retained side, applied only after spilling. */\n\ttailLines?: number;\n\t/**\n\t * Per-line byte cap. When > 0, lines wider than `maxColumns` bytes are\n\t * truncated with an ellipsis at write time; remaining bytes up to the next\n"
+        },
+        {
+          "old": "\treadonly #artifactId?: string;\n\treadonly #spillThreshold: number;\n\treadonly #headLimit: number;\n\treadonly #onChunk?: (chunk: string) => void;\n\treadonly #chunkThrottleMs: number;\n\treadonly #maxColumns: number;\n",
+          "new": "\treadonly #artifactId?: string;\n\treadonly #spillThreshold: number;\n\treadonly #headLimit: number;\n\treadonly #tailLimit?: number;\n\treadonly #lineLimit: number;\n\treadonly #onChunk?: (chunk: string) => void;\n\treadonly #chunkThrottleMs: number;\n\treadonly #maxColumns: number;\n"
+        },
+        {
+          "old": "\t\t\tartifactId,\n\t\t\tspillThreshold = DEFAULT_MAX_BYTES,\n\t\t\theadBytes = 0,\n\t\t\tmaxColumns = 0,\n\t\t\tonChunk,\n\t\t\tchunkThrottleMs = 0,\n",
+          "new": "\t\t\tartifactId,\n\t\t\tspillThreshold = DEFAULT_MAX_BYTES,\n\t\t\theadBytes = 0,\n\t\t\ttailBytes,\n\t\t\ttailLines,\n\t\t\tmaxColumns = 0,\n\t\t\tonChunk,\n\t\t\tchunkThrottleMs = 0,\n"
+        },
+        {
+          "old": "\t\tthis.#artifactPath = artifactPath;\n\t\tthis.#artifactId = artifactId;\n\t\tthis.#spillThreshold = spillThreshold;\n\t\tthis.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));\n\t\tthis.#maxColumns = Math.max(0, maxColumns);\n\t\tthis.#onChunk = onChunk;\n\t\tthis.#chunkThrottleMs = chunkThrottleMs;\n",
+          "new": "\t\tthis.#artifactPath = artifactPath;\n\t\tthis.#artifactId = artifactId;\n\t\tthis.#spillThreshold = spillThreshold;\n\t\tconst independentWindows = tailBytes !== undefined || tailLines !== undefined;\n\t\tthis.#headLimit = Math.max(0, independentWindows ? headBytes : Math.min(headBytes, Math.floor(spillThreshold / 2)));\n\t\tthis.#tailLimit = independentWindows ? Math.max(0, tailBytes ?? spillThreshold - this.#headLimit) : undefined;\n\t\tthis.#lineLimit = Math.max(0, tailLines ?? DEFAULT_MAX_LINES);\n\t\tthis.#maxColumns = Math.max(0, maxColumns);\n\t\tthis.#onChunk = onChunk;\n\t\tthis.#chunkThrottleMs = chunkThrottleMs;\n"
+        },
+        {
+          "old": "\t\t\t\ttailChunk = capped.substring(headSlice.text.length);\n\t\t\t\ttailBytes = cappedBytes - headSlice.bytes;\n\t\t\t}\n\t\t}\n\n\t\tthis.#pushTail(tailChunk, tailBytes);\n",
+          "new": "\t\t\t\ttailChunk = capped.substring(headSlice.text.length);\n\t\t\t\ttailBytes = cappedBytes - headSlice.bytes;\n\t\t\t}\n\t\t\t// Once a chunk crosses the head boundary, never fill UTF-8 slack\n\t\t\t// with later chunks: that would reorder the stream.\n\t\t\tthis.#headRetentionDisabled = true;\n\t\t}\n\n\t\tthis.#pushTail(tailChunk, tailBytes);\n"
+        },
+        {
+          "old": "\t\treturn true;\n\t}\n\n\t// The rolling tail budget is whatever the head window has not consumed of\n\t// the inline budget: `spillThreshold - #headBytes`. While the head window\n\t// fills it shrinks toward `spillThreshold - headLimit`; after `replace()`\n\t// (head cleared) it grows back to the full threshold. This keeps\n\t// `head + tail <= spillThreshold`, so the composed dump body fits the\n\t// inline byte cap by construction.\n\n\t#willOverflow(dataBytes: number): boolean {\n\t\t// Triggers file mirroring as soon as the next chunk would push us over\n\t\t// the tail budget \u2014 i.e. the first byte that could be lost from memory.\n\t\treturn this.#bufferBytes + dataBytes > this.#spillThreshold - this.#headBytes;\n",
+          "new": "\t\treturn true;\n\t}\n\n\t// Keep enough bytes to preserve the entire below-threshold body, as well\n\t// as the independent tail preview. Trimming only the composed preview\n\t// leaves artifact mirroring and its separate disk cap unchanged.\n\t#tailBudget(): number {\n\t\treturn Math.max(0, this.#spillThreshold - this.#headBytes, this.#tailLimit ?? 0);\n\t}\n\n\t#willOverflow(dataBytes: number): boolean {\n\t\tif (this.#tailLimit !== undefined && this.#totalBytes > this.#spillThreshold) return true;\n\t\t// Triggers file mirroring as soon as the next chunk would push us over\n\t\t// the tail budget \u2014 i.e. the first byte that could be lost from memory.\n\t\treturn this.#bufferBytes + dataBytes > this.#spillThreshold - this.#headBytes;\n"
+        },
+        {
+          "old": "\t#pushTail(chunk: string, dataBytes: number): void {\n\t\tif (dataBytes === 0) return;\n\n\t\tconst threshold = Math.max(0, this.#spillThreshold - this.#headBytes);\n\t\tconst willOverflow = this.#bufferBytes + dataBytes > threshold;\n\n\t\tif (!willOverflow) {\n",
+          "new": "\t#pushTail(chunk: string, dataBytes: number): void {\n\t\tif (dataBytes === 0) return;\n\n\t\tconst threshold = this.#tailBudget();\n\t\tconst willOverflow = this.#bufferBytes + dataBytes > threshold;\n\n\t\tif (!willOverflow) {\n"
+        },
+        {
+          "old": "\t#trimTail(): void {\n\t\tif (!this.#tailUntrimmed) return;\n\t\tthis.#tailUntrimmed = false;\n\t\tconst threshold = Math.max(0, this.#spillThreshold - this.#headBytes);\n\t\tif (this.#bufferBytes <= threshold) return;\n\t\tconst { text, bytes } = truncateTailBytes(this.#buffer, threshold);\n\t\tthis.#buffer = text;\n",
+          "new": "\t#trimTail(): void {\n\t\tif (!this.#tailUntrimmed) return;\n\t\tthis.#tailUntrimmed = false;\n\t\tconst threshold = this.#tailBudget();\n\t\tif (this.#bufferBytes <= threshold) return;\n\t\tconst { text, bytes } = truncateTailBytes(this.#buffer, threshold);\n\t\tthis.#buffer = text;\n"
+        },
+        {
+          "old": "\t\tbody: string;\n\t\toutputBytes: number;\n\t\toutputLines: number;\n\t\telidedBytes?: number;\n\t\telidedLines?: number;\n\t} {\n",
+          "new": "\t\tbody: string;\n\t\toutputBytes: number;\n\t\toutputLines: number;\n\t\ttruncated?: boolean;\n\t\theadLines?: number;\n\t\ttailLines?: number;\n\t\tpartialByteWindows?: boolean;\n\t\telidedBytes?: number;\n\t\telidedLines?: number;\n\t} {\n"
+        },
+        {
+          "old": "\t\t// Bytes that survived the column cap. Middle elision operates on these,\n\t\t// so column-dropped bytes don't inflate the \"elided from middle\" count.\n\t\tconst effectiveTotalBytes = Math.max(0, this.#totalBytes - this.#columnDroppedBytes);\n\n\t\tif (headBytes > 0 && effectiveTotalBytes > headBytes + tailBytes) {\n\t\t\t// Middle was elided. Emit head + marker + tail.\n",
+          "new": "\t\t// Bytes that survived the column cap. Middle elision operates on these,\n\t\t// so column-dropped bytes don't inflate the \"elided from middle\" count.\n\t\tconst effectiveTotalBytes = Math.max(0, this.#totalBytes - this.#columnDroppedBytes);\n\n\t\tif (this.#tailLimit !== undefined && this.#totalBytes > this.#spillThreshold) {\n\t\t\tlet result: TruncationResult;\n\t\t\tif (effectiveTotalBytes <= headBytes + tailBytes) {\n\t\t\t\t// Nothing has left memory yet. Use the same line-aware windows as\n\t\t\t\t// central spill, including its UTF-8 byte fallback for giant lines.\n\t\t\t\tconst content = `${this.#head}${tailBuf}`;\n\t\t\t\tresult =\n\t\t\t\t\tthis.#headLimit > 0\n\t\t\t\t\t\t? truncateMiddle(content, {\n\t\t\t\t\t\t\t\tmaxBytes: this.#headLimit + this.#tailLimit,\n\t\t\t\t\t\t\t\tmaxHeadBytes: this.#headLimit,\n\t\t\t\t\t\t\t\tmaxLines: this.#lineLimit * 2,\n\t\t\t\t\t\t\t\tmaxHeadLines: this.#lineLimit,\n\t\t\t\t\t\t\t})\n\t\t\t\t\t\t: truncateTail(content, { maxBytes: this.#tailLimit, maxLines: this.#lineLimit });\n\t\t\t\tif (result.firstLineExceedsLimit && this.#headLimit > 0 && this.#lineLimit > 0) {\n\t\t\t\t\t// A head-only preview still needs a useful byte window when its\n\t\t\t\t\t// first line is wider than the configured head budget.\n\t\t\t\t\tconst head = truncateHeadBytes(content, this.#headLimit);\n\t\t\t\t\tresult = {\n\t\t\t\t\t\t...result,\n\t\t\t\t\t\tcontent: head.text,\n\t\t\t\t\t\toutputBytes: head.bytes,\n\t\t\t\t\t\toutputLines: head.text.length > 0 ? 1 : 0,\n\t\t\t\t\t\tpartialByteWindows: head.bytes > 0,\n\t\t\t\t\t};\n\t\t\t\t}\n\t\t\t} else {\n\t\t\t\t// The retained windows no longer touch. Cap each independently;\n\t\t\t\t// never re-read or rewrite the raw artifact to compose a preview.\n\t\t\t\tconst completeHeadLines = countNewlines(this.#head);\n\t\t\t\tconst head = truncateHead(this.#head, {\n\t\t\t\t\tmaxBytes: this.#headLimit,\n\t\t\t\t\tmaxLines: Math.min(this.#lineLimit, completeHeadLines),\n\t\t\t\t});\n\t\t\t\t// The byte-retained head may end inside a line. Prefer complete\n\t\t\t\t// lines, falling back to bytes only for an oversized first line.\n\t\t\t\tconst byteHead = completeHeadLines === 0 && this.#lineLimit > 0;\n\t\t\t\tconst headText = byteHead ? truncateHeadBytes(this.#head, this.#headLimit).text : head.content;\n\t\t\t\tconst tail = truncateTail(tailBuf, { maxBytes: this.#tailLimit, maxLines: this.#lineLimit });\n\t\t\t\tconst tailText = tail.content;\n\t\t\t\tconst keptHeadBytes = Buffer.byteLength(headText, \"utf-8\");\n\t\t\t\tconst keptTailBytes = Buffer.byteLength(tailText, \"utf-8\");\n\t\t\t\tconst keptHeadLines = headText.length > 0 ? countNewlines(headText) + (headText.endsWith(NL) ? 0 : 1) : 0;\n\t\t\t\tconst keptTailLines = tailText.length > 0 ? countNewlines(tailText) + 1 : 0;\n\t\t\t\tconst elidedBytes = Math.max(0, effectiveTotalBytes - keptHeadBytes - keptTailBytes);\n\t\t\t\tconst elidedLines = Math.max(0, totalLines - keptHeadLines - keptTailLines);\n\t\t\t\tconst marker = formatMiddleElisionMarker(elidedLines, elidedBytes);\n\t\t\t\tconst content =\n\t\t\t\t\theadText.length > 0 && tailText.length > 0\n\t\t\t\t\t\t? `${headText}${headText.endsWith(NL) ? \"\" : NL}${marker}${tailText.startsWith(NL) ? \"\" : NL}${tailText}`\n\t\t\t\t\t\t: headText || tailText;\n\t\t\t\tresult = {\n\t\t\t\t\tcontent,\n\t\t\t\t\ttruncated: true,\n\t\t\t\t\ttotalBytes: effectiveTotalBytes,\n\t\t\t\t\ttotalLines,\n\t\t\t\t\toutputBytes: Buffer.byteLength(content, \"utf-8\"),\n\t\t\t\t\toutputLines: content.length > 0 ? countNewlines(content) + 1 : 0,\n\t\t\t\t\t...(headText.length > 0 && tailText.length > 0\n\t\t\t\t\t\t? {\n\t\t\t\t\t\t\t\telidedBytes,\n\t\t\t\t\t\t\t\telidedLines,\n\t\t\t\t\t\t\t\theadLines: keptHeadLines,\n\t\t\t\t\t\t\t\ttailLines: keptTailLines,\n\t\t\t\t\t\t\t\tpartialByteWindows:\n\t\t\t\t\t\t\t\t\tbyteHead ||\n\t\t\t\t\t\t\t\t\ttail.partialByteWindows === true ||\n\t\t\t\t\t\t\t\t\t(tailText === tailBuf && !tailBuf.startsWith(NL)),\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t: {}),\n\t\t\t\t};\n\t\t\t}\n\t\t\treturn {\n\t\t\t\tbody: result.content,\n\t\t\t\ttruncated: result.truncated,\n\t\t\t\toutputBytes: result.outputBytes ?? Buffer.byteLength(result.content, \"utf-8\"),\n\t\t\t\toutputLines: result.content.length > 0 ? countNewlines(result.content) + 1 : 0,\n\t\t\t\telidedBytes: result.elidedBytes,\n\t\t\t\telidedLines: result.elidedLines,\n\t\t\t\theadLines: result.headLines,\n\t\t\t\ttailLines: result.tailLines,\n\t\t\t\tpartialByteWindows: result.partialByteWindows,\n\t\t\t};\n\t\t}\n\n\t\tif (headBytes > 0 && effectiveTotalBytes > headBytes + tailBytes) {\n\t\t\t// Middle was elided. Emit head + marker + tail.\n"
+        },
+        {
+          "old": "\n\t\tawait this.#finalizeFile();\n\n\t\tconst { body, outputBytes, outputLines, elidedBytes, elidedLines } = this.#composeBody();\n\t\tif (elidedBytes !== undefined) this.#truncated = true;\n\n\t\treturn {\n\t\t\toutput: `${noticeLine}${body}`,\n",
+          "new": "\n\t\tawait this.#finalizeFile();\n\n\t\tconst { body, outputBytes, outputLines, elidedBytes, elidedLines, truncated, headLines, tailLines, partialByteWindows } =\n\t\t\tthis.#composeBody();\n\t\tif (truncated || elidedBytes !== undefined) this.#truncated = true;\n\n\t\treturn {\n\t\t\toutput: `${noticeLine}${body}`,\n"
+        },
+        {
+          "old": "\t\t\toutputBytes,\n\t\t\telidedBytes,\n\t\t\telidedLines,\n\t\t\tcolumnDroppedBytes: this.#columnDroppedBytes > 0 ? this.#columnDroppedBytes : undefined,\n\t\t\tcolumnTruncatedLines: this.#columnTruncatedLines > 0 ? this.#columnTruncatedLines : undefined,\n\t\t\tcolumnMax: this.#columnTruncatedLines > 0 ? this.#maxColumns : undefined,\n",
+          "new": "\t\t\toutputBytes,\n\t\t\telidedBytes,\n\t\t\telidedLines,\n\t\t\theadLines,\n\t\t\ttailLines,\n\t\t\tpartialByteWindows,\n\t\t\tcolumnDroppedBytes: this.#columnDroppedBytes > 0 ? this.#columnDroppedBytes : undefined,\n\t\t\tcolumnTruncatedLines: this.#columnTruncatedLines > 0 ? this.#columnTruncatedLines : undefined,\n\t\t\tcolumnMax: this.#columnTruncatedLines > 0 ? this.#maxColumns : undefined,\n"
+        }
+      ]
+    },
+    {
+      "package": "agent",
+      "path": "src/tools/output-meta.ts",
+      "original_sha256": "6b42c0a6461dea5e673dc63bbecbb895017d526eca2b0035fc7c2c81a4f2e244",
+      "patched_sha256": "74fe4de266cbd56f376d4f2144c24a843f1a09c598f116f0c5282e6e8e663fb2",
+      "edits": [
+        {
+          "old": "\nimport {\n\ttype OutputSummary,\n\ttype TruncationResult,\n\ttruncateMiddle,\n\ttruncateTail,\n",
+          "new": "\nimport {\n\ttype OutputSummary,\n\ttype OutputSinkOptions,\n\ttype TruncationResult,\n\ttruncateMiddle,\n\ttruncateTail,\n"
+        },
+        {
+          "old": "\t\tif (summary.elidedBytes != null && summary.elidedBytes > 0) {\n\t\t\tconst elidedLines = summary.elidedLines ?? Math.max(0, totalLines - summary.outputLines);\n\t\t\tconst keptLines = Math.max(0, summary.outputLines - 1); // -1 for marker line\n\t\t\tconst headLines = Math.ceil(keptLines / 2);\n\t\t\tconst tailLines = keptLines - headLines;\n\t\t\tthis.#meta.truncation = {\n\t\t\t\tdirection: \"middle\",\n\t\t\t\ttruncatedBy: \"middle\",\n",
+          "new": "\t\tif (summary.elidedBytes != null && summary.elidedBytes > 0) {\n\t\t\tconst elidedLines = summary.elidedLines ?? Math.max(0, totalLines - summary.outputLines);\n\t\t\tconst keptLines = Math.max(0, summary.outputLines - 1); // -1 for marker line\n\t\t\tconst headLines = summary.headLines ?? Math.ceil(keptLines / 2);\n\t\t\tconst tailLines = summary.tailLines ?? keptLines - headLines;\n\t\t\tthis.#meta.truncation = {\n\t\t\t\tdirection: \"middle\",\n\t\t\t\ttruncatedBy: \"middle\",\n"
+        },
+        {
+          "old": "\t\t\t\ttotalBytes: summary.totalBytes,\n\t\t\t\toutputLines: summary.outputLines,\n\t\t\t\toutputBytes: summary.outputBytes,\n\t\t\t\theadRange: headLines > 0 ? { start: 1, end: headLines } : undefined,\n\t\t\t\ttailRange: tailLines > 0 ? { start: totalLines - tailLines + 1, end: totalLines } : undefined,\n\t\t\t\telidedBytes: summary.elidedBytes,\n\t\t\t\telidedLines,\n\t\t\t\tartifactId,\n",
+          "new": "\t\t\t\ttotalBytes: summary.totalBytes,\n\t\t\t\toutputLines: summary.outputLines,\n\t\t\t\toutputBytes: summary.outputBytes,\n\t\t\t\t...(!summary.partialByteWindows\n\t\t\t\t\t? {\n\t\t\t\t\t\t\theadRange: headLines > 0 ? { start: 1, end: headLines } : undefined,\n\t\t\t\t\t\t\ttailRange: tailLines > 0 ? { start: totalLines - tailLines + 1, end: totalLines } : undefined,\n\t\t\t\t\t\t}\n\t\t\t\t\t: {}),\n\t\t\t\telidedBytes: summary.elidedBytes,\n\t\t\t\telidedLines,\n\t\t\t\tartifactId,\n"
+        },
+        {
+          "old": "}\n\n/**\n * Resolve the OutputSink `headBytes` budget from session settings.\n * Exposed so streaming executors (bash/python/ssh/eval) can opt into\n * middle elision with the same per-user configuration.\n */\nexport function resolveOutputSinkHeadBytes(s: Settings | undefined): number {\n\treturn getSpillConfig(s).headBytes;\n}\n\n/**\n",
+          "new": "}\n\n/**\n * Resolve all streaming capture limits from the same settings as central spill.\n * Preview windows apply only after the spill threshold is crossed.\n */\nexport function resolveOutputSinkOptions(s: Settings | undefined): Pick<\n\tOutputSinkOptions,\n\t\"spillThreshold\" | \"headBytes\" | \"tailBytes\" | \"tailLines\" | \"artifactMaxBytes\" | \"maxColumns\"\n> {\n\tconst { threshold, headBytes, tailBytes, tailLines } = getSpillConfig(s);\n\treturn {\n\t\tspillThreshold: threshold,\n\t\theadBytes,\n\t\ttailBytes,\n\t\ttailLines,\n\t\tartifactMaxBytes: resolveOutputSinkArtifactMaxBytes(s),\n\t\tmaxColumns: resolveOutputMaxColumns(s),\n\t};\n}\n\n/**\n"
+        }
+      ]
+    },
+    {
+      "package": "agent",
+      "path": "src/exec/bash-executor.ts",
+      "original_sha256": "cf32cc277e9d7b83401d6d87847e12d0685d669751eae095b5ca4a4070a57496",
+      "patched_sha256": "336356883f69200626cc8a7c14c317af9e66334cb1492cfcd4a47566d637d535",
+      "edits": [
+        {
+          "old": "import { isCmdShell, isExecutable, type ShellConfig } from \"@oh-my-pi/pi-utils/procmgr\";\nimport { Settings } from \"../config/settings\";\nimport { type OutputArtifactError, OutputSink, type OutputSummary } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport {\n\tresolveOutputMaxColumns,\n\tresolveOutputSinkArtifactMaxBytes,\n\tresolveOutputSinkHeadBytes,\n} from \"../tools/output-meta\";\nimport { quotePosixArgv } from \"../utils/shell-quote\";\nimport { getOrCreateSnapshot } from \"../utils/shell-snapshot\";\nimport { TerminalGraphicsDecoder } from \"../utils/terminal-graphics\";\n",
+          "new": "import { isCmdShell, isExecutable, type ShellConfig } from \"@oh-my-pi/pi-utils/procmgr\";\nimport { Settings } from \"../config/settings\";\nimport { type OutputArtifactError, OutputSink, type OutputSummary } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport { resolveOutputSinkOptions } from \"../tools/output-meta\";\nimport { quotePosixArgv } from \"../utils/shell-quote\";\nimport { getOrCreateSnapshot } from \"../utils/shell-snapshot\";\nimport { TerminalGraphicsDecoder } from \"../utils/terminal-graphics\";\n"
+        },
+        {
+          "old": "\t\t\t\t: undefined,\n\t\tartifactPath: options?.artifactPath,\n\t\tartifactId: options?.artifactId,\n\t\theadBytes: resolveOutputSinkHeadBytes(settings),\n\t\tartifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),\n\t\tmaxColumns: resolveOutputMaxColumns(settings),\n\t\tchunkThrottleMs: onChunk || onPreview ? (options?.chunkThrottleMs ?? 50) : 0,\n\t});\n\n",
+          "new": "\t\t\t\t: undefined,\n\t\tartifactPath: options?.artifactPath,\n\t\tartifactId: options?.artifactId,\n\t\t...resolveOutputSinkOptions(settings),\n\t\tchunkThrottleMs: onChunk || onPreview ? (options?.chunkThrottleMs ?? 50) : 0,\n\t});\n\n"
+        }
+      ]
+    },
+    {
+      "package": "agent",
+      "path": "src/tools/bash-interactive.ts",
+      "original_sha256": "152c0041dc9fba6049d6502f7d3fbc1a7754059664182740d180279759e0376c",
+      "patched_sha256": "ce30ed79ee1464b657dbd5a317be617fee04afc4895edb73bd2296c90b30af54",
+      "edits": [
+        {
+          "old": "import { Settings } from \"../config/settings\";\nimport { OutputSink, type OutputSummary } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport { TerminalGraphicsDecoder } from \"../utils/terminal-graphics\";\nimport { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from \"./output-meta\";\n\nexport interface BashInteractiveResult extends OutputSummary {\n\texitCode: number | undefined;\n",
+          "new": "import { Settings } from \"../config/settings\";\nimport { OutputSink, type OutputSummary } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport { TerminalGraphicsDecoder } from \"../utils/terminal-graphics\";\nimport { resolveOutputSinkOptions } from \"./output-meta\";\n\nexport interface BashInteractiveResult extends OutputSummary {\n\texitCode: number | undefined;\n"
+        },
+        {
+          "old": "\tconst sink = new OutputSink({\n\t\tartifactPath: options.artifactPath,\n\t\tartifactId: options.artifactId,\n\t\theadBytes: resolveOutputSinkHeadBytes(settings),\n\t\tartifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),\n\t\tmaxColumns: resolveOutputMaxColumns(settings),\n\t});\n\ttry {\n\t\tconst result = await ui.custom<BashInteractiveResult>(\n",
+          "new": "\tconst sink = new OutputSink({\n\t\tartifactPath: options.artifactPath,\n\t\tartifactId: options.artifactId,\n\t\t...resolveOutputSinkOptions(settings),\n\t});\n\ttry {\n\t\tconst result = await ui.custom<BashInteractiveResult>(\n"
+        }
+      ]
+    },
+    {
+      "package": "agent",
+      "path": "src/eval/executor-base.ts",
+      "original_sha256": "e2e8556cf2b20823f66c05fe1fd2fad8bf9f1ef28ba4b4b4a236b565c31cb6dc",
+      "patched_sha256": "da1d0dcafb60d0ae539574fca151c9e16718209db11f08508367f384c5cb3dcd",
+      "edits": [
+        {
+          "old": "import { type OutputArtifactError, OutputSink } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport { statusEventKey } from \"@oh-my-pi/pi-tui/tools/eval\";\nimport type { ToolSession } from \"../tools\";\nimport {\n\tresolveOutputMaxColumns,\n\tresolveOutputSinkArtifactMaxBytes,\n\tresolveOutputSinkHeadBytes,\n} from \"../tools/output-meta\";\nimport { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from \"./bridge-timeout\";\nimport type { JsStatusEvent } from \"./js/shared/types\";\nimport { registerPyToolBridge } from \"./py/tool-bridge\";\n",
+          "new": "import { type OutputArtifactError, OutputSink } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport { statusEventKey } from \"@oh-my-pi/pi-tui/tools/eval\";\nimport type { ToolSession } from \"../tools\";\nimport { resolveOutputSinkOptions } from \"../tools/output-meta\";\nimport { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from \"./bridge-timeout\";\nimport type { JsStatusEvent } from \"./js/shared/types\";\nimport { registerPyToolBridge } from \"./py/tool-bridge\";\n"
+        },
+        {
+          "old": "\t\tonChunk: options?.onChunk,\n\t\tartifactPath: options?.artifactPath,\n\t\tartifactId: options?.artifactId,\n\t\theadBytes: resolveOutputSinkHeadBytes(settings),\n\t\tartifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),\n\t\tmaxColumns: resolveOutputMaxColumns(settings),\n\t});\n\n\tconst display = new DisplayOutputCollector();\n",
+          "new": "\t\tonChunk: options?.onChunk,\n\t\tartifactPath: options?.artifactPath,\n\t\tartifactId: options?.artifactId,\n\t\t...resolveOutputSinkOptions(settings),\n\t});\n\n\tconst display = new DisplayOutputCollector();\n"
+        }
+      ]
+    },
+    {
+      "package": "agent",
+      "path": "src/eval/js/executor.ts",
+      "original_sha256": "173a19d5d1947a6134d72082608050a8625a8cae2557f4e37eb3abda9117e59b",
+      "patched_sha256": "d2c92e66724f448aa0af012e91afef434ed945d66f12d23ae997d35761797d7e",
+      "edits": [
+        {
+          "old": "import { DEFAULT_MAX_BYTES, type OutputArtifactError, OutputSink } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport type { ToolSession } from \"../../tools\";\nimport {\n\tresolveOutputMaxColumns,\n\tresolveOutputSinkArtifactMaxBytes,\n\tresolveOutputSinkHeadBytes,\n} from \"../../tools/output-meta\";\nimport { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from \"../bridge-timeout\";\nimport { DisplayOutputCollector } from \"../executor-base\";\nimport type { EvalDisplayOutput } from \"../types\";\n",
+          "new": "import { type OutputArtifactError, OutputSink } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport type { ToolSession } from \"../../tools\";\nimport { resolveOutputSinkOptions } from \"../../tools/output-meta\";\nimport { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from \"../bridge-timeout\";\nimport { DisplayOutputCollector } from \"../executor-base\";\nimport type { EvalDisplayOutput } from \"../types\";\n"
+        },
+        {
+          "old": "\tconst outputSink = new OutputSink({\n\t\tartifactPath: options.artifactPath,\n\t\tartifactId: options.artifactId,\n\t\tspillThreshold: DEFAULT_MAX_BYTES,\n\t\theadBytes: resolveOutputSinkHeadBytes(options.session.settings),\n\t\tartifactMaxBytes: resolveOutputSinkArtifactMaxBytes(options.session.settings),\n\t\tmaxColumns: resolveOutputMaxColumns(options.session.settings),\n\t\tonChunk: chunk => options.onChunk?.(chunk),\n\t});\n\tconst legacyTimeoutMs = getExecutionTimeoutMs(options);\n",
+          "new": "\tconst outputSink = new OutputSink({\n\t\tartifactPath: options.artifactPath,\n\t\tartifactId: options.artifactId,\n\t\t...resolveOutputSinkOptions(options.session.settings),\n\t\tonChunk: chunk => options.onChunk?.(chunk),\n\t});\n\tconst legacyTimeoutMs = getExecutionTimeoutMs(options);\n"
+        }
+      ]
+    },
+    {
+      "package": "agent",
+      "path": "src/tools/eval.ts",
+      "original_sha256": "561a3607e67530b7716e0b8e694dad4a03c1e0943f5436204ca430f1555a66a7",
+      "patched_sha256": "3d16cf4881a40b792f6493d40f7749d8719b74866cd43db627c940b9e6dc1872",
+      "edits": [
+        {
+          "old": "import { type EvalBackendsAllowance, resolveAdvertisedEvalBackends, resolveEvalBackends } from \"./eval-backends\";\nimport { recordStatusEvent, type StatusEventLog } from \"@oh-my-pi/pi-tui/tools/eval\";\nimport { formatOutputNotice } from \"@oh-my-pi/pi-tui/tools/output-meta\";\nimport { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from \"./output-meta\";\nimport { ToolAbortError, throwIfAborted } from \"./tool-errors\";\nimport { hasWaitTool } from \"./wait\";\nimport { ToolError } from \"@oh-my-pi/pi-tui/tools/tool-errors\";\n",
+          "new": "import { type EvalBackendsAllowance, resolveAdvertisedEvalBackends, resolveEvalBackends } from \"./eval-backends\";\nimport { recordStatusEvent, type StatusEventLog } from \"@oh-my-pi/pi-tui/tools/eval\";\nimport { formatOutputNotice } from \"@oh-my-pi/pi-tui/tools/output-meta\";\nimport { resolveOutputSinkOptions } from \"./output-meta\";\nimport { ToolAbortError, throwIfAborted } from \"./tool-errors\";\nimport { hasWaitTool } from \"./wait\";\nimport { ToolError } from \"@oh-my-pi/pi-tui/tools/tool-errors\";\n"
+        },
+        {
+          "old": "\t\t\toutputSink = new OutputSink({\n\t\t\t\tartifactPath,\n\t\t\t\tartifactId,\n\t\t\t\theadBytes: resolveOutputSinkHeadBytes(session.settings),\n\t\t\t\tartifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),\n\t\t\t\tmaxColumns: resolveOutputMaxColumns(session.settings),\n\t\t\t\tonChunk: chunk => {\n\t\t\t\t\ttailBuffer.append(chunk);\n\t\t\t\t\tif (activeLiveCell) activeLiveCell.chars += chunk.length;\n",
+          "new": "\t\t\toutputSink = new OutputSink({\n\t\t\t\tartifactPath,\n\t\t\t\tartifactId,\n\t\t\t\t...resolveOutputSinkOptions(session.settings),\n\t\t\t\tonChunk: chunk => {\n\t\t\t\t\ttailBuffer.append(chunk);\n\t\t\t\t\tif (activeLiveCell) activeLiveCell.chars += chunk.length;\n"
+        }
+      ]
+    },
+    {
+      "package": "tui",
+      "path": "dist/types/tools/streaming-output.d.ts",
+      "original_sha256": "3673f680e216112b13ad69dddcf249c618fb9a7eef711f67b06d7bbce8021bec",
+      "patched_sha256": "d5d520391e253ba11a07ef9efdf028d8d072f9e0bf7727f2e3a8ab4239129cd6",
+      "edits": [
+        {
+          "old": "    elidedBytes?: number;\n    /** Lines elided from the middle when head-retain mode is active. */\n    elidedLines?: number;\n    /** Bytes dropped by the per-line column cap (sum across all lines). */\n    columnDroppedBytes?: number;\n    /** Number of distinct lines that hit the per-line column cap. */\n",
+          "new": "    elidedBytes?: number;\n    /** Lines elided from the middle when head-retain mode is active. */\n    elidedLines?: number;\n    /** Exact source-line counts retained before/after a middle marker. */\n    headLines?: number;\n    tailLines?: number;\n    /** A retained byte window may begin/end within a source line. */\n    partialByteWindows?: boolean;\n    /** Bytes dropped by the per-line column cap (sum across all lines). */\n    columnDroppedBytes?: number;\n    /** Number of distinct lines that hit the per-line column cap. */\n"
+        },
+        {
+          "old": "    artifactPath?: string;\n    artifactId?: string;\n    /**\n     * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head\n     * window and rolling tail window share this budget, so a composed\n     * `dump()` body never exceeds it (plus the elision marker).\n     */\n    spillThreshold?: number;\n    /**\n     * When > 0, the sink keeps the first `headBytes` of output in addition to\n     * the rolling tail window. Output between the two windows is elided\n     * (middle elision). Clamped to `spillThreshold / 2` so the tail keeps at\n     * least half the inline budget. Default 0 = tail-only behavior.\n     */\n    headBytes?: number;\n    /**\n     * Per-line byte cap. When > 0, lines wider than `maxColumns` bytes are\n     * truncated with an ellipsis at write time; remaining bytes up to the next\n",
+          "new": "    artifactPath?: string;\n    artifactId?: string;\n    /**\n     * Spill trigger in UTF-8 bytes. Explicit tail options preserve complete\n     * output up to this threshold, then apply independent preview windows.\n     * Without tail options this is also the shared inline body budget.\n     */\n    spillThreshold?: number;\n    /**\n     * Retain the first headBytes in addition to the rolling tail. Default 0\n     * is tail-only. Without tail options, clamped to spillThreshold / 2;\n     * otherwise this is an independent preview budget.\n     */\n    headBytes?: number;\n    /** Independent tail preview byte budget, applied only after spilling. */\n    tailBytes?: number;\n    /** Maximum preview lines per retained side, applied only after spilling. */\n    tailLines?: number;\n    /**\n     * Per-line byte cap. When > 0, lines wider than `maxColumns` bytes are\n     * truncated with an ellipsis at write time; remaining bytes up to the next\n"
+        }
+      ]
+    },
+    {
+      "package": "agent",
+      "path": "dist/types/tools/output-meta.d.ts",
+      "original_sha256": "d4ddacf2bbe22034c823894f03546bf06f9a4224b44e46434f30c0b86a77e82d",
+      "patched_sha256": "e3e280b4d6729b8c38d084df973553f2668858776ea5152547645facfbcd70a2",
+      "edits": [
+        {
+          "old": " */\nimport type { AgentTool, AgentToolContext, AgentToolResult } from \"@oh-my-pi/pi-agent-core\";\nimport type { Settings } from \"../config/settings.js\";\nimport { type OutputSummary, type TruncationResult } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport { type OutputMeta } from \"@oh-my-pi/pi-tui/tools/output-meta\";\n/** Input for {@link OutputMetaBuilder.limits}. `columnUnit` defaults to `chars`. */\nexport interface LimitsInput {\n",
+          "new": " */\nimport type { AgentTool, AgentToolContext, AgentToolResult } from \"@oh-my-pi/pi-agent-core\";\nimport type { Settings } from \"../config/settings.js\";\nimport { type OutputSummary, type OutputSinkOptions, type TruncationResult } from \"@oh-my-pi/pi-tui/tools/streaming-output\";\nimport { type OutputMeta } from \"@oh-my-pi/pi-tui/tools/output-meta\";\n/** Input for {@link OutputMetaBuilder.limits}. `columnUnit` defaults to `chars`. */\nexport interface LimitsInput {\n"
+        },
+        {
+          "old": "/** Create a new OutputMetaBuilder. */\nexport declare function outputMeta(): OutputMetaBuilder;\n/**\n * Resolve the OutputSink `headBytes` budget from session settings.\n * Exposed so streaming executors (bash/python/ssh/eval) can opt into\n * middle elision with the same per-user configuration.\n */\nexport declare function resolveOutputSinkHeadBytes(s: Settings | undefined): number;\n/**\n * Resolve the spill threshold (bytes) from session settings. Results above it\n * spill to an artifact; `read` caps its line pages at it so a file read pages\n",
+          "new": "/** Create a new OutputMetaBuilder. */\nexport declare function outputMeta(): OutputMetaBuilder;\n/**\n * Resolve all streaming capture limits from the same settings as central spill.\n * Preview windows apply only after the spill threshold is crossed.\n */\nexport declare function resolveOutputSinkOptions(s: Settings | undefined): Pick<OutputSinkOptions, \"spillThreshold\" | \"headBytes\" | \"tailBytes\" | \"tailLines\" | \"artifactMaxBytes\" | \"maxColumns\">;\n/**\n * Resolve the spill threshold (bytes) from session settings. Results above it\n * spill to an artifact; `read` caps its line pages at it so a file read pages\n"
+        }
+      ]
+    }
+  ]
+}

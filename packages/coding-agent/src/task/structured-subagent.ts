@@ -5,6 +5,30 @@
  * every decision that affects what a child may run lives here.
  */
 import * as fs from "node:fs/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { parseAgent } from "./agents";
+
+const completionRole = new AsyncLocalStorage<{path: string; sha256: string}>();
+export function withCompletionValidatorRole<T>(role: {path: string; sha256: string}, run: () => T): T {
+	return completionRole.run({path: role.path, sha256: role.sha256}, run);
+}
+function bindCompletionValidator(agent: AgentDefinition, effectiveAgent: AgentDefinition): AgentDefinition {
+	const expected = completionRole.getStore();
+	if (!expected) return effectiveAgent;
+	if (agent.name !== "completion_validator" || agent.source !== "user" || !agent.filePath ||
+		realpathSync(agent.filePath) !== realpathSync(expected.path)) throw new Error("Completion validator role provenance/policy refused");
+	const bytes = readFileSync(agent.filePath);
+	if (createHash("sha256").update(bytes).digest("hex") !== expected.sha256) throw new Error("Completion validator role provenance/policy refused");
+	const parsed = parseAgent(agent.filePath, bytes.toString("utf8"), "user", "warn");
+	if (JSON.stringify(agent) !== JSON.stringify(parsed) || agent.blocking !== true ||
+		(agent.spawns !== undefined && (!Array.isArray(agent.spawns) || agent.spawns.length !== 0))) {
+		throw new Error("Completion validator role provenance/policy refused");
+	}
+	// Empty frontmatter arrays are normalized to undefined by discovery.
+	return { ...effectiveAgent, spawns: [] };
+}
 import * as os from "node:os";
 import path from "node:path";
 import { $env, prompt, Snowflake } from "@oh-my-pi/pi-utils";
@@ -573,7 +597,7 @@ export async function resolveEffectiveSubagentPolicy(
 		}
 	}
 
-	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
+	const effectiveAgent = bindCompletionValidator(agent, planMode ? createPlanModeAgent(agent) : agent);
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
 	const structured = request.structured !== false || effectiveAgent.structured === true;
 	const schema = resolveSchema(request, effectiveAgent, structured);

@@ -2024,8 +2024,10 @@ export class Agent {
 			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
 		};
 
+		let nativeRequestAttemptId: string | undefined;
 		const config: AgentLoopConfig = {
 			model,
+			onNativeRequestAttemptId: attemptId => { nativeRequestAttemptId = attemptId; },
 			reasoning,
 			disableReasoning: this.#state.disableReasoning,
 			temperature: this.#temperature,
@@ -2287,6 +2289,7 @@ export class Agent {
 							errorMessage,
 							timestamp: Date.now(),
 						};
+			if (nativeRequestAttemptId !== undefined) errorMsg.nativeRequestAttemptId = nativeRequestAttemptId;
 
 			if (shouldEmitVisibleError) {
 				if (!turnOpen) {

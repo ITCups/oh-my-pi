@@ -1,0 +1,125 @@
+{
+  "version": "18.18.0",
+  "scope": "native_stream_invocation",
+  "files": [
+    {
+      "package": "pi-agent-core",
+      "path": "src/agent-loop.ts",
+      "originalSha256": "5b27bf13e2848a2ae5db3752bcbedbc6eadcf270a2f1b1f05dd03961b43cb8a1",
+      "patchedSha256": "706b82a0b37985ff8e82bc04cd6d7f72a7cbf8cbb71e57d4eb799a28ecd8f43d",
+      "edits": [
+        {
+          "startByte": 121,
+          "old": "",
+          "replacement": "import { randomUUID } from \"node:crypto\";\n"
+        },
+        {
+          "startByte": 80407,
+          "old": "",
+          "replacement": "\tconfig.onNativeRequestAttemptId?.(undefined);\n\tlet nativeRequestAttemptId: string | undefined;\n"
+        },
+        {
+          "startByte": 87340,
+          "old": "",
+          "replacement": "\t\tconfig.onNativeRequestAttemptId?.(undefined);\n"
+        },
+        {
+          "startByte": 87647,
+          "old": "",
+          "replacement": "\t\t\tnativeRequestAttemptId = randomUUID();\n\t\t\tconfig.onNativeRequestAttemptId?.(nativeRequestAttemptId);\n"
+        },
+        {
+          "startByte": 90929,
+          "old": "",
+          "replacement": "\t\t\t\t\tnativeRequestAttemptId,\n"
+        },
+        {
+          "startByte": 92242,
+          "old": "",
+          "replacement": "\t\t\t\t\tif (\"partial\" in event) event.partial.nativeRequestAttemptId = nativeRequestAttemptId;\n"
+        },
+        {
+          "startByte": 93169,
+          "old": "",
+          "replacement": "\t\t\t\t\t\tfinalMessage.nativeRequestAttemptId = nativeRequestAttemptId;\n"
+        },
+        {
+          "startByte": 104426,
+          "old": "",
+          "replacement": "\t\t\t\ttrailing.nativeRequestAttemptId = nativeRequestAttemptId;\n"
+        },
+        {
+          "startByte": 112329,
+          "old": "",
+          "replacement": "\tnativeRequestAttemptId: string | undefined,\n"
+        },
+        {
+          "startByte": 113127,
+          "old": "",
+          "replacement": "\tbase.nativeRequestAttemptId = nativeRequestAttemptId;\n"
+        }
+      ]
+    },
+    {
+      "package": "pi-agent-core",
+      "path": "src/agent.ts",
+      "originalSha256": "e841624f745f5499db27ba68bf0253ebb86bdbd20ba5b6808dd40511b45d5efc",
+      "patchedSha256": "9e2bf3a5edd3e865c3b417cd0fcd7c55280760aecd40baa0ab73930d000f1654",
+      "edits": [
+        {
+          "startByte": 75753,
+          "old": "",
+          "replacement": "\t\tlet nativeRequestAttemptId: string | undefined;\n"
+        },
+        {
+          "startByte": 75799,
+          "old": "",
+          "replacement": "\t\t\tonNativeRequestAttemptId: attemptId => { nativeRequestAttemptId = attemptId; },\n"
+        },
+        {
+          "startByte": 86241,
+          "old": "",
+          "replacement": "\t\t\tif (nativeRequestAttemptId !== undefined) errorMsg.nativeRequestAttemptId = nativeRequestAttemptId;\n"
+        }
+      ]
+    },
+    {
+      "package": "pi-agent-core",
+      "path": "src/types.ts",
+      "originalSha256": "52b1ff4e57510931301818f83e3c69c266b7b631d67a072470d38589f6ef1f91",
+      "patchedSha256": "45fa80f8ee1e4ff122f1ec763f941f9255f47e6551f4668a78d60f0a08fd4512",
+      "edits": [
+        {
+          "startByte": 8022,
+          "old": "",
+          "replacement": "\t/** Per-loop native stream invocation identity; cleared outside an active invocation. */\n\tonNativeRequestAttemptId?: (attemptId: string | undefined) => void;\n"
+        }
+      ]
+    },
+    {
+      "package": "pi-ai",
+      "path": "src/types.ts",
+      "originalSha256": "22ea739a7175ddd97b2f17a54fa9f876d17b972dc15e3a190848a5a358d5b95c",
+      "patchedSha256": "003869bba1c7e8f61a40c00d5abbe511646ad2dcdee4772adaaf88ff54574fa5",
+      "edits": [
+        {
+          "startByte": 55356,
+          "old": "",
+          "replacement": "\t/** Native stream invocation UUID, not a provider response ID or HTTP/billing receipt. */\n\tnativeRequestAttemptId?: string;\n"
+        }
+      ]
+    }
+  ],
+  "proofPins": [
+    {
+      "package": "pi-coding-agent",
+      "path": "src/session/agent-session.ts",
+      "sha256": "4229b34b834ac88546e66a4c3d2789a179fe247faca6bc442fea5a2bd2d685af"
+    },
+    {
+      "package": "pi-coding-agent",
+      "path": "src/session/session-manager.ts",
+      "sha256": "d2b4a5d852a4f4617ecd7a12710139a4b49fabd05ce2cacf3c9b8e89286e515f"
+    }
+  ]
+}

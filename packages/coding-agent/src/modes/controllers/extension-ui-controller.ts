@@ -3,6 +3,7 @@ import type { Component, OverlayHandle, TUI } from "@oh-my-pi/pi-tui";
 import { Container, Spacer, Text } from "@oh-my-pi/pi-tui";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
+import { bindNativeControlSession, nativeDialogsForSession } from "../../local-control/runtime-api";
 import { formatKeyHint, formatKeyHints, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type {
 	CompactOptions,
@@ -189,6 +190,7 @@ export class ExtensionUiController {
 	 * Initialize the hook system with TUI-based UI context.
 	 */
 	async initHooksAndCustomTools(): Promise<void> {
+		bindNativeControlSession(this.ctx.session, () => this.ctx.shutdown({ cancellable: false }));
 		// Create and set hook & tool UI context
 		const uiContext: ExtensionUIContext = {
 			timeoutStartsOnPresentation: true,
@@ -816,11 +818,38 @@ export class ExtensionUiController {
 		// strings/arrays here instead of throwing inside `sanitizeCarriageReturns`
 		// on the guest path or taking down the local render.
 		const normalized = normalizeDialogQuestions(questions);
-		return this.#raceGuestDialog(
-			dialogOptions,
+		const local = (signal: AbortSignal | undefined) => this.#raceGuestDialog(
+			{ ...dialogOptions, signal },
 			options => this.#showLocalAskDialog(normalized, options),
-			(host, signal) => this.#runGuestAskDialog(host, normalized, signal),
+			(host, remoteSignal) => this.#runGuestAskDialog(host, normalized, remoteSignal),
 		);
+		const broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());
+		if (!broker) return local(dialogOptions?.signal);
+		let localResult: ExtensionAskDialogResult | undefined;
+		const outcome = await broker.raceWithWinner(
+			{ kind: "ask", questions: normalized.map(question => ({
+				id: question.id, question: question.question, multi: question.multi,
+				options: question.options.map(option => ({ label: option.label, description: option.description })),
+			})) },
+			async localSignal => {
+				const result = await local(localSignal);
+				if (!localSignal.aborted) localResult = result;
+				return result;
+			},
+			dialogOptions?.signal,
+		);
+		// Native local notes/media/timeouts retain their full shape; remote answers are canonicalized below.
+		if (outcome.source === "local") return localResult;
+		const answer = outcome.answer;
+		if (answer === undefined) return undefined;
+		if (typeof answer !== "object") throw new Error("Unexpected native ask result");
+		if (answer.kind === "chat") return answer;
+		return { kind: "submit", results: normalized.map(question => {
+			const result = answer.results.find(item => item.id === question.id);
+			if (!result) throw new Error("Missing native ask answer");
+			return { ...result, question: question.question,
+				options: question.options.map(option => option.label), multi: question.multi ?? false };
+		}) };
 	}
 
 	/**
@@ -1200,6 +1229,25 @@ export class ExtensionUiController {
 	 * eventual result is returned.
 	 */
 	async #raceCollabDialog(
+		request: CollabUiRequestDraft,
+		signal: AbortSignal | undefined,
+		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+	): Promise<string | undefined> {
+		const broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());
+		if (broker) {
+			const spec = request.kind === "select"
+				? { kind: "select" as const, title: request.title,
+					options: request.options.map(option => typeof option === "string" ? option : option.label) }
+				: { kind: "input" as const, title: request.title, maxLength: 65536 };
+			const answer = await broker.race(spec,
+				localSignal => this.#raceExistingCollabDialog(request, localSignal, local), signal);
+			if (answer !== undefined && typeof answer !== "string") throw new Error("Unexpected native dialog answer");
+			return answer;
+		}
+		return this.#raceExistingCollabDialog(request, signal, local);
+	}
+
+	async #raceExistingCollabDialog(
 		request: CollabUiRequestDraft,
 		signal: AbortSignal | undefined,
 		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,

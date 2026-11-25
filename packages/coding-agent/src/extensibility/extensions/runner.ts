@@ -16,6 +16,7 @@ import type {
 	CredentialDisabledEvent,
 	ImageContent,
 	Model,
+	ProviderAttempt,
 	ProviderResponseMetadata,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
@@ -760,6 +761,74 @@ export class ExtensionRunner {
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
+	#completionGate?: (before: unknown, after: unknown, closing: boolean) => boolean;
+	#completionRole?: {path: string; sha256: string};
+	checkCompletionValidation(before: unknown, after: unknown, closing = true): boolean {
+		return this.#completionGate?.(before, after, closing) === true;
+	}
+	completionValidationCapabilities() {
+		return {gateRegistered: !!this.#completionGate, taskAvailable: !!this.#nativeToolResolver?.("task"), settingsAvailable: !!this.sessionSettings};
+	}
+	async dispatchCompletionValidator(assignment: string, selector: string, signal?: AbortSignal): Promise<{toolCallId: string; result: unknown}> {
+		if (!assignment.trim()) throw new Error("Missing completion validator assignment");
+		const resolved = this.#nativeToolResolver?.("task");
+		if (!resolved || !this.sessionSettings) throw new Error("Native task dispatch unavailable");
+		const { cfgTaskBatch, cfgTaskMaxEffort, cfgTaskSteps, perCallModelEnabled } = await import("../../task/settings");
+		if (!perCallModelEnabled(this.sessionSettings, "task")) throw new Error("Native per-call task model selection unavailable");
+		const match = /^([^/]+)\/([^:]+):(minimal|low|medium)$/.exec(selector);
+		if (!match || match[1] !== this.#getModel()?.provider) throw new Error("Completion review route requires an approved same-provider selector");
+		const order = ["minimal", "low", "medium", "high", "xhigh", "max"];
+		if (order.indexOf(match[3]) > order.indexOf(cfgTaskMaxEffort.get(this.sessionSettings))) throw new Error("Completion review effort exceeds native ceiling");
+		const item = {agent: "completion_validator", ...(cfgTaskSteps.get(this.sessionSettings) ? {steps: [assignment]} : {task: assignment}), solutionSpace: "independent requirements validation", model: selector};
+		const params = cfgTaskBatch.get(this.sessionSettings) ? {context: "Independently validate the registered deliverable against its original sources; report evidence-backed findings without implementation changes.", tasks: [item]} : item;
+		const expected = JSON.stringify(params);
+		let nativeResult: unknown;
+		let nativeEvidence: {content: unknown; details: unknown; isError: boolean} | undefined;
+		let executed = false;
+		const original = resolved.tool;
+		if (!this.#completionRole || !("assertCompletionValidator" in original) || typeof original.assertCompletionValidator !== "function") throw new Error("Trusted completion validator role unavailable");
+		original.assertCompletionValidator(this.#completionRole);
+		const role = this.#completionRole;
+		// Defer the task execution graph until an internal dispatch is requested.
+		const { withCompletionValidatorRole } = await import("../../task/structured-subagent");
+		const restricted = new Proxy(original, {
+			get(target, key) {
+				if (key === "execute") return async (id: string, actual: unknown, abort: AbortSignal | undefined, update: unknown, context: unknown) => {
+					if (executed || JSON.stringify(actual) !== expected) throw new Error("Completion validator task parameters changed");
+					executed = true;
+					nativeResult = await withCompletionValidatorRole(role, () => target.execute(id, actual as never, abort, update as never, context as never));
+					const raw = nativeResult as {content?: unknown; details?: unknown; isError?: boolean};
+					nativeEvidence = structuredClone({content: raw.content, details: raw.details, isError: raw.isError === true});
+					return nativeResult;
+				};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const { ExtensionToolWrapper } = await import("./wrapper");
+		let postflightRefused = false;
+		const guardedRunner = new Proxy(this, {
+			get(target, key) {
+				if (key === "runToolCallPreflightAfter") return async (...args: Parameters<typeof target.runToolCallPreflightAfter>) => {
+					const result = await target.runToolCallPreflightAfter(...args);
+					const checked = result ?? args[1];
+					if (!nativeEvidence || ((checked.isError === true) !== nativeEvidence.isError) ||
+						!Bun.deepEquals(checked.content, nativeEvidence.content) || !Bun.deepEquals(checked.details, nativeEvidence.details)) postflightRefused = true;
+					return result;
+				};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const toolCallId = "completion-validator-" + crypto.randomUUID();
+		const wrapped = await new ExtensionToolWrapper(restricted, guardedRunner).execute(toolCallId, params as never, signal, undefined, resolved.makeContext());
+		if (!executed || !nativeEvidence || postflightRefused || ((wrapped.isError === true) !== nativeEvidence.isError) ||
+			!Bun.deepEquals(wrapped.content, nativeEvidence.content) || !Bun.deepEquals(wrapped.details, nativeEvidence.details)) {
+			throw new Error("Completion validator wrapper refused or changed native evidence");
+		}
+		// Provider metadata may be added by the wrapper; findings and child details may not change.
+		return {toolCallId, result: nativeEvidence};
+	}
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -1859,6 +1928,11 @@ export class ExtensionRunner {
 			setInterval: (callback, ms, ...args) => this.#managedTimers.setInterval(callback, ms, ...args),
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
+			completionValidation: {
+				setGate: (gate, role) => { this.#completionGate = gate; this.#completionRole = role; },
+				capabilities: () => this.completionValidationCapabilities(),
+				dispatch: (assignment, selector, signal) => this.dispatchCompletionValidator(assignment, selector, signal),
+			},
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
@@ -2551,6 +2625,7 @@ export class ExtensionRunner {
 		payload: unknown,
 		model?: Model,
 		signal?: AbortSignal,
+		attemptDiagnostics = false,
 	): Promise<BeforeProviderRequestEventResult> {
 		if (!this.hasHandlers("before_provider_request")) return payload;
 		const ctx = this.createContext(model);
@@ -2564,6 +2639,7 @@ export class ExtensionRunner {
 				const event: BeforeProviderRequestEvent = {
 					type: "before_provider_request",
 					payload: currentPayload,
+					attemptDiagnostics,
 				};
 				const handlerResult = await this.#runHandlerWithTimeout(
 					handler,
@@ -2605,6 +2681,20 @@ export class ExtensionRunner {
 					metadata: response.metadata,
 				};
 				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs, undefined, signal);
+			}
+		}
+	}
+
+	/** Read-only lifecycle evidence, separate from payload-transform and HTTP-header hooks. */
+	async emitProviderAttempt(attempt: ProviderAttempt, model?: Model, sessionId?: string): Promise<void> {
+		if (!this.hasHandlers("provider_attempt")) return;
+		const ctx = this.createContext(model);
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.get("provider_attempt") ?? []) {
+				await this.#runHandlerWithTimeout(
+					handler, {type: "provider_attempt", ...attempt, sessionId}, ctx, ext,
+					extensionHandlerTimeoutMs, undefined, undefined,
+				);
 			}
 		}
 	}

@@ -23,6 +23,15 @@ In Tern, the toggle and menu stay in the command segment; replay controls live i
 
 Replay retains up to 20,000 records, 2 MiB output and 8 MiB payload; evictions are indicated. Effect badges are heuristic, not safety guarantees. Remote-script interiors are marked untraced; PTY/user-shell calls keep their plain command view.
 
+## Streaming output limits
+
+`tools.artifactSpillThreshold` triggers artifact capture (KiB). After spilling,
+`tools.artifactHeadBytes` and `tools.artifactTailBytes` independently bound the
+inline windows (KiB), and `tools.artifactTailLines` caps the lines in each window.
+Output below the spill threshold remains complete. A zero head keeps only the
+tail. Preview windows do not discard bytes from the artifact; its separate
+`tools.artifactMaxBytes` limit still applies.
+
 ## Memory backends
 
 The agent supports three mutually-exclusive memory backends, selected via the `memory.backend` setting (Settings → Memory tab, or `~/.omp/config.yml`):

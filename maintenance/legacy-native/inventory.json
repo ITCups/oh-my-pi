@@ -1,0 +1,62 @@
+[
+  {
+    "path": "maintenance/legacy-native/atlas-persistent/runtime-api.ts",
+    "source": "AI-Agents worktree atlas-client-integration, staged snapshot",
+    "sha256": "544c0a0ee7dc50348bed6d35eabff2214191428606e94de0653dd7cdd70cdf0b",
+    "activation": "preserved, not selected by runtime"
+  },
+  {
+    "path": "maintenance/legacy-native/atlas-persistent/attachments.ts",
+    "source": "AI-Agents worktree atlas-client-integration, staged snapshot",
+    "sha256": "e58cb02ed8c7dc87280bd8de1a212fbe2e496c63aff01e14b16695ee5cb5e5ac",
+    "activation": "preserved, not selected by runtime"
+  },
+  {
+    "path": "maintenance/legacy-native/atlas-persistent/dialogs.ts",
+    "source": "AI-Agents worktree atlas-client-integration, staged snapshot",
+    "sha256": "43a87245269006215700958bba8aec9b51459fabedcf526f8af1ad6669b75c7c",
+    "activation": "preserved, not selected by runtime"
+  },
+  {
+    "path": "maintenance/legacy-native/atlas-persistent/idle-policy.ts",
+    "source": "AI-Agents worktree atlas-client-integration, staged snapshot",
+    "sha256": "7e56a9d697de1875ebcb5ae6323d4f7db7339dc2f087f70f37f333a8fbb467fb",
+    "activation": "preserved, not selected by runtime"
+  },
+  {
+    "path": "maintenance/legacy-native/atlas-persistent/windows-attachments.ts",
+    "source": "AI-Agents worktree atlas-client-integration, staged snapshot",
+    "sha256": "b8baa588564ccea56d5cd9ff87dac13531073b46fc4b2c5d6d997d953e98c52a",
+    "activation": "preserved, not selected by runtime"
+  },
+  {
+    "path": "maintenance/legacy-native/atlas-persistent/platform-security.ts",
+    "source": "AI-Agents worktree atlas-client-integration, staged snapshot",
+    "sha256": "e6626343de55c8158ac646c18cbc7b0be7f6254c661a43e119b8c8224aa17233",
+    "activation": "preserved, not selected by runtime"
+  },
+  {
+    "path": "maintenance/legacy-native/atlas-persistent/patch-session-18.19.0.json",
+    "source": "AI-Agents worktree atlas-client-integration, staged snapshot",
+    "sha256": "b17678587358e0e16951e164ccffc584e5097194f088dadef961a3e71ff8767b",
+    "activation": "preserved, not selected by runtime"
+  },
+  {
+    "path": "maintenance/legacy-native/atlas-persistent/patch-18.19.0.json",
+    "source": "AI-Agents worktree atlas-client-integration, staged snapshot",
+    "sha256": "fb0df867a55c97916a8e6664d0871c943a320a06a955c880d76814296d61c8cf",
+    "activation": "preserved, not selected by runtime"
+  },
+  {
+    "path": "maintenance/legacy-native/streaming-limits-18.14.2.json",
+    "source": "oh-my-pi/patches/streaming-limits-18.14.2.json",
+    "sha256": "ac588d3fd4c6b9849db3809077fdadd9134bb8adf3191690d26d691512f1d0df",
+    "activation": "historical version provenance; current source carries the corresponding behavior"
+  },
+  {
+    "path": "maintenance/legacy-native/accounting-18.18.0.json",
+    "source": "oh-my-pi/native-accounting/patch-18.18.0.json",
+    "sha256": "78ad2b33b7df332284fc141bdfe9944a46d6a1f3a6de5d248922c2947267b3e3",
+    "activation": "historical version provenance; current source carries the corresponding behavior"
+  }
+]

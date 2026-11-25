@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Report distinct Codex transport-attempt identities and retry relationships without changing token counters.
+
 ## [18.19.0] - 2026-11-12
 
 ### Added

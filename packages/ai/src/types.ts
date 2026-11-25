@@ -422,6 +422,22 @@ export interface ProviderResponseMetadata {
 	metadata?: Record<string, unknown>;
 }
 
+/** Local transport-attempt evidence; not a provider billing receipt. */
+export interface ProviderAttempt {
+	phase: "start" | "complete" | "error";
+	nativeAttemptId?: string;
+	providerAttemptId: string;
+	payload?: unknown;
+	responseId?: string;
+	status?: number;
+	diagnostics: {
+		parentProviderAttemptId?: string;
+		transport: "websocket" | "sse";
+		retryReason?: "websocket_fallback" | "retry";
+		attempt: number;
+	};
+}
+
 export interface RawSseEvent {
 	event: string | null;
 	data: string;
@@ -663,6 +679,10 @@ export interface StreamOptions {
 	beforeDispatch?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
+	/** Native stream invocation UUID; never serialized into provider payloads. */
+	nativeRequestAttemptId?: string;
+	/** Read-only Codex transport lifecycle observer. Observer errors do not affect inference. */
+	onProviderAttempt?: (event: ProviderAttempt, model?: Model<Api>) => void | Promise<void>;
 	/**
 	 * Optional callback for inspecting or replacing provider payloads before sending.
 	 * Return undefined to keep the payload unchanged.
@@ -1327,6 +1347,8 @@ export interface AssistantMessage {
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
+	/** Native stream invocation UUID, not a provider response ID or HTTP/billing receipt. */
+	nativeRequestAttemptId?: string;
 	/**
 	 * Name of the upstream provider an aggregator routed this request to, as
 	 * reported in the response (e.g. OpenRouter's top-level `provider` field:

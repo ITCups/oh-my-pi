@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Require independent completion receipts before final todo/plan closure on supporting managed workflows.
+- Expose the opt-in native dialog broker for explicit local Atlas hosts.
+
+### Fixed
+
+- Preserve configured streaming head/tail and line limits without losing recoverable artifacts.
+
 ## [18.19.0] - 2026-11-12
 
 ### Breaking Changes
@@ -508,7 +517,6 @@
 - Out-of-credit provider errors now fail immediately instead of retrying for long periods; Retry works promptly once the account is funded.
 - DeepSeek-style `*** End` and `*** End Patch` markers are no longer written into files or truncate later edits
 - Composer prediction ghost text no longer vanishes when advisor messages arrive
-
 ## [18.16.0] - 2026-11-02
 
 ### Added

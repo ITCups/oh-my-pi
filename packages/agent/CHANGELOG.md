@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Preserve native stream invocation identities through callbacks, retries and persisted assistant results.
+
 ## [18.18.9] - 2026-11-11
 
 ### Added

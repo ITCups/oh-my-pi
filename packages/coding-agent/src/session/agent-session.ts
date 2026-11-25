@@ -11546,12 +11546,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#todo.phases;
 	}
 
+	#checkTodoCompletion(phases: TodoPhase[]): void {
+		if (this.#agentKind === "sub") return;
+		const before = this.#todo.phases;
+		const wasActive = before.some(phase => phase.tasks.some(task => task.status === "pending" || task.status === "in_progress" || task.status === "blocked"));
+		const remainsActive = phases.some(phase => phase.tasks.some(task => task.status === "pending" || task.status === "in_progress" || task.status === "blocked"));
+		const closing = wasActive && !remainsActive;
+		const permitted = this.#extensionRunner?.checkCompletionValidation(before, phases, closing);
+		if (closing && permitted !== true) {
+			throw new Error("completion-validation-required: final todo mutation was not applied");
+		}
+	}
+	completionValidationContract(): string { return "completion-validation-native-v1"; }
 	setTodoPhases(phases: TodoPhase[]): void {
+		this.#checkTodoCompletion(phases);
 		this.#todo.setPhases(phases);
 	}
 
 	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
 	commitTodoPhases(phases: TodoPhase[]): void {
+		this.#checkTodoCompletion(phases);
 		this.#todo.setPhases(phases);
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
 	}
@@ -12356,7 +12370,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.#clearSessionScopedToolState();
 			this.#clearCheckpointRuntimeState();
-			this.setTodoPhases([]);
+			this.#todo.setPhases([]);
 			this.#freshProviderSessionId = undefined;
 			this.#clearInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
