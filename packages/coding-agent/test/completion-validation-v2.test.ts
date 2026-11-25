@@ -11,6 +11,7 @@ import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { assertCompletionSnapshot } from "../src/task/completion-snapshot";
+import { assertPerCallModelApproved, PerCallModelError } from "../src/task/model-approval";
 
 describe("native completion v2", () => {
 	test("verifies complete snapshot contents and rejects drift and links", async () => {
@@ -105,5 +106,60 @@ describe("native completion v2", () => {
 			await manager.close();
 			auth.close();
 		}
+	});
+	test("admits exact active llama-cpp parent model for completion validation despite cloud allowlist", () => {
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			"task.perCallModelAllow": ["openai-codex/gpt-6.1-terra"],
+		});
+		const qwen = {
+			provider: "llama-cpp",
+			id: "/d/models/Qwen3.8-27B-UD-Q4_K_M.gguf",
+			name: "Qwen3.8",
+			api: "openai-completions",
+			baseUrl: "http://localhost:31200/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32768,
+			maxTokens: 4096,
+		} as any;
+		const otherLocal = { ...qwen, id: "/d/models/Other.gguf" } as any;
+		const registry = {
+			getAll: () => [qwen, otherLocal],
+			getAvailable: () => [qwen, otherLocal],
+		};
+		const parentIdentity = `${qwen.provider}/${qwen.id}`;
+		expect(() =>
+			assertPerCallModelApproved(
+				qwen,
+				{ settings, agentName: "completion_validator", parentModelPattern: parentIdentity },
+				registry,
+			),
+		).toThrow(PerCallModelError);
+		expect(() =>
+			assertPerCallModelApproved(
+				qwen,
+				{
+					settings,
+					agentName: "completion_validator",
+					parentModelPattern: parentIdentity,
+					allowExactParentIdentity: parentIdentity,
+				},
+				registry,
+			),
+		).not.toThrow();
+		expect(() =>
+			assertPerCallModelApproved(
+				otherLocal,
+				{
+					settings,
+					agentName: "completion_validator",
+					parentModelPattern: parentIdentity,
+					allowExactParentIdentity: parentIdentity,
+				},
+				registry,
+			),
+		).toThrow(PerCallModelError);
 	});
 });

@@ -474,6 +474,9 @@ function preflightPerCallModel(
 		agentModel: agent.model,
 		agentSource: agent.source,
 		parentModelPattern,
+		...(completionRole.getStore() && parentModelPattern?.startsWith("llama-cpp/")
+			? { allowExactParentIdentity: parentModelPattern }
+			: {}),
 		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
 	};
 	// A cold registry is checked again in the executor once models are loaded.

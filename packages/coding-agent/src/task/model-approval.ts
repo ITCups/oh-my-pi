@@ -65,6 +65,8 @@ export interface PerCallModelGrants {
 	agentRemoved?: boolean;
 	/** The parent's model at spawn, or its live model on each cold-revival request, including any `@upstream` pin. */
 	parentModelPattern?: string;
+	/** Exact active local provider identity (e.g. llama-cpp/<gguf>) admitted for host-bound completion validation. */
+	allowExactParentIdentity?: string;
 	/** Spawn-time selector preferences; unrelated later model usage cannot change a grant. */
 	matchPreferences?: ModelMatchPreferences;
 }
@@ -295,7 +297,11 @@ function computeGranted(
 	chat: Model<Api>[],
 	catalog: Model<Api>[],
 ): boolean {
-	if (!allowlistsAdmitIdentity(perCallAllowlists(grants.settings), target)) return false;
+	const admittedByParentLocal =
+		grants.allowExactParentIdentity !== undefined &&
+		grants.allowExactParentIdentity === target &&
+		grants.parentModelPattern === target;
+	if (!admittedByParentLocal && !allowlistsAdmitIdentity(perCallAllowlists(grants.settings), target)) return false;
 	return perCallModelGrantPatterns(grants).some(pattern => {
 		// Full-catalog literals win even when unavailable, so :low and [1m] never broaden a grant.
 		const exact = exactIdentity(pattern, catalog);
