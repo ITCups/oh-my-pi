@@ -2847,22 +2847,35 @@ export class EventController {
 			this.ctx.clearPinnedError();
 		}
 		const retryStartMs = Date.now();
-		const retryLabel = `Retrying (${event.attempt}/${event.maxAttempts})`;
+		const retryLabel =
+			event.recoveryRemainingMs === undefined
+				? `Retrying (${event.attempt}/${event.maxAttempts})`
+				: `Reconnecting · attempt ${event.attempt}`;
 		this.ctx.retryLoader = new Loader(
 			this.ctx.ui,
 			spinner => theme.fg("warning", spinner),
 			text => theme.fg("muted", text),
 			() => {
 				const remaining = Math.max(0, event.delayMs - (Date.now() - retryStartMs));
-				return `${retryLabel} in ${formatDuration(remaining)}…${this.#maintenanceEscHint()}`;
+				const recovery =
+					event.recoveryRemainingMs === undefined
+						? ""
+						: ` · ${formatDuration((event.recoveryElapsedMs ?? 0) + Date.now() - retryStartMs)} elapsed, ${formatDuration(Math.max(0, event.recoveryRemainingMs - (Date.now() - retryStartMs)))} recovery left`;
+				return `${retryLabel} in ${formatDuration(remaining)}…${recovery}${this.#maintenanceEscHint()}`;
 			},
 			getSymbolTheme().spinnerFrames,
 		);
 		this.ctx.retryLoader.setWorkingRow(
 			() => ({
-				label: `Retrying · attempt ${event.attempt} of ${event.maxAttempts}`,
+				label:
+					event.recoveryRemainingMs === undefined
+						? `Retrying · attempt ${event.attempt} of ${event.maxAttempts}`
+						: `${retryLabel} · ${formatDuration(Math.max(0, event.recoveryRemainingMs - (Date.now() - retryStartMs)))} recovery left`,
 				startedAt: retryStartMs,
-				variant: { kind: "retry", attempt: event.attempt, max: event.maxAttempts, delayMs: event.delayMs },
+				variant:
+					event.recoveryRemainingMs === undefined
+						? { kind: "retry" as const, attempt: event.attempt, max: event.maxAttempts, delayMs: event.delayMs }
+						: undefined,
 				interruptKey: this.ctx.maintenanceInterruptKey(),
 			}),
 			() => this.ctx.interruptFromPointer(),

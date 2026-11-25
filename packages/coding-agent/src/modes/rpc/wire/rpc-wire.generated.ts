@@ -940,6 +940,8 @@ export interface AutoRetryStartEvent {
 	delayMs: number;
 	errorMessage: string;
 	errorId?: number;
+	recoveryElapsedMs?: number;
+	recoveryRemainingMs?: number;
 }
 
 export interface AutoRetryEndEvent {

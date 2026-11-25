@@ -65,10 +65,13 @@ export type AgentSessionEvent =
 	| {
 			type: "auto_retry_start";
 			attempt: number;
+			/** Zero when recovery is bounded by elapsed time instead of attempts. */
 			maxAttempts: number;
 			delayMs: number;
 			errorMessage: string;
 			errorId?: number;
+			recoveryElapsedMs?: number;
+			recoveryRemainingMs?: number;
 	  }
 	| {
 			type: "auto_retry_end";
