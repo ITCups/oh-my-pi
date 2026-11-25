@@ -19,6 +19,12 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	bindNativeControlSession,
+	installNativeDialogs,
+	releaseNativeDialogs,
+	requestNativeStop,
+} from "../src/local-control/runtime-api";
 
 const BODY = "which files do you own?";
 /** A 1x1 PNG, so a message carries an image whose normalization a test can hold. */
@@ -75,6 +81,26 @@ describe("overlapping session switches", () => {
 		sessions.push(created);
 		return created;
 	}
+
+	it("native Stop fences direct Bash and session replacement without blocking unrelated sessions", async () => {
+		const target = createSession();
+		const other = createSession();
+		const binding = {
+			machine: "native-stop-test",
+			sessionId: target.sessionManager.getSessionId(),
+			generation: crypto.randomUUID(),
+		};
+		bindNativeControlSession(target, async () => {});
+		const broker = installNativeDialogs(binding);
+		try {
+			requestNativeStop(binding);
+			expect(() => target.executeBash("printf must-not-run")).toThrow("Persistent native host is stopping");
+			await expect(target.newSession()).rejects.toThrow("Persistent native host is stopping");
+			expect(await other.newSession()).toBe(true);
+		} finally {
+			releaseNativeDialogs(broker);
+		}
+	});
 
 	interface RefusedSwitch {
 		/** Lets the owner refuse the switch, now or as soon as the switch asks. */

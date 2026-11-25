@@ -57,3 +57,11 @@ bun packages/coding-agent/src/cli.ts --capabilities
 ```
 
 These deterministic scenarios use isolated profiles, synthetic providers and/or loopback servers, not paid inference. Windows activation and the pending persistent-host variants are not implied by a Linux check.
+
+## Atlas native port — isolated source, not activation
+
+Branch `atlas-client-integration` ports the persistent native SDK API, attachment fences, conservative idle evidence and AgentSession admission/outer-transition hooks from the archived variant into maintained source. The existing controller registration/dialog integration is retained, not patched again. Python/CJS machine hosting, transport, enrollment and recovery remain AI-Agents adapters.
+
+This port alone is not an AI-Agents caller cutover or installed runtime update. Superseded active AI-Agents hash-patch preparation still needs coordinated removal. Windows broker/IPC/Job/admission/helper repairs are owned by the Windows integration session; native execution remains held after owner-observed focus-stealing terminal windows. Linux checks do not certify Windows.
+
+Focused source checks: native dialog/real-tmux attachment/idle continuity tests passed16 cases. The overlapping SDK transition suite, including a new real-AgentSession regression rejecting direct Bash and identity replacement after Stop while permitting another session, passed16 cases/69 assertions. Dependencies were installed with the frozen lockfile and scripts disabled; the matching18.19.0 Linux modern addon is linked locally at `packages/natives/native/pi_natives.linux-x64-modern.node`. An initial shared dependency-directory alias made package imports resolve the original checkout, so its31-case pass is not port verification. After isolated dependency setup, one collection failed because workspace native loading bypasses the optional platform package; the explicit addon link repaired that setup failure before the16-case SDK check. No model request, owner-session migration, installation, deployment or push.

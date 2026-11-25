@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { assertNativePromptAdmission, fenceNativeSessionTransition } from "../local-control/runtime-api";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -1525,6 +1526,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#beginInFlight(): number {
+		assertNativePromptAdmission(this);
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
@@ -1563,6 +1565,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the agent counts as blocked on the user ({@link USER_AWAIT_ID}), so a peer's wait for its reply ends.
 	 */
 	async waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
+		assertNativePromptAdmission(this);
 		if (this.#userWaitCount++ === 0) {
 			this.#userWaitEndedTurn = this.#promptInFlightCount > 0;
 			this.#endComputerTurn();
@@ -3556,6 +3559,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#planInternalAbortPending = false;
 	}
 
+	/** Missing authoritative SDK job evidence is unknown, never idle. */
+	nativeIdleEvidence(): "idle" | "busy" | "unknown" {
+		const manager = this.#asyncJobManager;
+		if (!manager || this.#agentKind !== "main" || this.#isDisposed) return "unknown";
+		if (this.isStreaming || this.#promptInFlightCount || this.#admittedSubmissionCount ||
+			this.#userWaitCount || this.#abortInProgress || this.#forcedQueuedMessageDeliveryCount ||
+			this.isSessionTransitioning || this.#pendingNextTurnMessages.length ||
+			this.agent.hasQueuedMessages() || this.#irc.hasPending() || this.isBashRunning ||
+			this.hasPendingBashMessages || this.hasPendingAsyncWork() ||
+			manager.getRunningJobs().length || manager.hasPendingDeliveries()) return "busy";
+		for (const ref of AgentRegistry.global().list()) {
+			if (ref.id !== this.#agentId && !["idle", "parked", "aborted"].includes(ref.status)) return "busy";
+		}
+		return "idle";
+	}
+
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
 		const manager = this.#asyncJobManager;
 		return manager ? asyncJobSnapshot(manager, this.#agentId, options) : null;
@@ -3738,6 +3757,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #admitSubmission<T>(work: () => Promise<T>): Promise<T> {
+		assertNativePromptAdmission(this);
 		this.#admittedSubmissionCount++;
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
@@ -6415,15 +6435,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const turns = new Map(outerTurns);
 		turns.set(this, turn);
 		const disposedWhenRequested = this.#isDisposed;
+		let releaseNativeFence: (() => void) | undefined;
 		const run = (async () => {
 			try {
 				await previous;
+				if (fromOutside) releaseNativeFence = fenceNativeSessionTransition(this);
 				if (this.#isDisposed && !disposedWhenRequested) {
 					throw new Error("The session was disposed before this session transition could run.");
 				}
 				return await sessionTransitionTurnScope.run({ turns, body: { session: this, entered: false } }, rerun);
 			} finally {
-				void this.#releaseSessionTransitionTurn(turn, done, fromOutside);
+				void this.#releaseSessionTransitionTurn(turn, done, fromOutside, releaseNativeFence);
 			}
 		})();
 		if (!fromOutside) {
@@ -6440,8 +6462,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		turn: SessionTransitionTurn,
 		done: PromiseWithResolvers<void>,
 		fromOutside: boolean,
+		releaseNativeFence?: () => void,
 	): Promise<void> {
 		while (turn.nested.size > 0) await Promise.allSettled([...turn.nested]);
+		releaseNativeFence?.();
 		turn.released = true;
 		if (fromOutside) this.#queuedSessionTransitions--;
 		done.resolve();
@@ -13512,6 +13536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options.onRecorded Receives the `bashExecution` message the run is recorded as, once it is persisted or queued; a throw is logged
 	 */
 	executeBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {
+		assertNativePromptAdmission(this);
 		return this.#bash.executeBash(command, onChunk, options);
 	}
 

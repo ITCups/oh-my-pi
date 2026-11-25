@@ -4,6 +4,7 @@
 
 ### Added
 
+- Fence persistent native host attachment/session transitions and post-Stop admission, and expose conservative SDK idle evidence for explicit Atlas hosts.
 - Require independent completion receipts before final todo/plan closure on supporting managed workflows.
 - Expose the opt-in native dialog broker for explicit local Atlas hosts.
 
