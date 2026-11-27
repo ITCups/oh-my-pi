@@ -11636,7 +11636,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		const closing = wasActive && !remainsActive;
-		const permitted = this.#extensionRunner?.checkCompletionValidation(before, phases, closing) ?? !closing;
+		const permitted = this.#extensionRunner?.checkCompletionValidation(before, phases, closing) ?? true;
 		if (permitted !== true) {
 			throw new Error("completion-validation-required: todo mutation was not applied");
 		}

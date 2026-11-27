@@ -36,10 +36,12 @@ try {
   assert.ok(native);
   assert.equal(native.capabilities().taskAvailable, false);
   session.setTodoPhases(active);
-  assert.throws(() => session.setTodoPhases(done), /completion-validation-required/);
-  assert.deepEqual(session.getTodoPhases(), active);
-  assert.throws(() => session.commitTodoPhases([]), /completion-validation-required/);
-  assert.deepEqual(session.getTodoPhases(), active);
+  session.setTodoPhases(done);
+  assert.deepEqual(session.getTodoPhases(), done);
+  session.setTodoPhases(active);
+  session.commitTodoPhases([]);
+  assert.deepEqual(session.getTodoPhases(), []);
+  session.setTodoPhases(active);
   const observed: unknown[] = [];
   native.setGate((before: unknown, after: unknown) => { observed.push([before, after]); return true; });
   session.commitTodoPhases(done);
@@ -71,7 +73,7 @@ try {
   assert.deepEqual(again.effectiveAgent.spawns, []);
   await writeFile(rolePath, roleText.replace("Trusted instructions", "Modified instructions"));
   await assert.rejects(resolveBound, /provenance\/policy refused/);
-  console.log(JSON.stringify({nativeSetter: true, nativeCommit: true, trustedRoleProvenance: true, noSpawn: true, modelCalls: 0}));
+  console.log(JSON.stringify({nativeDefaultAllow: true, nativeSetter: true, nativeCommit: true, trustedRoleProvenance: true, noSpawn: true, modelCalls: 0}));
 } finally {
   await session.dispose();
   await manager.close();

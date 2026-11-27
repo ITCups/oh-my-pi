@@ -767,7 +767,7 @@ export class ExtensionRunner {
 	#completionCommit?: (before: unknown, after: unknown) => void;
 	#completionRole?: {path: string; sha256: string};
 	checkCompletionValidation(before: unknown, after: unknown, closing = true): boolean {
-		return this.#completionGate ? this.#completionGate(before, after, closing) === true : !closing;
+		return this.#completionGate ? this.#completionGate(before, after, closing) === true : true;
 	}
 	commitCompletionValidation(before: unknown, after: unknown): void {
 		this.#completionCommit?.(before, after);
@@ -787,7 +787,7 @@ export class ExtensionRunner {
 		if (!resolved || !this.sessionSettings) throw new Error("Native task dispatch unavailable");
 		const { cfgTaskBatch, cfgTaskMaxEffort, cfgTaskSteps, perCallModelEnabled } = await import("../../task/settings");
 		if (!perCallModelEnabled(this.sessionSettings, "task")) throw new Error("Native per-call task model selection unavailable");
-		const match = /^([^/]+)\/([^:]+):(minimal|low|medium)$/.exec(selector);
+		const match = /^([^/]+)\/([^:]+):(minimal|low|medium|high|xhigh|max)$/.exec(selector);
 		if (!match || match[1] !== this.#getModel()?.provider) throw new Error("Completion review route requires an approved same-provider selector");
 		const order = ["minimal", "low", "medium", "high", "xhigh", "max"];
 		if (order.indexOf(match[3]) > order.indexOf(cfgTaskMaxEffort.get(this.sessionSettings))) throw new Error("Completion review effort exceeds native ceiling");

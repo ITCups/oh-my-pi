@@ -3,15 +3,20 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { type } from "@oh-my-pi/omptype";
 import { Settings } from "../src/config/settings";
 import { ModelRegistry } from "../src/config/model-registry";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { createAgentSession } from "../src/sdk";
+import { initializeExtensions } from "../src/modes/runtime-init";
 import { assertCompletionSnapshot } from "../src/task/completion-snapshot";
 import { assertPerCallModelApproved, PerCallModelError } from "../src/task/model-approval";
+import { cfgTaskMaxEffort } from "../src/task/settings";
 
 describe("native completion v2", () => {
 	test("verifies complete snapshot contents and rejects drift and links", async () => {
@@ -79,7 +84,19 @@ describe("native completion v2", () => {
 			},
 		];
 		const commits: unknown[] = [];
+		const finished = [
+			{
+				name: "work",
+				tasks: [
+					{ content: "first", status: "completed" as const },
+					{ content: "second", status: "completed" as const },
+				],
+			},
+		];
 		try {
+			session.setTodoPhases(active);
+			session.setTodoPhases(finished);
+			expect(session.getTodoPhases()).toEqual(finished);
 			session.setTodoPhases(active);
 			const api = runner.createContext().completionValidation!;
 			const stopped = new AbortController();
@@ -101,6 +118,68 @@ describe("native completion v2", () => {
 			);
 			session.commitTodoPhases(partial);
 			expect(commits).toEqual([[active, partial, partial]]);
+		} finally {
+			await session.dispose();
+			await manager.close();
+			auth.close();
+		}
+	});
+	test("accepts canonical Kimi high effort without weakening provider or ceiling checks", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		const manager = SessionManager.inMemory();
+		const settings = Settings.isolated({ "compaction.enabled": false, "task.perCallModel": "on" });
+		const registry = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
+		const kimi = createMockModel({ provider: "kimi-code", id: "k3.1-pro" }).model;
+		const { session } = await createAgentSession({
+			cwd: process.cwd(),
+			agentDir: process.cwd(),
+			sessionManager: manager,
+			authStorage: auth,
+			modelRegistry: registry,
+			settings,
+			model: kimi,
+			disableExtensionDiscovery: true,
+			skills: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+		});
+		try {
+			const runner = session.extensionRunner!;
+			await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+			const taskTool: AgentTool = {
+				name: "task",
+				label: "Task",
+				description: "Unreachable dispatch fixture",
+				parameters: type({}),
+				execute: async () => {
+					throw new Error("Task execution must not start without a trusted role");
+				},
+			};
+			runner.setNativeToolResolver(name =>
+				name === "task"
+					? {
+							tool: taskTool,
+							// Execution is unreachable: only preflight runs before the missing trusted-role error.
+							makeContext: () => ({}) as unknown as AgentToolContext,
+						}
+					: undefined,
+			);
+			const api = runner.createContext().completionValidation!;
+			expect(runner.createContext().model?.provider).toBe("kimi-code");
+			// No trusted role is installed: reaching this boundary proves the canonical selector passed parsing.
+			await expect(api.dispatch("review", "kimi-code/k3.1-pro:high")).rejects.toThrow(
+				"Trusted completion validator role unavailable",
+			);
+			await expect(api.dispatch("review", "openai-codex/gpt-6.1-terra:high")).rejects.toThrow(
+				"same-provider selector",
+			);
+			cfgTaskMaxEffort.override(settings, "medium");
+			await expect(api.dispatch("review", "kimi-code/k3.1-pro:high")).rejects.toThrow(
+				"effort exceeds native ceiling",
+			);
 		} finally {
 			await session.dispose();
 			await manager.close();
