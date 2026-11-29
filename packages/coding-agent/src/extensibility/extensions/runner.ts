@@ -46,6 +46,8 @@ import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../s
 import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
+import { consumeOwnerInteraction, ownerActionIdentity } from "./owner-action";
+import { loadOwnerAuditKey, signOwnerAudit, verifyOwnerAudit } from "./owner-action-audit";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
 import type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
 import { extensionLinkClicksAvailable } from "@oh-my-pi/pi-tui/render/extension-links";
@@ -67,6 +69,8 @@ import type {
 	BeforeSubagentSpawnEventResult,
 	CompactOptions,
 	CompletionValidationSnapshot,
+	CompletionOwnerAction,
+	CompletionOwnerDecision,
 	ContextEvent,
 	ContextEventResult,
 	ContextUsage,
@@ -766,6 +770,60 @@ export class ExtensionRunner {
 	#completionGate?: (before: unknown, after: unknown, closing: boolean) => boolean;
 	#completionCommit?: (before: unknown, after: unknown) => void;
 	#completionRole?: {path: string; sha256: string};
+	#ownerActionEpoch = new AbortController();
+	#ownerActionReceipts = new Map<string, { identity: string; sessionId: string; anchor: string; navigation: number; signal: AbortSignal; consumed: boolean; auditKey: string }>();
+
+	/** Stop and tree/session transitions revoke pending and previously issued authority. */
+	invalidateOwnerActions(): void {
+		this.#ownerActionEpoch.abort();
+		this.#ownerActionEpoch = new AbortController();
+		this.#ownerActionReceipts.clear();
+	}
+
+	async confirmOwnerAction(action: CompletionOwnerAction, signal?: AbortSignal): Promise<CompletionOwnerDecision> {
+		const identity = ownerActionIdentity(action);
+		const proposal = Object.freeze(structuredClone(action));
+		const show = this.#uiContext.ownerActionDialog;
+		if (!show) return { status: "unsupported" };
+		const sessionId = this.sessionId;
+		const leaf = this.sessionManager.getLeafId();
+		const navigation = this.sessionManager.getBranchNavigationVersion();
+		const epoch = this.#ownerActionEpoch;
+		const combined = signal ? AbortSignal.any([signal, epoch.signal]) : epoch.signal;
+		if (combined.aborted) return { status: "stale" };
+		const evidence = await show(proposal, combined);
+		const explicit = consumeOwnerInteraction(evidence, proposal);
+		const auditKey = explicit ? await loadOwnerAuditKey(this.sessionManager, true) : undefined;
+		if (combined.aborted || sessionId !== this.sessionId || leaf !== this.sessionManager.getLeafId() ||
+			navigation !== this.sessionManager.getBranchNavigationVersion() ||
+			identity !== ownerActionIdentity(action)) return { status: "stale" };
+		if (!explicit || !auditKey) return { status: "rejected" };
+		const receiptId = crypto.randomUUID();
+		const anchor = this.sessionManager.appendCustomEntry("completion_owner_decision", undefined, (id, parentId) => ({
+			version: 1, receiptId, sessionId, branchAnchor: parentId, action: proposal,
+			signature: signOwnerAudit(auditKey, "decision", [receiptId, sessionId, id, parentId, identity]),
+			provenance: "native-local-form-explicit-submit", decision: "approved",
+		}));
+		this.#ownerActionReceipts.set(receiptId, { identity, sessionId, anchor, navigation, signal: combined, consumed: false, auditKey });
+		return { status: "approved", receiptId };
+	}
+
+	consumeOwnerAction(receiptId: string, action: CompletionOwnerAction): "authorized" | "already_consumed" | "rejected" {
+		const receipt = this.#ownerActionReceipts.get(receiptId);
+		if (!receipt || receipt.signal.aborted || receipt.sessionId !== this.sessionId || receipt.identity !== ownerActionIdentity(action) ||
+			receipt.navigation !== this.sessionManager.getBranchNavigationVersion() ||
+			!this.sessionManager.getBranchView().some(entry => entry.id === receipt.anchor)) return "rejected";
+		if (receipt.consumed) return "already_consumed";
+		// Persist before returning authority. Reloaded entries remain audit evidence only.
+		this.sessionManager.appendCustomEntry("completion_owner_decision_consumed", undefined, (id, parentId) => ({
+			version: 1, receiptId, sessionId: receipt.sessionId, decisionEntryId: receipt.anchor, actionIdentity: receipt.identity,
+			signature: signOwnerAudit(receipt.auditKey, "consumption", [
+				receiptId, receipt.sessionId, id, parentId, receipt.anchor, receipt.identity,
+			]),
+		}));
+		receipt.consumed = true;
+		return "authorized";
+	}
 	checkCompletionValidation(before: unknown, after: unknown, closing = true): boolean {
 		return this.#completionGate ? this.#completionGate(before, after, closing) === true : true;
 	}
@@ -773,7 +831,7 @@ export class ExtensionRunner {
 		this.#completionCommit?.(before, after);
 	}
 	completionValidationCapabilities() {
-		return {gateRegistered: !!this.#completionGate, taskAvailable: !!this.#nativeToolResolver?.("task"), settingsAvailable: !!this.sessionSettings};
+		return {gateRegistered: !!this.#completionGate, taskAvailable: !!this.#nativeToolResolver?.("task"), settingsAvailable: !!this.sessionSettings, ownerConfirmation: !!this.#uiContext.ownerActionDialog};
 	}
 	async dispatchCompletionValidator(assignment: string, selector: string, signal?: AbortSignal, snapshot?: CompletionValidationSnapshot): Promise<{toolCallId: string; result: unknown; snapshotId?: string}> {
 		snapshot = snapshot && structuredClone(snapshot);
@@ -997,6 +1055,7 @@ export class ExtensionRunner {
 		uiContext?: ExtensionUIContext,
 		mode: ExtensionMode = "print",
 	): void {
+		this.invalidateOwnerActions();
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
@@ -1948,6 +2007,9 @@ export class ExtensionRunner {
 				version: 2,
 				setGate: (gate, role, onCommit) => { this.#completionGate = gate; this.#completionRole = role; this.#completionCommit = onCommit; },
 				capabilities: () => this.completionValidationCapabilities(),
+				confirmOwnerAction: (action, signal) => this.confirmOwnerAction(action, signal ?? delegation?.signal),
+				consumeOwnerAction: (receiptId, action) => this.consumeOwnerAction(receiptId, action),
+				verifyOwnerAction: (receiptId, action) => verifyOwnerAudit(this.sessionManager, receiptId, action),
 				dispatch: (assignment, selector, signal, snapshot) => this.dispatchCompletionValidator(assignment, selector, signal, snapshot),
 			},
 			addAdditionalContext: delegation?.context?.addAdditionalContext,

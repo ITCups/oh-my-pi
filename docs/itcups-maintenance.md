@@ -68,6 +68,73 @@ package rebuild. Already loaded sessions retain their modules; use a fresh sessi
 after an approved refresh rather than restarting existing work.
 
 
+## Completion owner confirmation
+
+The optional `ctx.completionValidation` v2 bridge additionally exposes:
+
+```ts
+const action = {
+  kind: "correction" as const, // or "resume"
+  scopeId: "registered-scope",
+  originalTaskId: "original-owner-entry",
+  before: canonicalBeforeState,
+  after: canonicalProposedState,
+  explanation: "Differences, unknowns, recommendation, and what this gate blocks.",
+};
+const api = ctx.completionValidation;
+if (!api?.capabilities().ownerConfirmation) {
+  // Keep the affected gate; independent authorized implementation can continue.
+} else {
+  const decision = await api.confirmOwnerAction(action, signal);
+  if (decision.status === "approved" && decision.receiptId &&
+      api.consumeOwnerAction(decision.receiptId, action) === "authorized") {
+    // Apply the exact state mutation synchronously, without an intervening await.
+  }
+}
+```
+
+`before` and `after` must canonically encode the full managed state, including
+scope revision, original requirements, amendment/resume and dispatch identity.
+The native bridge binds all six fields to its session and tree navigation epoch.
+The adapter must recheck its current state before consumption; the host cannot
+infer state privately owned by an extension. Consumption returns `authorized`,
+`already_consumed`, or `rejected`; only the first permits a new mutation/dispatch.
+`already_consumed` is an idempotent acknowledgment, not another grant. Existing
+native child/model permissions and downstream cancellation still apply.
+
+The local TUI uses the real native question form with rejection selected by
+default and a two-minute inactivity timeout. Only its explicit submit callback
+can produce a bound affirmative decision. Display, timeout (even with approval
+selected), cancel, regular `ask` HTML/results, broker/collaboration replies and
+serialized provenance never authorize. Headless/RPC hosts without this surface
+return `unsupported`; other negative statuses are `rejected` and `stale`.
+Stop, branch/tree navigation, altered proposals and another session invalidate
+authority. Custom `completion_owner_decision` and
+`completion_owner_decision_consumed` entries retain audit provenance without
+changing owner chat attribution or original anchors. They are not live grants
+after reload. Genuine owner chat authorization remains an adapter-supported
+alternative; no digest typing is required for this native form.
+
+For audit snapshots, `await api.verifyOwnerAction(receiptId, action)` returns
+`{status: "verified", evidence: {version: 1, receiptId, sessionId,
+decisionEntryId, consumptionEntryId, action, provenance:
+"native-local-form-explicit-submit"}}`, or `{status: "rejected"}`. It verifies
+historical consumption only; it never authorizes another correction, resume or
+dispatch, including after Stop or reload. Both uniquely identified signed records
+must occur in order on the current branch and match the exact action/session;
+their native entry IDs and parent IDs are authenticated, preventing branch-copy
+transplants.
+Unsigned old records, forged custom entries, duplicate receipts and missing keys
+are rejected.
+
+Persistent sessions retain a private HMAC key in
+`<session-file>.owner-confirmation-key` (created with mode 0600). Preserve this
+sidecar with its session when backing up or moving it; absence makes historical
+verification unavailable, not approved. In-memory sessions retain no disk key.
+This authenticates evidence against arbitrary journal/custom-entry prose, not
+against trusted extensions or tools with arbitrary same-user filesystem/code
+access. Those capabilities already cross the native host trust boundary.
+
 ## Focused verification
 
 From this checkout, proof outputs may be written to a private temporary directory:

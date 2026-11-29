@@ -12275,6 +12275,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
 	}): Promise<void> {
+		this.#extensionRunner?.invalidateOwnerActions();
 		const userInterrupt = options?.reason === USER_INTERRUPT_LABEL;
 		if (userInterrupt && options?.deliverQueuedMessages !== true) this.#sessionStopPaused = true;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
@@ -14617,6 +14618,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.branch(entryId));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		this.#extensionRunner?.invalidateOwnerActions();
 		const selectedEntry = this.sessionManager.getEntry(entryId);
 
 		if (selectedEntry?.type !== "message" || selectedEntry.message.role !== "user") {
@@ -14923,6 +14925,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		this.#extensionRunner?.invalidateOwnerActions();
 		await this.#bash.flushPending();
 		const oldLeafId = this.sessionManager.getLeafId();
 
