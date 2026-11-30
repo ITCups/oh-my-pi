@@ -4,6 +4,7 @@
 
 ### Added
 
+- Expose read-only pending-user-interaction state to extensions across TUI, RPC/print, ACP and direct session contexts so coordination wakes can defer while native dialogs are open.
 - Add action-bound completion correction/resume confirmation through the native question form with authenticated reload-safe audit evidence; reject unattended defaults, forged answers, stale branches and approvals revoked by Stop.
 - Add native completion v2 snapshot dispatch with original-session authorization, snapshot cwd/root execution, pre/post integrity and cancellation checks, native snapshot identity binding, and post-commit todo callbacks for independent task-scope sealing.
 - Add opt-in same-model connection recovery windows with visible remaining time, cancellation, and terminal TLS certificate errors.

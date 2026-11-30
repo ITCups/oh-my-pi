@@ -380,6 +380,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, and `suppressContinuation`
 - `isIdle()`, `hasPendingMessages()`, `abort()`
+- `hasPendingUserInteraction?()`: read-only native dialog state, independent of streaming. `true` means at least one `waitForUser` dialog is open; `false` establishes that those dialogs are clear. An absent method or `undefined` means the host cannot establish state, not that it is safe to start a turn. Coordination extensions must preserve this distinction and also check active tools, owner Stop and plan-review state.
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable, `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`)
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected

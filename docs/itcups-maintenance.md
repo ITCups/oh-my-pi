@@ -8,6 +8,20 @@ This fork is the authoritative native source. Resolve its checkout with `phub pa
 
 AI-Agents owns personal instructions, model routing, managed installer/launcher, tracker/usage capture, completion-validation adapter and acceptance policy, Atlas host/transport integration and recovery journals. It consumes this source through `install-omp --omp-source PATH`; normal owner installs also resolve Project Hub slug `oh-my-pi` and retain the selected source. Configuration/auth/history do not belong in this fork.
 
+## Coordination dialog observation
+
+`AgentSession.hasPendingUserInteraction` and optional extension context method
+`ctx.hasPendingUserInteraction()` expose the native `waitForUser` counter without
+reading dialog contents or granting input authority. The observation stays true
+until every nested user wait settles, including rejection. Native mode bindings
+provide the observation; an unbound/older host returns `undefined` or has no method,
+which is unknown rather than evidence that dialogs are closed.
+
+Reason-bound tracker activation belongs to AI-Agents. Its eager-wake adapter must
+defer on true/unknown dialog state, in addition to preserving owner Stop, active
+tools and plan-review guards. This native source change is not an installation,
+reload or activation of existing sessions.
+
 ## Migration inventory
 
 | Source family | Maintained destination | Disposition |
