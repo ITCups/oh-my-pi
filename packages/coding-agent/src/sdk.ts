@@ -4908,6 +4908,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					onProviderAttempt: streamModel.api === "openai-codex-responses" &&
 						extensionRunner.hasHandlers("provider_attempt")
 						? (event, eventModel) => extensionRunner.emitProviderAttempt(event, eventModel, attemptSessionId) : undefined,
+					onProviderLifecycle: extensionRunner.hasHandlers("provider_lifecycle")
+						? (event, eventModel) => extensionRunner.emitProviderLifecycle(event, eventModel, attemptSessionId) : undefined,
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
 						if (streamModel.api === "openai-codex-responses" &&

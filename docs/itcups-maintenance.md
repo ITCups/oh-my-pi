@@ -8,6 +8,20 @@ This fork is the authoritative native source. Resolve its checkout with `phub pa
 
 AI-Agents owns personal instructions, model routing, managed installer/launcher, tracker/usage capture, completion-validation adapter and acceptance policy, Atlas host/transport integration and recovery journals. It consumes this source through `install-omp --omp-source PATH`; normal owner installs also resolve Project Hub slug `oh-my-pi` and retain the selected source. Configuration/auth/history do not belong in this fork.
 
+## Coordination dialog observation
+
+`AgentSession.hasPendingUserInteraction` and optional extension context method
+`ctx.hasPendingUserInteraction()` expose the native `waitForUser` counter without
+reading dialog contents or granting input authority. The observation stays true
+until every nested user wait settles, including rejection. Native mode bindings
+provide the observation; an unbound/older host returns `undefined` or has no method,
+which is unknown rather than evidence that dialogs are closed.
+
+Reason-bound tracker activation belongs to AI-Agents. Its eager-wake adapter must
+defer on true/unknown dialog state, in addition to preserving owner Stop, active
+tools and plan-review guards. This native source change is not an installation,
+reload or activation of existing sessions.
+
 ## Migration inventory
 
 | Source family | Maintained destination | Disposition |
@@ -167,3 +181,5 @@ Strict adoption acquires the target lease before rereading its authoritative his
 The focused startup/adoption/move and overlapping-transition checks passed 25 cases/110 assertions before the final direct-adoption repair. Its focused ownership regression file then passed 5 cases/25 assertions, including a separate process proving that blob-resolution failure cannot release the original history to another owner. Full prepared-snapshot and host checks follow in the AI-Agents integration record; these source checks do not establish Windows execution or activation.
 
 The resumed integration merges the current `itcups/18.19.0` maintenance branch without upgrading upstream. Focused ownership, real-tmux attachment, idle, dialogs and stop-budget checks pass38 tests/663 assertions against this integrated source. The owner now authorizes verified task-branch publication and reversible Linux activation for future launches; existing sessions remain untouched and Windows native execution remains held.
+
+The installed future-launch binding subsequently proved to select `integration/lifecycle-activation` at `bbc174ed65`, not the maintenance branch alone. Integrate that complete source before changing launchers; do not replace its lifecycle observations or active wake behavior with the earlier Atlas snapshot. The combined Atlas/activated-runtime source passes43 focused tests/688 assertions, including lifecycle provider observations, native controls, user interaction and mutation metrics. Existing loaded sessions are not restarted by this source merge.

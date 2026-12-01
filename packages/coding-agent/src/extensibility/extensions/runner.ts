@@ -17,6 +17,7 @@ import type {
 	ImageContent,
 	Model,
 	ProviderAttempt,
+	ProviderLifecycle,
 	ProviderResponseMetadata,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
@@ -617,6 +618,7 @@ export class ExtensionRunner {
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
 	#isIdleFn: () => boolean = () => true;
+	#hasPendingUserInteractionFn?: () => boolean;
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
@@ -1085,6 +1087,7 @@ export class ExtensionRunner {
 		// Context actions (required)
 		this.#getModel = contextActions.getModel;
 		this.#isIdleFn = contextActions.isIdle;
+		this.#hasPendingUserInteractionFn = contextActions.hasPendingUserInteraction;
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.#shutdownHandler = contextActions.shutdown;
@@ -1954,6 +1957,7 @@ export class ExtensionRunner {
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
 			isIdle: () => this.#isIdleFn(),
+			hasPendingUserInteraction: () => this.#hasPendingUserInteractionFn?.(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
@@ -2781,6 +2785,20 @@ export class ExtensionRunner {
 			}
 		}
 	}
+	/** Metadata-only provider observations never run on the request critical path. */
+	async emitProviderLifecycle(event: ProviderLifecycle, model?: Model, sessionId?: string): Promise<void> {
+		if (!this.hasHandlers("provider_lifecycle")) return;
+		const ctx = this.createContext(model);
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.get("provider_lifecycle") ?? []) {
+				await this.#runHandlerWithTimeout(
+					handler, {type: "provider_lifecycle", ...event, sessionId}, ctx, ext,
+					extensionHandlerTimeoutMs, undefined, undefined,
+				);
+			}
+		}
+	}
+
 
 	async emitBeforeAgentStart(
 		prompt: string,

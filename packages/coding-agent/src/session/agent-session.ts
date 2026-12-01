@@ -1586,6 +1586,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Dialog state is independent of model streaming, including forms opened while idle. */
+	get hasPendingUserInteraction(): boolean {
+		return this.#userWaitCount > 0;
+	}
+
 	/**
 	 * Computer runs keep the display awake until {@link #endComputerTurn}. Only a top-level session marks turns: a
 	 * subagent's turn can end mid-way through its parent's, so its runs keep the native grace period instead.
@@ -9929,6 +9934,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model ?? undefined,
 			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined),
 			isIdle: () => !this.isStreaming,
+			hasPendingUserInteraction: () => this.hasPendingUserInteraction,
 			abort: () => {
 				void this.abort();
 			},

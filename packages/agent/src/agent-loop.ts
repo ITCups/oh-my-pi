@@ -2,7 +2,7 @@
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
@@ -2937,6 +2937,18 @@ interface PreparedToolCall {
 	/** Transform failure retained for execution's scheduled error result. */
 	transformError?: unknown;
 	validationErrorMessage?: string;
+	contractSha256?: string;
+	/** Structural proof of an original model call rejected before execution. */
+	invocationFailure?: {
+		invocation_id: string;
+		invocation_kind: "tool" | "mcp" | "process";
+		name: string;
+		contract_sha256: string;
+		failure_code: "invalid_arguments" | "unknown_tool";
+		responsibility: "agent";
+		evidence_basis: "validation" | "dispatch";
+		state: "failure";
+	};
 	blocked?: boolean;
 	blockReason?: string;
 	prepareError?: unknown;
@@ -3176,6 +3188,9 @@ async function prepareToolCallDispatch(
 			toolCall.name = tool.name;
 		}
 		const entry: PreparedToolCall = { tool, args: toolCall.arguments as Record<string, unknown> };
+		if (tool && process.env.PI_TOOL_MUTATION_METRICS === "1") {
+			entry.contractSha256 = createHash("sha256").update(JSON.stringify(toolWireSchema(tool))).digest("hex");
+		}
 		prepared.set(toolCall.id, entry);
 		let argsForExecution = toolCall.arguments as Record<string, unknown>;
 		if (intentTracing) {
@@ -3198,7 +3213,7 @@ async function prepareToolCallDispatch(
 				}
 			}
 		}
-		const validate = (args: Record<string, unknown>): Record<string, unknown> | undefined => {
+		const validate = (args: Record<string, unknown>, modelAuthored = true): Record<string, unknown> | undefined => {
 			try {
 				if (!tool) {
 					throw new Error(formatToolNotFoundMessage(toolCall.name, context.tools, suggestFallbackToolNames?.()));
@@ -3209,6 +3224,22 @@ async function prepareToolCallDispatch(
 				entry.args = parseFailed ? { __parseError: args.__parseError } : args;
 				entry.validationErrorMessage =
 					validationError instanceof Error ? validationError.message : String(validationError);
+				// A hook revision, denied approval or a valid tool's runtime error is
+				// not evidence of agent misuse. Retain only the original rejection.
+				if (modelAuthored) {
+					entry.invocationFailure = {
+						invocation_id: toolCall.id,
+						invocation_kind: toolCall.name === "bash" ? "process" : toolCall.name.startsWith("mcp_") ? "mcp" : "tool",
+						name: toolCall.name,
+						contract_sha256: createHash("sha256")
+							.update(JSON.stringify(tool ? toolWireSchema(tool) : context.tools.map(t => t.name).sort()))
+							.digest("hex"),
+						failure_code: tool ? "invalid_arguments" : "unknown_tool",
+						responsibility: "agent",
+						evidence_basis: tool ? "validation" : "dispatch",
+						state: "failure",
+					};
+				}
 				return undefined;
 			}
 		};
@@ -3238,7 +3269,7 @@ async function prepareToolCallDispatch(
 		}
 		if (beforeResult?.args !== undefined) {
 			// Revalidate: a hook revision is untrusted input to the tool schema.
-			const revised = validate(beforeResult.args);
+			const revised = validate(beforeResult.args, false);
 			if (revised === undefined) continue;
 			// Bake the revision into the message itself. On the streamed path this
 			// precedes every consumer snapshot, so there is exactly one version of
@@ -3430,6 +3461,8 @@ async function executeToolCalls(
 			toolResultMessage: undefined as ToolResultMessage | undefined,
 			resultEmitted: false,
 			validationErrorMessage: prepared.validationErrorMessage,
+			invocationFailure: prepared.invocationFailure,
+			contractSha256: prepared.contractSha256,
 			blocked: prepared.blocked === true,
 			blockReason: prepared.blockReason,
 			prepareError: prepared.prepareError,
@@ -3547,6 +3580,21 @@ async function executeToolCalls(
 	const emitToolResult = (record: (typeof records)[number], result: AgentToolResult<any>, isError: boolean): void => {
 		if (record.resultEmitted) return;
 		const { toolCall } = record;
+		if (!isError && record.started && record.contractSha256) {
+			result = {
+				...result,
+				details: {
+					...result.details,
+					observability_invocation_success: {
+						invocation_id: toolCall.id,
+						invocation_kind: toolCall.name === "bash" ? "process" : toolCall.name.startsWith("mcp_") ? "mcp" : "tool",
+						name: toolCall.name,
+						contract_sha256: record.contractSha256,
+						state: "success",
+					},
+				},
+			};
+		}
 		if (!record.started) {
 			stream.push({
 				type: "tool_execution_start",
@@ -3625,7 +3673,11 @@ async function executeToolCalls(
 				record,
 				{
 					content: [{ type: "text" as const, text: record.validationErrorMessage }],
-					details: { isError: true, error: record.validationErrorMessage },
+					details: {
+						isError: true,
+						error: record.validationErrorMessage,
+						...(record.invocationFailure ? { observability_invocation: record.invocationFailure } : {}),
+					},
 				},
 				true,
 			);

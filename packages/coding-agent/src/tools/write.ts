@@ -66,6 +66,7 @@ import { outputMeta } from "./output-meta";
 import { formatPathRelativeToCwd, probeLiteralPathExists, specialFileKind } from "./path-utils";
 import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
 import { enforcePlanModeWrite, resolvePlanPath, targetsLocalSandbox } from "./plan-mode-guard";
+import { mutationMetrics } from "./mutation-metrics";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
@@ -1191,50 +1192,79 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				};
 			}
 
-			const { writethrough, deferred } = this.#lspWritethrough();
-			const diagnostics = await writethrough(absolutePath, writeContent, signal, undefined, batchRequest, dst =>
-				deferred?.begin(dst),
-			);
-			if (!deferred || batchRequest?.flush === false) {
-				this.session.bumpFileMutationVersion?.(absolutePath);
-			}
-			const finalContent = diagnostics.finalContent;
-			const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, finalContent);
+			const captureMutation = process.env.PI_TOOL_MUTATION_METRICS === "1";
+			let expectedMutationContent: string | undefined;
+			const performWrite = async () => {
+				const { writethrough, deferred } = this.#lspWritethrough();
+				const diagnostics = await writethrough(absolutePath, writeContent, signal, undefined, batchRequest, dst =>
+					deferred?.begin(dst),
+				);
+				if (!deferred || batchRequest?.flush === false) {
+					this.session.bumpFileMutationVersion?.(absolutePath);
+				}
+				const finalContent = diagnostics.finalContent;
+				expectedMutationContent = finalContent;
+				const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, finalContent);
 
-			const header = maybeWriteSnapshotHeader(this.session, absolutePath, finalContent, displayPath);
-			const finalBytes = finalContent === writeContent ? writeBytes : Buffer.byteLength(finalContent, "utf8");
-			const writeLine = `Successfully wrote ${finalBytes} bytes to ${displayPath}`;
-			let resultText = header ? `${header}\n${writeLine}` : writeLine;
-			if (stripped) {
-				resultText += `\nNote: auto-stripped hashline display prefixes from content before writing.`;
-			}
-			// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
-			const conventionNote =
-				batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
-			if (conventionNote) {
-				resultText += `\n${conventionNote}`;
-			}
-			if (madeExecutable) {
-				resultText += `\n${EXECUTABLE_NOTICE}`;
-			}
-			if (!diagnostics.diagnostics) {
+				const header = maybeWriteSnapshotHeader(this.session, absolutePath, finalContent, displayPath);
+				const finalBytes = finalContent === writeContent ? writeBytes : Buffer.byteLength(finalContent, "utf8");
+				const writeLine = `Successfully wrote ${finalBytes} bytes to ${displayPath}`;
+				let resultText = header ? `${header}\n${writeLine}` : writeLine;
+				if (stripped) {
+					resultText += `\nNote: auto-stripped hashline display prefixes from content before writing.`;
+				}
+				// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
+				const conventionNote =
+					batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
+				if (conventionNote) {
+					resultText += `\n${conventionNote}`;
+				}
+				if (madeExecutable) {
+					resultText += `\n${EXECUTABLE_NOTICE}`;
+				}
+				if (!diagnostics.diagnostics) {
+					return {
+						content: [{ type: "text", text: resultText }],
+						details: { resolvedPath: absolutePath, madeExecutable: madeExecutable || undefined },
+					};
+				}
+
 				return {
 					content: [{ type: "text", text: resultText }],
-					details: { resolvedPath: absolutePath, madeExecutable: madeExecutable || undefined },
+					details: {
+						resolvedPath: absolutePath,
+						diagnostics: diagnostics.diagnostics,
+						madeExecutable: madeExecutable || undefined,
+						meta: outputMeta()
+							.diagnostics(diagnostics.diagnostics.summary, diagnostics.diagnostics.messages ?? [])
+							.get(),
+					},
 				};
-			}
-
-			return {
-				content: [{ type: "text", text: resultText }],
-				details: {
-					resolvedPath: absolutePath,
-					diagnostics: diagnostics.diagnostics,
-					madeExecutable: madeExecutable || undefined,
-					meta: outputMeta()
-						.diagnostics(diagnostics.diagnostics.summary, diagnostics.diagnostics.messages ?? [])
-						.get(),
-				},
 			};
+			if (!captureMutation) return performWrite();
+			// Share the native file lock with other cooperating mutations. A bounded
+			// preimage and verified postimage describe this write, never the dirty tree.
+			return withFileLock(absolutePath, async () => {
+				let before: string | undefined;
+				try {
+					const file = Bun.file(absolutePath);
+					if ((await file.stat()).size <= 2 * 1024 * 1024) before = await file.text();
+				} catch (error) {
+					if (isEnoent(error)) before = "";
+				}
+				const result = await performWrite();
+				if (before !== undefined && expectedMutationContent !== undefined
+					&& Buffer.byteLength(expectedMutationContent, "utf8") <= 2 * 1024 * 1024
+					&& !before.includes("\0") && !expectedMutationContent.includes("\0")) {
+					const after = await Bun.file(absolutePath).text().catch(() => undefined);
+					if (after === expectedMutationContent) {
+						Object.assign(result.details, {
+							observability_mutation: mutationMetrics(before, after, _toolCallId),
+						});
+					}
+				}
+				return result;
+			}, { signal });
 		});
 	}
 }
