@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.workspace.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@oh-my-pi/pi-ai": ["../../ai/src/index.ts"],
+      "@oh-my-pi/pi-ai/*": ["../../ai/src/*", "../../ai/src/*/index.ts"],
+      "@oh-my-pi/pi-agent-core": ["../../agent/src/index.ts"],
+      "@oh-my-pi/pi-agent-core/*": ["../../agent/src/*", "../../agent/src/*/index.ts"],
+      "@oh-my-pi/pi-coding-agent": ["../src/index.ts"],
+      "@oh-my-pi/pi-coding-agent/*": ["../src/*", "../src/*/index.ts"]
+    }
+  }
+}

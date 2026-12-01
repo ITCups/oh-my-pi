@@ -1342,7 +1342,7 @@ function createCodexRequestContext(
 		codexClientVersion,
 		transformedBody,
 		rawRequestDump,
-		attemptObserver: options?.onProviderAttempt ? new ProviderAttemptObserver(options, model) : undefined,
+		attemptObserver: options?.onProviderAttempt || options?.onProviderLifecycle ? new ProviderAttemptObserver(options, model) : undefined,
 	};
 }
 

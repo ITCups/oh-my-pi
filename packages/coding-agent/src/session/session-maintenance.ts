@@ -3831,8 +3831,21 @@ export class SessionMaintenance {
 						// summary requests in parallel (chatgpt-codex review on
 						// #3751).
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							return stream.result();
+							const runner = this.#host.extensionRunner;
+							const sessionId = this.#host.sessionId();
+							const nativeAttemptId = crypto.randomUUID();
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, {
+								...requestOptions, nativeRequestAttemptId: nativeAttemptId,
+								onProviderLifecycle: runner?.hasHandlers("provider_lifecycle")
+									? (event, model) => runner.emitProviderLifecycle(event, model, sessionId) : undefined,
+							});
+							const result = await stream.result();
+							if (runner?.hasHandlers("compaction_usage") && result.stopReason !== "error" && result.stopReason !== "aborted") {
+								void runner.emit({ type: "compaction_usage", sessionId, nativeAttemptId,
+									provider: result.provider, model: result.model, responseId: result.responseId,
+									timestamp: result.timestamp, usage: result.usage }).catch(() => {});
+							}
+							return result;
 						},
 					},
 				);

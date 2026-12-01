@@ -57,6 +57,7 @@ import type {
 	Model,
 	ModelSpec,
 	ProviderAttempt,
+	ProviderLifecycle,
 	ProviderResponseMetadata,
 	ServiceTier,
 	ServiceTierByFamily,
@@ -1256,6 +1257,23 @@ export interface ProviderAttemptEvent extends ProviderAttempt {
 	type: "provider_attempt";
 	sessionId?: string;
 }
+export interface ProviderLifecycleEvent extends ProviderLifecycle {
+	type: "provider_lifecycle";
+	sessionId?: string;
+}
+/** Exact native auxiliary request receipt, without summary or prompt content. */
+export interface CompactionUsageEvent {
+	type: "compaction_usage";
+	sessionId: string;
+	nativeAttemptId: string;
+	provider: string;
+	model: string;
+	responseId?: string;
+	timestamp: number;
+	usage: AssistantMessage["usage"];
+}
+
+
 
 /**
  * Fired before an ordinary prompt or an actually dequeued user-containing batch reaches the provider
@@ -1744,6 +1762,8 @@ export type ExtensionEvent =
 	| BeforeProviderRequestEvent
 	| AfterProviderResponseEvent
 	| ProviderAttemptEvent
+	| ProviderLifecycleEvent
+	| CompactionUsageEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
 	| AgentStartEvent
@@ -1969,6 +1989,8 @@ export interface ExtensionAPI {
 	): void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
 	on(event: "provider_attempt", handler: ExtensionHandler<ProviderAttemptEvent>): void;
+	on(event: "provider_lifecycle", handler: ExtensionHandler<ProviderLifecycleEvent>): void;
+	on(event: "compaction_usage", handler: ExtensionHandler<CompactionUsageEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
 	on(
 		event: "before_subagent_spawn",

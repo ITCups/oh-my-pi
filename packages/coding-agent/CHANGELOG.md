@@ -4,6 +4,8 @@
 
 ### Added
 
+- Deliver local provider lifecycle observations to extensions without awaiting them on the inference path.
+- Emit opt-in metadata-only locked-write mutation receipts with before/after hashes and added/deleted lines; exclude drift, unreadable/oversized files and non-disk backends rather than claiming attribution.
 - Add action-bound completion correction/resume confirmation through the native question form with authenticated reload-safe audit evidence; reject unattended defaults, forged answers, stale branches and approvals revoked by Stop.
 - Add native completion v2 snapshot dispatch with original-session authorization, snapshot cwd/root execution, pre/post integrity and cancellation checks, native snapshot identity binding, and post-commit todo callbacks for independent task-scope sealing.
 - Add opt-in same-model connection recovery windows with visible remaining time, cancellation, and terminal TLS certificate errors.

@@ -437,6 +437,20 @@ export interface ProviderAttempt {
 		attempt: number;
 	};
 }
+/** Local structural transport timing; contains neither request nor response content. */
+export interface ProviderLifecycle {
+	phase: "start" | "progress" | "complete" | "error";
+	nativeAttemptId?: string;
+	providerAttemptId: string;
+	occurredAt: number;
+	monotonicMs: number;
+	cancelled?: boolean;
+	lifecycleSignal?: "dispatch" | "response_headers" | "first_response" | "first_text" | "first_reasoning" |
+		"stream_progress" | "retry" | "backoff_start" | "backoff_end";
+	lifecycleMetrics?: { chunk_count?: number; gap_ms?: number; max_gap_ms?: number; dropped_count?: number };
+	diagnostics: { transport: "websocket" | "sse"; attempt: number };
+}
+
 
 export interface RawSseEvent {
 	event: string | null;
@@ -683,6 +697,8 @@ export interface StreamOptions {
 	nativeRequestAttemptId?: string;
 	/** Read-only Codex transport lifecycle observer. Observer errors do not affect inference. */
 	onProviderAttempt?: (event: ProviderAttempt, model?: Model<Api>) => void | Promise<void>;
+	/** Metadata-only, nonblocking local transport observer. */
+	onProviderLifecycle?: (event: ProviderLifecycle, model?: Model<Api>) => void | Promise<void>;
 	/**
 	 * Optional callback for inspecting or replacing provider payloads before sending.
 	 * Return undefined to keep the payload unchanged.
