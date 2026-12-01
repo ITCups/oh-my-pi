@@ -17,6 +17,7 @@ import type {
 	ImageContent,
 	Model,
 	ProviderAttempt,
+	ProviderLifecycle,
 	ProviderResponseMetadata,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
@@ -2784,6 +2785,20 @@ export class ExtensionRunner {
 			}
 		}
 	}
+	/** Metadata-only provider observations never run on the request critical path. */
+	async emitProviderLifecycle(event: ProviderLifecycle, model?: Model, sessionId?: string): Promise<void> {
+		if (!this.hasHandlers("provider_lifecycle")) return;
+		const ctx = this.createContext(model);
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.get("provider_lifecycle") ?? []) {
+				await this.#runHandlerWithTimeout(
+					handler, {type: "provider_lifecycle", ...event, sessionId}, ctx, ext,
+					extensionHandlerTimeoutMs, undefined, undefined,
+				);
+			}
+		}
+	}
+
 
 	async emitBeforeAgentStart(
 		prompt: string,

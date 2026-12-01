@@ -51,6 +51,8 @@ const NON_WIRE_KEYS = new Set<keyof SimpleStreamOptions>([
 	"onPayload",
 	"onResponse",
 	"onSseEvent",
+	"onProviderAttempt",
+	"onProviderLifecycle",
 	"execHandlers",
 	"cursorExecHandlers",
 	"cursorOnToolResult",

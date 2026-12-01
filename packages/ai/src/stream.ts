@@ -1850,6 +1850,7 @@ function mapOptionsForApi<TApi extends Api>(
 		beforeDispatch: options?.beforeDispatch,
 		nativeRequestAttemptId: options?.nativeRequestAttemptId,
 		onProviderAttempt: options?.onProviderAttempt,
+		onProviderLifecycle: options?.onProviderLifecycle,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,

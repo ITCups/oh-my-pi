@@ -4,6 +4,7 @@
 
 ### Added
 
+- Expose bounded, content-free local transport and stream observations for OpenAI Responses, Completions and Codex without adding usage counters.
 - Report distinct Codex transport-attempt identities and retry relationships without changing token counters.
 
 ### Fixed
