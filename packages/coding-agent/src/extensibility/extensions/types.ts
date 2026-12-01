@@ -855,6 +855,8 @@ export interface ExtensionContext {
 	models: ExtensionModelQuery;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
+	/** Open native user dialogs; absent/undefined means the host cannot establish dialog state. */
+	hasPendingUserInteraction?(): boolean | undefined;
 	/** Abort the current agent operation */
 	abort(): void;
 	/** Whether there are queued messages waiting */
@@ -2511,6 +2513,7 @@ export interface ExtensionActions {
 export interface ExtensionContextActions {
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
+	hasPendingUserInteraction?: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;

@@ -583,6 +583,8 @@ omp is a fork of [Pi](https://github.com/badlogic/pi-mono) by [Mario Zechner](ht
 
 An extension is a TypeScript module. Same tool API, same slash-command registry, same hotkey table, same TUI primitives the built-ins use. Nothing is reserved.
 
+Extensions can inspect native pending-user-dialog state through `ctx.hasPendingUserInteraction?.()` before an autonomous wake. Unknown state is not permission to start a turn; see the [extension context API](docs/extensions.md).
+
 ### Discovery
 
 On first run omp inherits whatever is already on disk: rules, skills, and MCP servers from `.claude`, `.cursor`, `.windsurf`, `.gemini`, `.codex`, `.cline`, `.github/copilot`, and `.vscode`. No migration script.
