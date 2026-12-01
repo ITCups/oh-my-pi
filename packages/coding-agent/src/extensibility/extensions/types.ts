@@ -368,6 +368,8 @@ export interface ExtensionUIContext {
 	 * cannot draw a form; callers then fall back to field-by-field `select`/`input`/`editor`.
 	 */
 	formDialog?(html: string, dialogOptions?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined>;
+	/** Native local surface only; opaque interaction evidence, not an ask/tool result. */
+	ownerActionDialog?(action: CompletionOwnerAction, signal?: AbortSignal): Promise<object | undefined>;
 
 	/**
 	 * Show a tool-approval prompt; anything but an explicit approval is `deny`, `session` only when
@@ -789,6 +791,43 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface CompletionOwnerAction {
+	kind: "correction" | "resume";
+	scopeId: string;
+	originalTaskId: string;
+	/** Canonical, exact managed state, not a human summary. */
+	before: string;
+	after: string;
+	explanation: string;
+}
+
+export interface CompletionOwnerDecision {
+	status: "approved" | "rejected" | "unsupported" | "stale";
+	receiptId?: string;
+}
+
+/** Historical consumption evidence only; never a new action authorization. */
+export type CompletionOwnerVerification = { status: "rejected" } | {
+	status: "verified";
+	evidence: {
+		version: 1;
+		receiptId: string;
+		sessionId: string;
+		decisionEntryId: string;
+		consumptionEntryId: string;
+		action: CompletionOwnerAction;
+		provenance: "native-local-form-explicit-submit";
+	};
+};
+
+export interface CompletionValidationSnapshot {
+	id: string;
+	path: string;
+	cwd: string;
+	roots: { key: string; path: string }[];
+	inputs: { key: string; digest: string }[];
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -922,9 +961,13 @@ export interface ExtensionContext {
 	 * net-new tool that shadows no built-in). Recursion is depth-guarded per call chain.
 	 */
 	completionValidation?: {
-		setGate: (gate: (before: unknown, after: unknown, closing: boolean) => boolean, role?: {path: string; sha256: string}) => void;
-		capabilities: () => { gateRegistered: boolean; taskAvailable: boolean; settingsAvailable: boolean };
-		dispatch: (assignment: string, selector: string, signal?: AbortSignal) => Promise<{toolCallId: string; result: unknown}>;
+		readonly version: 2;
+		setGate: (gate: (before: unknown, after: unknown, closing: boolean) => boolean, role?: {path: string; sha256: string}, onCommit?: (before: unknown, after: unknown) => void) => void;
+		capabilities: () => { gateRegistered: boolean; taskAvailable: boolean; settingsAvailable: boolean; ownerConfirmation: boolean };
+		confirmOwnerAction: (action: CompletionOwnerAction, signal?: AbortSignal) => Promise<CompletionOwnerDecision>;
+		consumeOwnerAction: (receiptId: string, action: CompletionOwnerAction) => "authorized" | "already_consumed" | "rejected";
+		verifyOwnerAction: (receiptId: string, action: CompletionOwnerAction) => Promise<CompletionOwnerVerification>;
+		dispatch: (assignment: string, selector: string, signal?: AbortSignal, snapshot?: CompletionValidationSnapshot) => Promise<{toolCallId: string; result: unknown; snapshotId?: string}>;
 	};
 	invokeTool?<TDetails = unknown>(
 		params: Record<string, unknown>,

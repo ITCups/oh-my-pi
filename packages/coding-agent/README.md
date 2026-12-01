@@ -32,6 +32,22 @@ Output below the spill threshold remains complete. A zero head keeps only the
 tail. Preview windows do not discard bytes from the artifact; its separate
 `tools.artifactMaxBytes` limit still applies.
 
+## Managed completion validation
+
+`omp --capabilities` advertises `completion-validation-native-v2` for immutable
+snapshot execution. The managed adapter supplies the private snapshot and original
+task scope; the native bridge retains original-session role/model authorization,
+executes child filesystem tools in snapshot roots, verifies contents before/after
+execution and binds the snapshot ID to its result. Snapshot execution cannot
+merge/apply changes. Filesystem permissions are not an OS sandbox.
+
+The completion gate checks every todo mutation. Its optional post-commit callback
+runs only after native state persistence succeeds, allowing separate task sealing
+without completing unrelated unfinished todos. Existing bounded stop/todo guards
+and owner Stop remain authoritative; synthetic continuations do not rearm them.
+Native v1 stays advertised for staged old-adapter compatibility; v2 managed callers
+must explicitly require v2. Installing or loading an adapter is a separate operation.
+
 ## Memory backends
 
 The agent supports three mutually-exclusive memory backends, selected via the `memory.backend` setting (Settings → Memory tab, or `~/.omp/config.yml`):

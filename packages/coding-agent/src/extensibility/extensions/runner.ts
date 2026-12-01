@@ -40,11 +40,14 @@ import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
+import { assertCompletionSnapshot } from "../../task/completion-snapshot";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
+import { consumeOwnerInteraction, ownerActionIdentity } from "./owner-action";
+import { loadOwnerAuditKey, signOwnerAudit, verifyOwnerAudit } from "./owner-action-audit";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
 import type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
 import { extensionLinkClicksAvailable } from "@oh-my-pi/pi-tui/render/extension-links";
@@ -65,6 +68,9 @@ import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
 	CompactOptions,
+	CompletionValidationSnapshot,
+	CompletionOwnerAction,
+	CompletionOwnerDecision,
 	ContextEvent,
 	ContextEventResult,
 	ContextUsage,
@@ -762,20 +768,84 @@ export class ExtensionRunner {
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
 	#completionGate?: (before: unknown, after: unknown, closing: boolean) => boolean;
+	#completionCommit?: (before: unknown, after: unknown) => void;
 	#completionRole?: {path: string; sha256: string};
+	#ownerActionEpoch = new AbortController();
+	#ownerActionReceipts = new Map<string, { identity: string; sessionId: string; anchor: string; navigation: number; signal: AbortSignal; consumed: boolean; auditKey: string }>();
+
+	/** Stop and tree/session transitions revoke pending and previously issued authority. */
+	invalidateOwnerActions(): void {
+		this.#ownerActionEpoch.abort();
+		this.#ownerActionEpoch = new AbortController();
+		this.#ownerActionReceipts.clear();
+	}
+
+	async confirmOwnerAction(action: CompletionOwnerAction, signal?: AbortSignal): Promise<CompletionOwnerDecision> {
+		const identity = ownerActionIdentity(action);
+		const proposal = Object.freeze(structuredClone(action));
+		const show = this.#uiContext.ownerActionDialog;
+		if (!show) return { status: "unsupported" };
+		const sessionId = this.sessionId;
+		const leaf = this.sessionManager.getLeafId();
+		const navigation = this.sessionManager.getBranchNavigationVersion();
+		const epoch = this.#ownerActionEpoch;
+		const combined = signal ? AbortSignal.any([signal, epoch.signal]) : epoch.signal;
+		if (combined.aborted) return { status: "stale" };
+		const evidence = await show(proposal, combined);
+		const explicit = consumeOwnerInteraction(evidence, proposal);
+		const auditKey = explicit ? await loadOwnerAuditKey(this.sessionManager, true) : undefined;
+		if (combined.aborted || sessionId !== this.sessionId || leaf !== this.sessionManager.getLeafId() ||
+			navigation !== this.sessionManager.getBranchNavigationVersion() ||
+			identity !== ownerActionIdentity(action)) return { status: "stale" };
+		if (!explicit || !auditKey) return { status: "rejected" };
+		const receiptId = crypto.randomUUID();
+		const anchor = this.sessionManager.appendCustomEntry("completion_owner_decision", undefined, (id, parentId) => ({
+			version: 1, receiptId, sessionId, branchAnchor: parentId, action: proposal,
+			signature: signOwnerAudit(auditKey, "decision", [receiptId, sessionId, id, parentId, identity]),
+			provenance: "native-local-form-explicit-submit", decision: "approved",
+		}));
+		this.#ownerActionReceipts.set(receiptId, { identity, sessionId, anchor, navigation, signal: combined, consumed: false, auditKey });
+		return { status: "approved", receiptId };
+	}
+
+	consumeOwnerAction(receiptId: string, action: CompletionOwnerAction): "authorized" | "already_consumed" | "rejected" {
+		const receipt = this.#ownerActionReceipts.get(receiptId);
+		if (!receipt || receipt.signal.aborted || receipt.sessionId !== this.sessionId || receipt.identity !== ownerActionIdentity(action) ||
+			receipt.navigation !== this.sessionManager.getBranchNavigationVersion() ||
+			!this.sessionManager.getBranchView().some(entry => entry.id === receipt.anchor)) return "rejected";
+		if (receipt.consumed) return "already_consumed";
+		// Persist before returning authority. Reloaded entries remain audit evidence only.
+		this.sessionManager.appendCustomEntry("completion_owner_decision_consumed", undefined, (id, parentId) => ({
+			version: 1, receiptId, sessionId: receipt.sessionId, decisionEntryId: receipt.anchor, actionIdentity: receipt.identity,
+			signature: signOwnerAudit(receipt.auditKey, "consumption", [
+				receiptId, receipt.sessionId, id, parentId, receipt.anchor, receipt.identity,
+			]),
+		}));
+		receipt.consumed = true;
+		return "authorized";
+	}
 	checkCompletionValidation(before: unknown, after: unknown, closing = true): boolean {
-		return this.#completionGate?.(before, after, closing) === true;
+		return this.#completionGate ? this.#completionGate(before, after, closing) === true : true;
+	}
+	commitCompletionValidation(before: unknown, after: unknown): void {
+		this.#completionCommit?.(before, after);
 	}
 	completionValidationCapabilities() {
-		return {gateRegistered: !!this.#completionGate, taskAvailable: !!this.#nativeToolResolver?.("task"), settingsAvailable: !!this.sessionSettings};
+		return {gateRegistered: !!this.#completionGate, taskAvailable: !!this.#nativeToolResolver?.("task"), settingsAvailable: !!this.sessionSettings, ownerConfirmation: !!this.#uiContext.ownerActionDialog};
 	}
-	async dispatchCompletionValidator(assignment: string, selector: string, signal?: AbortSignal): Promise<{toolCallId: string; result: unknown}> {
+	async dispatchCompletionValidator(assignment: string, selector: string, signal?: AbortSignal, snapshot?: CompletionValidationSnapshot): Promise<{toolCallId: string; result: unknown; snapshotId?: string}> {
+		snapshot = snapshot && structuredClone(snapshot);
+		signal?.throwIfAborted();
+		if (snapshot) {
+			await assertCompletionSnapshot(snapshot);
+		}
+		signal?.throwIfAborted();
 		if (!assignment.trim()) throw new Error("Missing completion validator assignment");
 		const resolved = this.#nativeToolResolver?.("task");
 		if (!resolved || !this.sessionSettings) throw new Error("Native task dispatch unavailable");
 		const { cfgTaskBatch, cfgTaskMaxEffort, cfgTaskSteps, perCallModelEnabled } = await import("../../task/settings");
 		if (!perCallModelEnabled(this.sessionSettings, "task")) throw new Error("Native per-call task model selection unavailable");
-		const match = /^([^/]+)\/([^:]+):(minimal|low|medium)$/.exec(selector);
+		const match = /^([^/]+)\/([^:]+):(minimal|low|medium|high|xhigh|max)$/.exec(selector);
 		if (!match || match[1] !== this.#getModel()?.provider) throw new Error("Completion review route requires an approved same-provider selector");
 		const order = ["minimal", "low", "medium", "high", "xhigh", "max"];
 		if (order.indexOf(match[3]) > order.indexOf(cfgTaskMaxEffort.get(this.sessionSettings))) throw new Error("Completion review effort exceeds native ceiling");
@@ -788,7 +858,7 @@ export class ExtensionRunner {
 		const original = resolved.tool;
 		if (!this.#completionRole || !("assertCompletionValidator" in original) || typeof original.assertCompletionValidator !== "function") throw new Error("Trusted completion validator role unavailable");
 		original.assertCompletionValidator(this.#completionRole);
-		const role = this.#completionRole;
+		const role = {...this.#completionRole, ...(snapshot ? {snapshotCwd: snapshot.cwd, snapshotRoots: snapshot.roots.filter(root => root.path !== snapshot.cwd).map(root => root.path)} : {})};
 		// Defer the task execution graph until an internal dispatch is requested.
 		const { withCompletionValidatorRole } = await import("../../task/structured-subagent");
 		const restricted = new Proxy(original, {
@@ -827,7 +897,11 @@ export class ExtensionRunner {
 			throw new Error("Completion validator wrapper refused or changed native evidence");
 		}
 		// Provider metadata may be added by the wrapper; findings and child details may not change.
-		return {toolCallId, result: nativeEvidence};
+		if (snapshot) {
+			await assertCompletionSnapshot(snapshot);
+		}
+		signal?.throwIfAborted();
+		return {toolCallId, result: nativeEvidence, ...(snapshot ? {snapshotId: snapshot.id} : {})};
 	}
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
@@ -981,6 +1055,7 @@ export class ExtensionRunner {
 		uiContext?: ExtensionUIContext,
 		mode: ExtensionMode = "print",
 	): void {
+		this.invalidateOwnerActions();
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
@@ -1929,9 +2004,13 @@ export class ExtensionRunner {
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
 			completionValidation: {
-				setGate: (gate, role) => { this.#completionGate = gate; this.#completionRole = role; },
+				version: 2,
+				setGate: (gate, role, onCommit) => { this.#completionGate = gate; this.#completionRole = role; this.#completionCommit = onCommit; },
 				capabilities: () => this.completionValidationCapabilities(),
-				dispatch: (assignment, selector, signal) => this.dispatchCompletionValidator(assignment, selector, signal),
+				confirmOwnerAction: (action, signal) => this.confirmOwnerAction(action, signal ?? delegation?.signal),
+				consumeOwnerAction: (receiptId, action) => this.consumeOwnerAction(receiptId, action),
+				verifyOwnerAction: (receiptId, action) => verifyOwnerAudit(this.sessionManager, receiptId, action),
+				dispatch: (assignment, selector, signal, snapshot) => this.dispatchCompletionValidator(assignment, selector, signal, snapshot),
 			},
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
 			invokeTool:
@@ -2156,9 +2235,13 @@ export class ExtensionRunner {
 
 					if (event.type === "session_stop" && handlerResult) {
 						const stopResult = handlerResult as SessionStopEventResult;
+						if (stopResult.decision === "pause") return stopResult as RunnerEmitResult<TEvent>;
 						if (stopResult.decision === "block") {
-							return stopResult as RunnerEmitResult<TEvent>;
+							// Keep looking: a later infrastructure pause must dominate a block.
+							if ((result as SessionStopEventResult | undefined)?.decision !== "block") result = stopResult;
+							continue;
 						}
+						if ((result as SessionStopEventResult | undefined)?.decision === "block") continue;
 						const continuationContext = stopResult.additionalContext || stopResult.reason;
 						if (stopResult.continue === true && continuationContext) {
 							if (result) {

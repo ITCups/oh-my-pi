@@ -44,6 +44,97 @@ bash ./install-omp.sh --omp-source "$(phub path oh-my-pi)" --tracker --apply
 
 Existing account/model/proxy choices remain in the managed profile. The installer prints a recovery manifest. New managed launches use this checkout; existing processes are not restarted. Keep recovery copies until old processes exit normally. Do not force-push or replace the upstream branch.
 
+## Completion and reminder recovery
+
+Stop-hook blocks consume a finite continuation allowance, including hidden turns.
+Todo reminder budgets survive hidden/synthetic prompts and intervening quiet stop
+passes. Only admitted owner work (prompt, steer, follow-up or manual continue) may
+rearm them; rejected/dropped input and agent-attributed continuations cannot.
+Owner Stop/abort and infrastructure pauses yield without completing unfinished todos.
+
+Extensions may return `{ decision: "pause", reason: "..." }` from `session_stop`.
+Pause dominates block/continue results and built-in reminders; its reason is shown
+as a warning. It is not a validation receipt or permission to close tasks/plans.
+`agent_end.stopGuardsSettled` acknowledges only a normal guarded settlement with no
+unfinished native todos, queued input, pause or continuation. Side-effectful receipt
+finalization belongs after that acknowledgment, never during stop-hook proposals.
+
+The AI-Agents adapter persists registration/snapshot failures separately from
+successful receipts. Preserve its failed input scope, repair the reported cause,
+then explicitly retry registration. Refresh its bundle through AI-Agents'
+`bash ./install-omp.sh --integrations-only --preview`; apply only after owner
+approval, retaining the printed restore manifest. A source CLI needs no global
+package rebuild. Already loaded sessions retain their modules; use a fresh session
+after an approved refresh rather than restarting existing work.
+
+
+## Completion owner confirmation
+
+The optional `ctx.completionValidation` v2 bridge additionally exposes:
+
+```ts
+const action = {
+  kind: "correction" as const, // or "resume"
+  scopeId: "registered-scope",
+  originalTaskId: "original-owner-entry",
+  before: canonicalBeforeState,
+  after: canonicalProposedState,
+  explanation: "Differences, unknowns, recommendation, and what this gate blocks.",
+};
+const api = ctx.completionValidation;
+if (!api?.capabilities().ownerConfirmation) {
+  // Keep the affected gate; independent authorized implementation can continue.
+} else {
+  const decision = await api.confirmOwnerAction(action, signal);
+  if (decision.status === "approved" && decision.receiptId &&
+      api.consumeOwnerAction(decision.receiptId, action) === "authorized") {
+    // Apply the exact state mutation synchronously, without an intervening await.
+  }
+}
+```
+
+`before` and `after` must canonically encode the full managed state, including
+scope revision, original requirements, amendment/resume and dispatch identity.
+The native bridge binds all six fields to its session and tree navigation epoch.
+The adapter must recheck its current state before consumption; the host cannot
+infer state privately owned by an extension. Consumption returns `authorized`,
+`already_consumed`, or `rejected`; only the first permits a new mutation/dispatch.
+`already_consumed` is an idempotent acknowledgment, not another grant. Existing
+native child/model permissions and downstream cancellation still apply.
+
+The local TUI uses the real native question form with rejection selected by
+default and a two-minute inactivity timeout. Only its explicit submit callback
+can produce a bound affirmative decision. Display, timeout (even with approval
+selected), cancel, regular `ask` HTML/results, broker/collaboration replies and
+serialized provenance never authorize. Headless/RPC hosts without this surface
+return `unsupported`; other negative statuses are `rejected` and `stale`.
+Stop, branch/tree navigation, altered proposals and another session invalidate
+authority. Custom `completion_owner_decision` and
+`completion_owner_decision_consumed` entries retain audit provenance without
+changing owner chat attribution or original anchors. They are not live grants
+after reload. Genuine owner chat authorization remains an adapter-supported
+alternative; no digest typing is required for this native form.
+
+For audit snapshots, `await api.verifyOwnerAction(receiptId, action)` returns
+`{status: "verified", evidence: {version: 1, receiptId, sessionId,
+decisionEntryId, consumptionEntryId, action, provenance:
+"native-local-form-explicit-submit"}}`, or `{status: "rejected"}`. It verifies
+historical consumption only; it never authorizes another correction, resume or
+dispatch, including after Stop or reload. Both uniquely identified signed records
+must occur in order on the current branch and match the exact action/session;
+their native entry IDs and parent IDs are authenticated, preventing branch-copy
+transplants.
+Unsigned old records, forged custom entries, duplicate receipts and missing keys
+are rejected.
+
+Persistent sessions retain a private HMAC key in
+`<session-file>.owner-confirmation-key` (created with mode 0600). Preserve this
+sidecar with its session when backing up or moving it; absence makes historical
+verification unavailable, not approved. In-memory sessions retain no disk key.
+This authenticates evidence against arbitrary journal/custom-entry prose, not
+against trusted extensions or tools with arbitrary same-user filesystem/code
+access. Those capabilities already cross the native host trust boundary.
+
 ## Focused verification
 
 From this checkout, proof outputs may be written to a private temporary directory:
@@ -53,6 +144,7 @@ bun maintenance/probes/completion-boundary.ts "$PWD"
 bun maintenance/probes/accounting.ts "$PWD" /tmp/omp-accounting-proof.json
 bun maintenance/probes/provider.ts "$PWD" /tmp/omp-provider-proof.json
 bun test packages/coding-agent/test/native-dialogs.test.ts packages/coding-agent/test/streaming-output-configured-windows.test.ts
+bun test packages/coding-agent/test/agent-session-stop-guard-budget.test.ts packages/coding-agent/test/agent-session-session-stop-will-continue.test.ts packages/coding-agent/test/agent-session-todo-reminder-loop.test.ts packages/coding-agent/test/extensions-runner.test.ts
 bun packages/coding-agent/src/cli.ts --capabilities
 ```
 
@@ -73,3 +165,5 @@ Only explicitly enrolled interactive native hosts opt into strict session owners
 Strict adoption acquires the target lease before rereading its authoritative history. The original lease remains held through both direct manager adoption failures and complete outer SDK transition rollback. Destination moves require the same fail-closed lease capability. Direct adoption failure restores the previous manager identity and path before releasing its retained original lease.
 
 The focused startup/adoption/move and overlapping-transition checks passed 25 cases/110 assertions before the final direct-adoption repair. Its focused ownership regression file then passed 5 cases/25 assertions, including a separate process proving that blob-resolution failure cannot release the original history to another owner. Full prepared-snapshot and host checks follow in the AI-Agents integration record; these source checks do not establish Windows execution or activation.
+
+The resumed integration merges the current `itcups/18.19.0` maintenance branch without upgrading upstream. Focused ownership, real-tmux attachment, idle, dialogs and stop-budget checks pass38 tests/663 assertions against this integrated source. The owner now authorizes verified task-branch publication and reversible Linux activation for future launches; existing sessions remain untouched and Windows native execution remains held.

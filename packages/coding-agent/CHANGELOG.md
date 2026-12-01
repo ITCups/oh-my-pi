@@ -5,13 +5,18 @@
 ### Added
 
 - Fence persistent native host attachment/session transitions and post-Stop admission, and expose conservative SDK idle evidence for explicit Atlas hosts.
+- Add action-bound completion correction/resume confirmation through the native question form with authenticated reload-safe audit evidence; reject unattended defaults, forged answers, stale branches and approvals revoked by Stop.
+- Add native completion v2 snapshot dispatch with original-session authorization, snapshot cwd/root execution, pre/post integrity and cancellation checks, native snapshot identity binding, and post-commit todo callbacks for independent task-scope sealing.
 - Add opt-in same-model connection recovery windows with visible remaining time, cancellation, and terminal TLS certificate errors.
 - Require independent completion receipts before final todo/plan closure on supporting managed workflows.
 - Expose the opt-in native dialog broker for explicit local Atlas hosts.
 
 ### Fixed
 
+- Integrate Atlas persistent-host ownership with the current18.19.0 maintenance fixes, retaining bounded stop guards and explicit completion confirmation.
+
 - Keep enrolled Atlas history ownership exclusive through startup, direct adoption, SDK rollback and relocation; reject unknown ownership and departed histories without creating replacement sessions.
+- Bound stop-hook blocks and todo reminders across hidden turns; let infrastructure pauses and owner Stop yield without completing unfinished todos, rearm only on admitted owner input, and acknowledge completion settlement only after every stop guard permits it.
 - Preserve configured streaming head/tail and line limits without losing recoverable artifacts.
 
 ## [18.19.0] - 2026-11-12

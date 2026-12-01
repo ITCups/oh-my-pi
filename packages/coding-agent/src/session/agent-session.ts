@@ -765,7 +765,7 @@ const noOpUIContext: ExtensionUIContext = {
 type AgentEndEvent = Extract<AgentEvent, { type: "agent_end" }>;
 
 /** How a settle describes what happens next; see {@link AgentSession} `#settleAgentEnd`. */
-type AgentEndSettleOptions = { willContinue?: boolean; awaitingAsyncWork?: boolean };
+type AgentEndSettleOptions = { willContinue?: boolean; awaitingAsyncWork?: boolean; stopGuardsSettled?: boolean };
 
 type PostPromptSkipReason = "aborted" | "stale-generation";
 
@@ -1449,6 +1449,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#inFlightSettledCallbacks: Array<() => void | Promise<void>> = [];
 	#sessionStopContinuationCount = 0;
 	#sessionStopHookActive = false;
+	#sessionStopPaused = false;
+	#userTurnEpoch = 0;
 	#obfuscator: SecretObfuscator | undefined;
 	/** Last `skillful` value applied to this session; dedupes {@link setSkillful} and its setting watch. */
 	#skillfulApplied = false;
@@ -1656,6 +1658,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
 	 *  resume turn whose aside poll already consumes these (no double-wake). */
 	#resumeStrandedIrcAsides(): void {
+		if (this.#sessionStopPaused) return;
 		if (this.#modeExitDrainSuppressionDepth > 0 || this.#isDisposed || this.isStreaming || !this.#irc.hasPending()) {
 			return;
 		}
@@ -1739,7 +1742,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(wakeRecords: AgentMessage[]): void {
-		if (this.#modeExitDrainSuppressionDepth > 0) {
+		if (this.#modeExitDrainSuppressionDepth > 0 || this.#sessionStopPaused) {
 			this.#irc.queueAside(wakeRecords);
 			return;
 		}
@@ -1845,6 +1848,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the transition before building the turn from a consistent contract.
 		void this.whenWorkPoolYieldSettled()
 			.then(() => {
+				if (this.#sessionStopPaused) {
+					this.#irc.queueAside(records);
+					return;
+				}
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -2100,7 +2107,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!this.#isDisposed &&
 			!this.#planModeState?.enabled &&
 			this.#irc.hasPending();
-		this.#emit(queuedContinuation || ircContinuation ? { ...pending, isTerminal: false } : pending);
+		if (queuedContinuation || ircContinuation) {
+			const { stopGuardsSettled: _stopGuardsSettled, ...continuing } = pending;
+			this.#emit({ ...continuing, isTerminal: false });
+		} else {
+			this.#emit(pending);
+		}
 	}
 
 	/**
@@ -5288,7 +5300,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// hidden retry while #ttsrAbortPending is still true.
 			if (msg.stopReason === "aborted") {
 				this.#recovery.resolveRetry();
-				this.#resetSessionStopContinuationState();
+				this.#sessionStopHookActive = false;
 				await emitAgentEndNotification(ttsrAbortPendingAtAgentEnd ? { willContinue: true } : undefined);
 				return;
 			}
@@ -5398,16 +5410,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A capped empty stop still has stopReason "stop"; built-in reminders
 			// must not restart it after recovery has declared the turn terminal.
+			if (this.#hasPendingAsyncWake()) {
+				await emitAgentEndNotification({ willContinue: true, awaitingAsyncWork: true });
+				return;
+			}
+			const sessionStopOutcome = await this.#emitSessionStopEvent(activeMessages, msg);
+			if (sessionStopOutcome !== "none") {
+				await emitAgentEndNotification(sessionStopOutcome === "continue" ? { willContinue: true } : undefined);
+				return;
+			}
+			if (this.#abortInProgress || this.#isDisposed || this.#activeAgentPromptGeneration !== this.#promptGeneration) {
+				await emitAgentEndNotification();
+				return;
+			}
 			if (msg.stopReason !== "error" && emptyOutputRecovery !== "terminal") {
 				if (this.#enforceRewindBeforeYield()) {
 					await emitAgentEndNotification({ willContinue: true });
 					return;
 				}
-				const planModeContinuationScheduled = await this.#enforcePlanModeDecisionAtSettle();
-				if (planModeContinuationScheduled) {
+				if (await this.#enforcePlanModeDecisionAtSettle()) {
 					await emitAgentEndNotification({ willContinue: true });
 					return;
 				}
+			}
+			if (msg.stopReason !== "error" && emptyOutputRecovery !== "terminal") {
 				const todoContinuationScheduled =
 					this.#stopTimeTodoRemindersEnabled && (await this.#todo.checkCompletion(msg));
 				if (todoContinuationScheduled) {
@@ -5415,17 +5441,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 			}
-			// A pending async wake means this settle is a scheduling pause, not
-			// the terminal stop: the async-result delivery continues the loop and
-			// the real stop settles later. Defer the session_stop hook pass until
-			// the session is fully idle (the todo reminder above defers the same
-			// way inside #checkTodoCompletion).
-			if (this.#hasPendingAsyncWake()) {
-				await emitAgentEndNotification({ willContinue: true, awaitingAsyncWork: true });
-				return;
-			}
-			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
-			await emitAgentEndNotification(sessionStopWillContinue ? { willContinue: true } : undefined);
+			await emitAgentEndNotification(
+				msg.stopReason === "stop" && emptyOutputRecovery !== "terminal" && !this.#todo.hasUnfinished
+					? { stopGuardsSettled: true }
+					: undefined,
+			);
 		}
 	};
 
@@ -5611,6 +5631,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (
 					signal.aborted ||
 					this.#isDisposed ||
+					this.#sessionStopPaused ||
 					this.#abortInProgress ||
 					this.isCompacting ||
 					this.isGeneratingHandoff
@@ -5641,7 +5662,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// A request made by the active turn's agent_end is its next step,
 					// not a duplicate of that turn. Wait until it settles before starting.
 					await active.promise;
-					if (signal.aborted || this.#isDisposed || this.isCompacting || this.isGeneratingHandoff) {
+					if (signal.aborted || this.#sessionStopPaused || this.#isDisposed || this.isCompacting || this.isGeneratingHandoff) {
 						this.#skipAgentContinue("session-unavailable", request);
 						return;
 					}
@@ -5967,40 +5988,58 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// background work resumes. `awaitingAsyncWork` singles out that last case:
 		// `yielded` alone also covers queued steer/follow-up and IRC continuations,
 		// which `#flushPendingAgentEnd` re-tags non-terminal.
+		const userTurnEpoch = this.#userTurnEpoch;
+		const sessionGeneration = this.#sessionGeneration;
+		const promptGeneration = this.#promptGeneration;
+		const isStopGuardsSettled = () =>
+			options?.stopGuardsSettled === true && runEpoch !== undefined && runEpoch === this.#runEpoch &&
+			userTurnEpoch === this.#userTurnEpoch && sessionGeneration === this.#sessionGeneration &&
+			promptGeneration === this.#promptGeneration && !this.#sessionStopPaused && !this.#isDisposed &&
+			!this.agent.state.isStreaming && !this.#todo.hasUnfinished && !this.agent.hasQueuedMessages() &&
+			this.#pendingNextTurnMessages.length === 0 && !this.#irc.hasPending() && !this.#hasPendingAsyncWake() &&
+			!this.#abortInProgress && this.#activeAgentPromptGeneration === this.#promptGeneration;
+		const stopGuardsSettled = isStopGuardsSettled();
 		const awaitingAsyncWork = options?.willContinue === true && options.awaitingAsyncWork === true;
 		await this.#emitSessionEvent({
 			...event,
 			isTerminal: !options?.willContinue,
 			yielded: !options?.willContinue || awaitingAsyncWork,
+			...(stopGuardsSettled ? { stopGuardsSettled: true } : {}),
 			...(awaitingAsyncWork ? { awaitingAsyncWork } : {}),
 		});
-		void this.#emitAgentEndNotification([...activeMessages], options).catch(err => {
+		void this.#emitAgentEndNotification([...activeMessages], options, isStopGuardsSettled).catch(err => {
 			logger.error("Agent end extension notification failed", { err });
 		});
 	}
 
-	async #emitAgentEndNotification(messages: AgentMessage[], options?: AgentEndSettleOptions): Promise<void> {
+	async #emitAgentEndNotification(
+		messages: AgentMessage[],
+		options?: AgentEndSettleOptions,
+		isStopGuardsSettled?: () => boolean,
+	): Promise<void> {
 		await this.#extensionRunner?.emit({
 			type: "agent_end",
 			messages,
 			willContinue: options?.willContinue,
+			get stopGuardsSettled() { return isStopGuardsSettled?.() ? true : undefined; },
 			...(options?.willContinue === true && options.awaitingAsyncWork === true ? { awaitingAsyncWork: true } : {}),
 		});
 	}
 
-	/** @returns true when a hidden session_stop continuation turn was scheduled. */
+	/** Evaluate stop hooks before built-in reminders so a pause dominates all continuations. */
 	async #emitSessionStopEvent(
 		messages: AgentMessage[],
 		lastAssistantMessage = this.getLastAssistantMessage(),
-	): Promise<boolean> {
+	): Promise<"none" | "continue" | "pause"> {
 		if (this.#abortInProgress || this.#isDisposed || this.#activeAgentPromptGeneration !== this.#promptGeneration) {
-			this.#resetSessionStopContinuationState();
-			return false;
+			this.#sessionStopHookActive = false;
+			return "none";
 		}
 		if (this.#agentKind === "sub" || !this.#extensionRunner?.hasHandlers("session_stop")) {
-			return false;
+			return "none";
 		}
 		const generation = this.#promptGeneration;
+		const userTurnEpoch = this.#userTurnEpoch;
 		const result = await this.#extensionRunner.emitSessionStop({
 			messages,
 			turn_id: Math.max(0, this.#turnIndex - 1),
@@ -6011,23 +6050,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal: this.#postPromptTasksAbortController.signal,
 		});
 		if (this.#promptGeneration !== generation || this.#abortInProgress || this.#isDisposed) {
-			this.#resetSessionStopContinuationState();
-			return false;
+			this.#sessionStopHookActive = false;
+			return "none";
+		}
+		// A newly admitted owner message supersedes this older stop decision.
+		if (this.#userTurnEpoch !== userTurnEpoch) return "pause";
+		if (result?.decision === "pause") {
+			this.#sessionStopPaused = true;
+			this.#clearPendingSessionStopContinuations();
+			this.emitNotice("warning", result.reason || "Session paused by a stop hook.", "session-stop");
+			return "pause";
 		}
 		const additionalContext = this.#sessionStopContinuationContext(result);
 		if (!additionalContext) {
-			this.#resetSessionStopContinuationState();
-			return false;
+			this.#sessionStopHookActive = false;
+			return "none";
 		}
-		if (result?.decision !== "block" && this.#sessionStopContinuationCount >= SESSION_STOP_CONTINUATION_CAP) {
+		if (this.#sessionStopContinuationCount >= SESSION_STOP_CONTINUATION_CAP) {
 			logger.warn("session_stop continuation cap reached", {
 				providerSessionId: this.sessionId,
 				cap: SESSION_STOP_CONTINUATION_CAP,
 			});
-			this.#resetSessionStopContinuationState();
-			return false;
+			this.#sessionStopPaused = true;
+			this.emitNotice("warning", "Session paused: stop hook continuation limit reached; unfinished work remains.", "session-stop");
+			return "pause";
 		}
-		if (result?.decision !== "block") this.#sessionStopContinuationCount++;
+		this.#sessionStopContinuationCount++;
 		this.#sessionStopHookActive = true;
 		this.#queueHiddenNextTurnMessage(
 			{
@@ -6040,7 +6088,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			true,
 		);
-		return true;
+		return "continue";
 	}
 
 	/** Emit extension events based on session events */
@@ -8778,7 +8826,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		this.#noteUserTurn();
-		this.#todo.resetCycle();
 		this.#resetPromptMaintenanceState();
 		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
 	}
@@ -8788,6 +8835,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * that a prior user interrupt suppressed and resets plan-mode reminder state.
 	 */
 	#noteUserTurn(): void {
+		this.#userTurnEpoch++;
+		this.#resetSessionStopContinuationState();
+		this.#sessionStopPaused = false;
+		this.#todo.resetCycle();
 		this.#advisors.autoResumeSuppressed = false;
 		this.#planModeReminderCount = 0;
 		this.#planModeReminderAwaitingProgress = false;
@@ -8912,9 +8963,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionAgentNotice = options?.synthetic ? undefined : this.#tools.takeSessionAgentNotice();
 		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 
-		// Agent-initiated synthetic prompts (auto-continue, plan, reminders) are not user turns.
-		if (options?.userInitiated ?? !options?.synthetic) this.#noteUserTurn();
-
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 
 		// If streaming, queue via steer()/followUp()/aside based on option
@@ -8936,6 +8984,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				prependMessages: prependNotices,
 				rawText: typedText,
+				rearmStopGuards: options?.userInitiated ?? (!options?.synthetic && promptAttribution === "user"),
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
@@ -9014,6 +9063,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					images: normalizedImages,
 					descriptionNotice: imageDescriptionNotice,
 				},
+				rearmStopGuards: options?.userInitiated ?? (!options?.synthetic && promptAttribution === "user"),
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 			});
@@ -9069,6 +9119,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatched = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				followUpBatch: followUps,
+				rearmStopGuards: options?.userInitiated ?? (!options?.synthetic && promptAttribution === "user"),
 				images: normalizedImages,
 				prependMessages:
 					preludeMessages.length > 0 ||
@@ -9526,8 +9577,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
+			/** Rearm only once this owner submission actually starts a run. */
+			rearmStopGuards?: boolean;
 		},
 	): Promise<boolean> {
+		if (this.#sessionStopPaused && !options?.rearmStopGuards) return false;
 		// Returns false when the prompt was dropped before reaching the agent —
 		// every pre-dispatch bail (generation bump from abort, disposal, usage
 		// preflight denial) exits silently, and prompt() uses the outcome to hand
@@ -9563,7 +9617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircAwaitingAssignment = false;
 			this.#irc.flushPending();
 
-			this.#todo.resetCycle();
+			// Autonomous hidden turns share the originating user's reminder budget.
 			this.#resetPromptMaintenanceState();
 			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 
@@ -9798,6 +9852,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// client-owned run goes live (never on a busy-retry that
 					// waits behind an autonomous run) — wake steers parked on
 					// the dispatch so they admit into the run they targeted.
+					if (options?.rearmStopGuards) this.#noteUserTurn();
 					this.#wakeDispatchLiveWaiters();
 					options?.followUpBatch?.release();
 				});
@@ -10207,6 +10262,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
 			onPromptAdmitted?: () => void;
+			/** Whether this admitted queued message is a genuine owner submission. */
+			rearmStopGuards?: boolean;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 			/**
@@ -10294,6 +10351,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
 			this.#irc.queueAside(records);
+			if ((options?.rearmStopGuards ?? true) && attribution === "user") this.#noteUserTurn();
 			options?.onPromptAdmitted?.();
 			// The awaits above (image normalization / vision description) can span the run's
 			// settle, so the run may already be idle by the time the record lands in the aside
@@ -10312,6 +10370,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 		);
+		if ((options?.rearmStopGuards ?? true) && attribution === "user") this.#noteUserTurn();
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
 		// joinActiveTurn admission must never start an autonomous turn: the
@@ -10563,7 +10622,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queuedMessageDrainScheduled = false;
 				return (
 					this.#modeExitDrainSuppressionDepth === 0 &&
-					this.#canAutoContinueForFollowUp() &&
+					this.#canAutoContinueForFollowUp(this.#activeAgentContinue?.source === "queued-message-drain") &&
 					this.agent.hasQueuedMessages()
 				);
 			},
@@ -10580,7 +10639,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
-	#canAutoContinueForFollowUp(): boolean {
+	#canAutoContinueForFollowUp(ownDrainInFlight = false): boolean {
+		if (this.#sessionStopPaused) return false;
 		if (this.isRetrying) return false;
 		// An ACP client that defers agent-initiated turns owns turn
 		// lifecycle, and a queued steer/follow-up may only resume while a
@@ -10601,7 +10661,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return false;
 		}
-		if (this.isStreaming) return false;
+		// The drain's own in-flight bracket is not a competing prompt. The second
+		// shouldContinue check runs inside that bracket, before agent.continue().
+		if (this.agent.state.isStreaming || this.#promptInFlightCount > (ownDrainInFlight ? 1 : 0)) return false;
 		// A queued steer resumes from ANY tail: Agent.continue() runs #runLoop(undefined),
 		// whose initial steering poll injects the steer before the first provider call, so the
 		// request tail becomes the steer (valid) regardless of any injected custom / bashExecution
@@ -10671,6 +10733,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #promptQueuedHiddenNextTurnMessages(): Promise<void> {
+		if (this.#sessionStopPaused) return;
 		if (this.#pendingNextTurnMessages.length === 0) {
 			return;
 		}
@@ -10730,6 +10793,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<boolean> {
+		if (this.#sessionStopPaused) return false;
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
@@ -11044,6 +11108,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (options?.deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
+			if (this.#sessionStopPaused) {
+				this.#irc.queueAside([normalizedAppMessage]);
+				return false;
+			}
 			if (this.#planModeState?.enabled) {
 				// Plan mode stays user-driven: fold into context without an autonomous turn, same as
 				// IrcBridge.deliver()/#resumeStrandedIrcAsides do in plan mode. Routed through the
@@ -11592,24 +11660,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		const closing = wasActive && !remainsActive;
-		const permitted = this.#extensionRunner?.checkCompletionValidation(before, phases, closing);
-		if (closing && permitted !== true) {
-			throw new Error("completion-validation-required: final todo mutation was not applied");
+		const permitted = this.#extensionRunner?.checkCompletionValidation(before, phases, closing) ?? true;
+		if (permitted !== true) {
+			throw new Error("completion-validation-required: todo mutation was not applied");
 		}
 	}
 	completionValidationContract(): string {
-		return "completion-validation-native-v1";
+		return "completion-validation-native-v2";
 	}
 	setTodoPhases(phases: TodoPhase[]): void {
+		const before = structuredClone(this.#todo.phases);
 		this.#checkTodoCompletion(phases);
 		this.#todo.setPhases(phases);
+		if (this.#agentKind !== "sub") this.#extensionRunner?.commitCompletionValidation(before, structuredClone(this.#todo.phases));
 	}
 
 	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
 	commitTodoPhases(phases: TodoPhase[]): void {
+		const before = structuredClone(this.#todo.phases);
 		this.#checkTodoCompletion(phases);
 		this.#todo.setPhases(phases);
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+		if (this.#agentKind !== "sub") this.#extensionRunner?.commitCompletionValidation(before, structuredClone(this.#todo.phases));
 	}
 
 	/** Active item labels accepted by this pooled turn's incremental yield tool. */
@@ -12227,7 +12299,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
 	}): Promise<void> {
+		this.#extensionRunner?.invalidateOwnerActions();
 		const userInterrupt = options?.reason === USER_INTERRUPT_LABEL;
+		if (userInterrupt && options?.deliverQueuedMessages !== true) this.#sessionStopPaused = true;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session.
@@ -12238,6 +12312,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}
+		// Interrupt-and-send is an explicit owner resume, unlike Stop/Esc.
+		if (userInterrupt && options?.deliverQueuedMessages === true) this.#noteUserTurn();
 		// Pull the agent work an editor-restoring interrupt withdrew (clearQueue({ forInterrupt:
 		// true })), and on a user interrupt advisor concerns, out of the steer/follow-up queues
 		// before any await so the post-abort stranded-message drain can't auto-resume the run on
@@ -12307,7 +12383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// block runs, but nested prompt setup/finalizers may still be unwinding. Without this,
 			// a subsequent prompt() can incorrectly observe the session as busy after an abort.
 			this.#resetInFlight();
-			this.#resetSessionStopContinuationState();
+			this.#sessionStopHookActive = false;
 			this.#clearPendingSessionStopContinuations();
 			// Safety net: if the agent loop aborted without producing an assistant
 			// message (e.g. failed before the first stream), the in-flight yield was
@@ -14567,6 +14643,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.branch(entryId));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		this.#extensionRunner?.invalidateOwnerActions();
 		const selectedEntry = this.sessionManager.getEntry(entryId);
 
 		if (selectedEntry?.type !== "message" || selectedEntry.message.role !== "user") {
@@ -14873,6 +14950,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		this.#extensionRunner?.invalidateOwnerActions();
 		await this.#bash.flushPending();
 		const oldLeafId = this.sessionManager.getLeafId();
 
