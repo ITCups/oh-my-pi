@@ -629,6 +629,8 @@ bun dev
 
 `bun setup` installs Bun workspaces and builds `@oh-my-pi/pi-natives`. Re-run `bun run build:native` after changing Rust crates or `packages/natives`.
 
+For unattended Windows builds, install dependencies with `bun install --frozen-lockfile --ignore-scripts`, then run `python scripts/windows-native-build.py --log native-build.log` (Python 3.11+, native rustup and VS Build Tools required). This runs the native build and its compiler descendants on a private desktop without selecting it, preserving the build's log and exit code. It selects rustup's Cargo and the repository-pinned toolchain; it does not modify existing OMP sessions or their settings.
+
 Nix users get the pinned Bun and Rust toolchains plus all native build dependencies:
 
 ```sh
