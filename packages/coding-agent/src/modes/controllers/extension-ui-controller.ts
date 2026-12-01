@@ -71,6 +71,8 @@ import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import { createOwnerActionDialog } from "../../extensibility/extensions/owner-action";
+import type { CompletionOwnerAction } from "../../extensibility/extensions/types";
 
 const MAX_WIDGET_LINES = 10;
 
@@ -200,6 +202,7 @@ export class ExtensionUiController {
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
+			ownerActionDialog: (action, signal) => this.showOwnerActionDialog(action, signal),
 			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
 			notify: (message, type) => this.showHookNotify(message, type),
 			onTerminalInput: handler => this.addExtensionTerminalInputListener(handler),
@@ -292,6 +295,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => this.ctx.session.model,
 			isIdle: () => !this.ctx.session.isStreaming,
+			hasPendingUserInteraction: () => this.ctx.session.hasPendingUserInteraction,
 			abort: () => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => this.ctx.session.queuedMessageCount > 0,
 			shutdown: () => this.ctx.requestShutdown(),
@@ -517,6 +521,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => this.ctx.session.model,
 			isIdle: () => !this.ctx.session.isStreaming,
+			hasPendingUserInteraction: () => this.ctx.session.hasPendingUserInteraction,
 			abort: () => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => this.ctx.session.queuedMessageCount > 0,
 			shutdown: () => this.ctx.requestShutdown(),
@@ -850,6 +855,29 @@ export class ExtensionUiController {
 			return { ...result, question: question.question,
 				options: question.options.map(option => option.label), multi: question.multi ?? false };
 		}) };
+	}
+
+	/** Completion approval never races a guest, broker, default or ordinary ask result. */
+	showOwnerActionDialog(action: CompletionOwnerAction, signal?: AbortSignal): Promise<object | undefined> {
+		return this.#presentDialog<object>({ kind: "question", msg: action.explanation }, signal, settle => {
+			const inputGuard = this.#draftInputGuard();
+			const dialog = createOwnerActionDialog(action, {
+				tui: this.ctx.ui, cwd: this.ctx.sessionManager.getCwd(), timeout: 120_000, inputGuard,
+			}, settle);
+			this.ctx.closeLinkBrowser();
+			this.ctx.editorContainer.clear();
+			this.ctx.editorContainer.addChild(dialog);
+			if (inputGuard) this.ctx.editorContainer.addChild(this.ctx.editor);
+			this.ctx.ui.setFocus(dialog);
+			this.ctx.ui.requestRender();
+			return () => {
+				dialog.dispose();
+				this.ctx.editorContainer.clear();
+				this.ctx.editorContainer.addChild(this.ctx.editor);
+				this.ctx.ui.setFocus(this.ctx.editor);
+				this.ctx.ui.requestRender();
+			};
+		});
 	}
 
 	/**

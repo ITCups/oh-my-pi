@@ -4,6 +4,8 @@
 > [fork maintenance and migration inventory](docs/itcups-maintenance.md).
 > AI-Agents owns managed installation/policy and consumes this checkout; do not
 > develop native patches in installed packages, temporary runtime copies or AI-Agents.
+> Completion/reminder recovery preserves unfinished work; see the
+> [bounded stop guards and managed refresh procedure](docs/itcups-maintenance.md#completion-and-reminder-recovery).
 
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
@@ -580,6 +582,8 @@ omp is a fork of [Pi](https://github.com/badlogic/pi-mono) by [Mario Zechner](ht
 ### Primitives
 
 An extension is a TypeScript module. Same tool API, same slash-command registry, same hotkey table, same TUI primitives the built-ins use. Nothing is reserved.
+
+Extensions can inspect native pending-user-dialog state through `ctx.hasPendingUserInteraction?.()` before an autonomous wake. Unknown state is not permission to start a turn; see the [extension context API](docs/extensions.md).
 
 ### Discovery
 
