@@ -709,6 +709,28 @@ guidelines on contributing.
 
 ---
 
+## Structural observability adapters
+
+The agent loop attaches bounded structural proof to original model tool calls rejected before
+execution: invocation identity, tool/MCP/process category, call-time contract SHA-256 and a
+failure code. Correctly invoked tools returning legitimate runtime errors and invalid arguments
+introduced by a hook do not become agent mistakes. Consumers must keep inferred responsibility
+separate from this runtime validation evidence.
+
+`PI_TOOL_MUTATION_METRICS=1` additionally enables call-time success-contract receipts and
+locked normal disk-write mutation receipts. Write receipts contain only invocation identity,
+before/after SHA-256 values and added/deleted line counts. Capture is bounded to 2 MiB text
+preimages/postimages and verifies the final on-disk content. ACP, archive, SQLite, oversize,
+unreadable and drifted writes have no such receipt; absence is unknown, not zero changed lines.
+There is no filesystem watcher, source-content upload or process-output attribution by proximity.
+The tracker integration enables this flag only while its permitted capture is active.
+
+`packages/agent/src/bounded-experiment.ts` supplies a restricted tool-less Agent-loop adapter
+for explicitly confirmed isolated experiments. It admits requests at the actual fetch boundary,
+requires loopback transport and finite input/output/time/request limits, and preserves actual
+provider counters versus explicitly labeled deterministic protocol units. It is not a general
+agent sandbox, hard total-token/currency budget, model benchmark or automatic experiment trigger.
+
 ## License
 
 OMP is licensed under the [MIT License](LICENSE).
