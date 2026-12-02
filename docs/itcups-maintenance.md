@@ -149,3 +149,34 @@ bun packages/coding-agent/src/cli.ts --capabilities
 ```
 
 These deterministic scenarios use isolated profiles, synthetic providers and/or loopback servers, not paid inference. Windows activation and the pending persistent-host variants are not implied by a Linux check.
+
+## Provider-prefix metadata reproduction — 2026-11-29
+
+Run `bun test packages/coding-agent/test/sdk-autolearn-skill-notice.test.ts`.
+The isolated SDK sends real serialized chat-completions request bodies to an
+intercepted local test transport; no external provider requests or production
+settings are used. **10 tests pass, 57 assertions.**
+
+Registry-only skill reloads, role advertisement updates and same-name device
+refreshes preserve the existing prefix. This is not a guarantee for every
+automatic settings update: SDK discovery/extension settings listeners call the
+rebuilding `refreshSkillsAndCommands()` API. The tests now reproduce both:
+removing a configured skill root rebuilds the catalog and absorbs a pending role
+advertisement; changing configured extension sources refreshes skill summaries.
+Explicit refresh controls also reproduce prefix mutation.
+
+Historical evidence in the `agent-tracker` investigation attributes Nov24's three
+events to the managed installation that removed Codex skill roots, Nov25's skill
+summary event to a managed installation adding the completion extension, and the
+device-summary event to disposal/resume. Recovery manifests and native journal
+timestamps support attribution; no historical refresh caller stack survives.
+Registry-only tests initially missed the settings-listener path; preserve that
+distinction when interpreting results. A provider cache miss or exact avoided
+quota cost is not established by the offline transport.
+
+No blanket runtime freeze or additional logging was added: the retained evidence
+and watcher reproductions explain these cases. Permission/safety behavior is
+unchanged. An initial device fixture omitted `loadMode: "discoverable"` and failed
+its initial-catalog precondition; the corrected fixture exercises actual mounting.
+87 adjacent pre-existing regressions also passed before the new coverage.
+Tests/docs remain source-only and uncommitted; no install/restart/deploy is implied.
