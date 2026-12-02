@@ -851,6 +851,15 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface CompletionOwnerAction {
+	kind: "correction" | "resume";
+	scopeId: string;
+	originalTaskId: string;
+	before: string;
+	after: string;
+	explanation: string;
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
