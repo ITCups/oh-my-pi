@@ -7,10 +7,13 @@ import { DEFAULT_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core/compaction";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
-import type { Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type { Context, Model, ModelSpec, ProviderLifecycle } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { CompactionUsageEvent, Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -100,6 +103,10 @@ const probeParameters = type({});
 type HarnessTool = AgentTool<typeof probeParameters, unknown, unknown>;
 
 type SessionHarnessOptions = {
+	onLifecycle?: (event: ProviderLifecycle) => void;
+	onCompaction?: (phase: string, at: number) => void;
+	onAuxiliary?: (event: CompactionUsageEvent) => void;
+	onTool?: (event: {type: string; toolCallId: string; isError?: boolean}) => void;
 	compactionEnabled?: boolean;
 	methodOrder?: string[];
 	retryEnabled?: boolean;
@@ -188,14 +195,41 @@ async function createSessionHarness(options: SessionHarnessOptions = {}): Promis
 	const messages = options.messages ?? defaultMessages();
 	for (const message of messages) sessionManager.appendMessage(message as never);
 	await sessionManager.ensureOnDisk();
+	const lifecycleHandlers: Extension["handlers"] = new Map();
+	if (options.onLifecycle) lifecycleHandlers.set("provider_lifecycle", [async (...args: unknown[]) => options.onLifecycle?.(args[0] as ProviderLifecycle)]);
+	if (options.onCompaction) {
+		lifecycleHandlers.set("session_before_compact", [async () => { options.onCompaction?.("start", performance.now()); }]);
+		lifecycleHandlers.set("session_compact", [async () => { options.onCompaction?.("end", performance.now()); }]);
+	}
+	if (options.onAuxiliary) lifecycleHandlers.set("compaction_usage", [async (...args: unknown[]) => options.onAuxiliary?.(args[0] as CompactionUsageEvent)]);
+	if (options.onTool) {
+		lifecycleHandlers.set("tool_execution_start", [async (...args: unknown[]) => options.onTool?.(args[0] as {type: string; toolCallId: string})]);
+		lifecycleHandlers.set("tool_execution_end", [async (...args: unknown[]) => options.onTool?.(args[0] as {type: string; toolCallId: string; isError: boolean})]);
+	}
+	const lifecycleExtension: Extension = {
+		path: "lifecycle-proof", resolvedPath: "lifecycle-proof",
+		handlers: lifecycleHandlers,
+		tools: new Map(), assistantThinkingRenderers: [], assistantTextRenderers: [], transcriptPresenters: [],
+		linkSchemes: [], fileWriteFallbackHandlers: [], fileDeleteFallbackHandlers: [], messageRenderers: new Map(),
+		composerShapes: new Map(), commands: new Map(), flags: new Map(), shortcuts: new Map(),
+	};
+	const lifecycleRunner = lifecycleHandlers.size ? new ExtensionRunner(
+		[lifecycleExtension], new ExtensionRuntime(), tempDir.path(), sessionManager,
+		new ModelRegistry(authStorage, tempDir.join("models.yml")),
+	) : undefined;
 	const agent = new Agent({
 		getApiKey: () => "local-test-key",
 		initialState: { model: activeModel, systemPrompt: ["Test"], tools: options.tools ?? [], messages },
-		streamFn: streamSimple,
+		streamFn: (selected, context, opts) => streamSimple(selected, context, {
+			...opts, onProviderLifecycle: lifecycleRunner
+				? (event, selectedModel) => lifecycleRunner.emitProviderLifecycle(event, selectedModel, sessionManager.getSessionId())
+				: undefined,
+		}),
 	});
 	const settings = Settings.isolated({
 		"compaction.enabled": options.compactionEnabled ?? true,
 		"compaction.methodOrder": options.methodOrder ?? ["shake"],
+		...(options.onCompaction ? {"compaction.keepRecentTokens": 1} : {}),
 		"retry.enabled": options.retryEnabled ?? true,
 		"retry.maxRetries": options.maxRetries ?? 10,
 		"retry.baseDelayMs": 1,
@@ -204,6 +238,7 @@ async function createSessionHarness(options: SessionHarnessOptions = {}): Promis
 		agent,
 		sessionManager,
 		settings,
+		extensionRunner: lifecycleRunner,
 		modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings }),
 	});
 	return {
@@ -257,6 +292,74 @@ function assertTerminalErrorState(harness: SessionHarness): void {
 }
 
 describe("AgentSession Responses request-body timeout recovery", () => {
+	it("captures local-provider tool and native compaction lifecycle evidence", async () => {
+		// In nested worktrees a parent node_modules can otherwise resolve workspace
+		// packages from a different checkout, silently testing old native code.
+		expect(import.meta.resolve("@oh-my-pi/pi-ai/stream")).toBe(new URL("../../ai/src/stream.ts", import.meta.url).href);
+		expect(import.meta.resolve("@oh-my-pi/pi-coding-agent/session/agent-session"))
+			.toBe(new URL("../src/session/agent-session.ts", import.meta.url).href);
+		const events: ProviderLifecycle[] = [];
+		const boundaries: Array<{type: string; monotonicMs: number; occurredAt: number}> = [];
+		const tools: Array<{type: string; toolCallId: string; isError?: boolean; monotonicMs: number; occurredAt: number}> = [];
+		const auxiliary: Array<{event: CompactionUsageEvent; monotonicMs: number; occurredAt: number}> = [];
+		const observerRuntimeId = crypto.randomUUID();
+		const compactionSpanRef = crypto.randomUUID();
+		const terminals = Promise.withResolvers<void>();
+		const auxiliaryReceipt = Promise.withResolvers<void>();
+		let calls = 0;
+		const harness = await createSessionHarness({
+			messages: [], methodOrder: ["soft"],
+			onLifecycle: event => { events.push(event); if (events.filter(item => item.phase === "complete").length === 2) terminals.resolve(); },
+			onCompaction: (phase, at) => { boundaries.push({type: phase, monotonicMs: at, occurredAt: Date.now() / 1000}); },
+			onAuxiliary: event => { auxiliary.push({event, monotonicMs: performance.now(), occurredAt: Date.now() / 1000}); auxiliaryReceipt.resolve(); },
+			onTool: event => { tools.push({type: event.type, toolCallId: event.toolCallId, isError: event.isError,
+				monotonicMs: performance.now(), occurredAt: Date.now() / 1000}); },
+			tools: [{name: "probe", label: "probe", description: "local tool", parameters: probeParameters,
+				execute: async () => { calls++; return {content: [{type: "text", text: "private tool result"}]}; }}],
+			respond: async (_body, number) => number === 1 ? toolCallResponse("resp_local", "call_local") :
+				new Response((await completeResponse().text()).replaceAll("resp_recovered", `resp_local_${number}`),
+					{headers: {"content-type": "text/event-stream"}}),
+		});
+		const gate = async <T>(name: string, operation: Promise<T>): Promise<T> => {
+			const timeout = Promise.withResolvers<never>();
+			const timer = setTimeout(() => timeout.reject(new Error(`${name} stalled: ${JSON.stringify({
+				requests: harness.requests.length, calls,
+				provider: events.map(event => `${event.phase}:${event.lifecycleSignal ?? ""}`),
+				boundaries: boundaries.map(item => item.type),
+				tools: tools.map(item => item.type), auxiliary: auxiliary.length,
+			})}`)), 5_000);
+			try {
+				return await Promise.race([operation, timeout.promise]);
+			} finally {
+				clearTimeout(timer);
+			}
+		};
+		try {
+			await gate("first prompt", runPrompt(harness));
+			await gate("provider terminals", terminals.promise);
+			expect(calls).toBe(1);
+			expect(events.filter(event => event.phase === "start").length).toBe(2);
+			expect(events.filter(event => event.phase === "complete").length).toBe(2);
+			expect(events.some(event => event.lifecycleSignal === "first_text")).toBe(true);
+			await gate("second prompt", harness.session.prompt("another local turn"));
+			await gate("second prompt idle", harness.session.waitForIdle());
+			await gate("compaction", harness.session.compact(undefined, {suppressContinuation: true}));
+			await gate("auxiliary receipt", auxiliaryReceipt.promise);
+			expect(boundaries.map(item => item.type)).toEqual(["start", "end"]);
+			expect(boundaries[1]!.monotonicMs).toBeGreaterThanOrEqual(boundaries[0]!.monotonicMs);
+			expect(auxiliary[0]!.event.nativeAttemptId).toBeTruthy();
+			expect(events.some(item => item.nativeAttemptId === auxiliary[0]!.event.nativeAttemptId)).toBe(true);
+			expect(tools.map(item => item.type)).toEqual(["tool_execution_start", "tool_execution_end"]);
+			const proof = {schema_version: 1, session_id: harness.sessionManager.getSessionId(),
+				runtime_id: observerRuntimeId, compaction_span_ref: compactionSpanRef,
+				provider: "openai", model: "local-responses-test",
+				cwd: harness.tempDir.path(), events, boundaries, tools, auxiliary};
+			expect(JSON.stringify(proof)).not.toContain("private tool result");
+			if (process.env.LIFECYCLE_PROOF_PATH) await Bun.write(process.env.LIFECYCLE_PROOF_PATH, JSON.stringify(proof));
+		} finally {
+			await harness.cleanup();
+		}
+	}, 30_000);
 	it("retries once with a mechanically smaller artifact-backed Responses request", async () => {
 		const harness = await createSessionHarness({ maxRetries: 1 });
 		try {

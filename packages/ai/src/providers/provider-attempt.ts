@@ -1,3 +1,4 @@
+import { LifecycleObserver } from "./lifecycle-observer";
 import { randomUUID } from "node:crypto";
 import type { Model, ProviderAttempt, SimpleStreamOptions } from "../types";
 
@@ -8,16 +9,20 @@ export class ProviderAttemptObserver {
   #last?: Attempt;
   #pending = new Set<Promise<void>>();
   #connectionFailed = false;
-  #callback: NonNullable<SimpleStreamOptions["onProviderAttempt"]>;
+  #callback: SimpleStreamOptions["onProviderAttempt"];
+  #lifecycle: LifecycleObserver;
   constructor(private options: SimpleStreamOptions, private model: Model) {
-    this.#callback = options.onProviderAttempt!;
+    this.#callback = options.onProviderAttempt;
+    this.#lifecycle = new LifecycleObserver(options, model);
   }
   #emit(event: ProviderAttempt): void {
+    if (!this.#callback) return;
     // Snapshot before a deferred observer runs: it cannot mutate the request sent on the wire.
     let snapshot: ProviderAttempt;
     try { snapshot = structuredClone(event); } catch { return; }
     try {
-      const pending = Promise.resolve().then(() => this.#callback(snapshot, this.model)).then(() => {}, () => {});
+      const callback = this.#callback;
+      const pending = Promise.resolve().then(() => callback(snapshot, this.model)).then(() => {}, () => {});
       this.#pending.add(pending);
       void pending.then(() => this.#pending.delete(pending));
     } catch {}
@@ -41,10 +46,12 @@ export class ProviderAttemptObserver {
     };
     this.#last = attempt;
     this.#connectionFailed = false;
+    this.#lifecycle.begin(transport, attempt.providerAttemptId);
     this.#emit({ ...attempt, phase: "start", payload });
     return attempt;
   }
   rejected(attempt: Attempt, status?: number): void {
+    this.#lifecycle.end(false);
     this.#emit({ ...attempt, phase: "error", ...(status === undefined ? {} : {status}) });
   }
   async *observe(events: AsyncGenerator<Record<string, unknown>>, attempt: Attempt): AsyncGenerator<Record<string, unknown>> {
@@ -52,17 +59,22 @@ export class ProviderAttemptObserver {
     let completed = false;
     try {
       for await (const event of events) {
+        this.#lifecycle.chunk();
+        if (event.type === "response.output_text.delta" && event.delta) this.#lifecycle.visible("text");
+        if ((event.type === "response.reasoning_summary_text.delta" || event.type === "response.reasoning_text.delta") && event.delta) this.#lifecycle.visible("reasoning");
         const response = event.response;
         if (response && typeof response === "object" && "id" in response && typeof response.id === "string") {
           responseId = response.id;
         }
         if (!completed && (event.type === "response.completed" || event.type === "response.done" || event.type === "response.incomplete")) {
           completed = true;
+          this.#lifecycle.end(true);
           this.#emit({ ...attempt, phase: "complete", responseId });
         }
         yield event;
       }
     } finally {
+      if (!completed) this.#lifecycle.end(false);
       if (!completed) this.#emit({ ...attempt, phase: "error", responseId });
     }
   }
@@ -85,6 +97,7 @@ export class ProviderAttemptObserver {
       try {
         const response = await fetchImpl(input, init);
         if (response.ok) accepted = attempt;
+        if (response.ok) this.#lifecycle.response();
         else this.rejected(attempt, response.status);
         return response;
       } catch (error) {

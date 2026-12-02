@@ -3862,8 +3862,14 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	appendCustomEntry(customType: string, data?: unknown): string {
+	/** Native bindIdentity signs the allocated entry identity before it is journaled. */
+	appendCustomEntry(
+		customType: string,
+		data?: unknown,
+		bindIdentity?: (id: string, parentId: string | null) => unknown,
+	): string {
 		const entry: CustomEntry = { type: "custom", customType, data, ...this.#freshEntryFields() };
+		if (bindIdentity) entry.data = bindIdentity(entry.id, entry.parentId);
 		this.#recordEntry(entry);
 		return entry.id;
 	}
@@ -4139,17 +4145,26 @@ export class SessionManager {
 		return this.#index.tree(this.#entries);
 	}
 
+	#branchNavigationVersion = 0;
+
+	/** Process-local navigation epoch; appending messages does not change it. */
+	getBranchNavigationVersion(): number {
+		return this.#branchNavigationVersion;
+	}
+
 	/**
 	 * Move the leaf to an earlier entry so the next append forms a new branch.
 	 * Existing entries are never modified or deleted.
 	 */
 	branch(branchFromId: string): void {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
+		this.#branchNavigationVersion++;
 		this.#setLeaf(branchFromId);
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
 	resetLeaf(): void {
+		this.#branchNavigationVersion++;
 		this.#setLeaf(null);
 	}
 
@@ -4211,6 +4226,7 @@ export class SessionManager {
 	/** Like branch(), but also records a branch_summary of the abandoned path. */
 	branchWithSummary(branchFromId: string | null, summary: string, details?: unknown, fromExtension?: boolean): string {
 		if (branchFromId !== null && !this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
+		this.#branchNavigationVersion++;
 
 		this.#setLeaf(branchFromId);
 		const entry: BranchSummaryEntry = {

@@ -57,6 +57,7 @@ import type {
 	Model,
 	ModelSpec,
 	ProviderAttempt,
+	ProviderLifecycle,
 	ProviderResponseMetadata,
 	ServiceTier,
 	ServiceTierByFamily,
@@ -368,6 +369,8 @@ export interface ExtensionUIContext {
 	 * cannot draw a form; callers then fall back to field-by-field `select`/`input`/`editor`.
 	 */
 	formDialog?(html: string, dialogOptions?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined>;
+	/** Native local surface only; opaque interaction evidence, not an ask/tool result. */
+	ownerActionDialog?(action: CompletionOwnerAction, signal?: AbortSignal): Promise<object | undefined>;
 
 	/**
 	 * Show a tool-approval prompt; anything but an explicit approval is `deny`, `session` only when
@@ -789,6 +792,43 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface CompletionOwnerAction {
+	kind: "correction" | "resume";
+	scopeId: string;
+	originalTaskId: string;
+	/** Canonical, exact managed state, not a human summary. */
+	before: string;
+	after: string;
+	explanation: string;
+}
+
+export interface CompletionOwnerDecision {
+	status: "approved" | "rejected" | "unsupported" | "stale";
+	receiptId?: string;
+}
+
+/** Historical consumption evidence only; never a new action authorization. */
+export type CompletionOwnerVerification = { status: "rejected" } | {
+	status: "verified";
+	evidence: {
+		version: 1;
+		receiptId: string;
+		sessionId: string;
+		decisionEntryId: string;
+		consumptionEntryId: string;
+		action: CompletionOwnerAction;
+		provenance: "native-local-form-explicit-submit";
+	};
+};
+
+export interface CompletionValidationSnapshot {
+	id: string;
+	path: string;
+	cwd: string;
+	roots: { key: string; path: string }[];
+	inputs: { key: string; digest: string }[];
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -816,6 +856,8 @@ export interface ExtensionContext {
 	models: ExtensionModelQuery;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
+	/** Open native user dialogs; absent/undefined means the host cannot establish dialog state. */
+	hasPendingUserInteraction?(): boolean | undefined;
 	/** Abort the current agent operation */
 	abort(): void;
 	/** Whether there are queued messages waiting */
@@ -922,9 +964,13 @@ export interface ExtensionContext {
 	 * net-new tool that shadows no built-in). Recursion is depth-guarded per call chain.
 	 */
 	completionValidation?: {
-		setGate: (gate: (before: unknown, after: unknown, closing: boolean) => boolean, role?: {path: string; sha256: string}) => void;
-		capabilities: () => { gateRegistered: boolean; taskAvailable: boolean; settingsAvailable: boolean };
-		dispatch: (assignment: string, selector: string, signal?: AbortSignal) => Promise<{toolCallId: string; result: unknown}>;
+		readonly version: 2;
+		setGate: (gate: (before: unknown, after: unknown, closing: boolean) => boolean, role?: {path: string; sha256: string}, onCommit?: (before: unknown, after: unknown) => void) => void;
+		capabilities: () => { gateRegistered: boolean; taskAvailable: boolean; settingsAvailable: boolean; ownerConfirmation: boolean };
+		confirmOwnerAction: (action: CompletionOwnerAction, signal?: AbortSignal) => Promise<CompletionOwnerDecision>;
+		consumeOwnerAction: (receiptId: string, action: CompletionOwnerAction) => "authorized" | "already_consumed" | "rejected";
+		verifyOwnerAction: (receiptId: string, action: CompletionOwnerAction) => Promise<CompletionOwnerVerification>;
+		dispatch: (assignment: string, selector: string, signal?: AbortSignal, snapshot?: CompletionValidationSnapshot) => Promise<{toolCallId: string; result: unknown; snapshotId?: string}>;
 	};
 	invokeTool?<TDetails = unknown>(
 		params: Record<string, unknown>,
@@ -1213,6 +1259,23 @@ export interface ProviderAttemptEvent extends ProviderAttempt {
 	type: "provider_attempt";
 	sessionId?: string;
 }
+export interface ProviderLifecycleEvent extends ProviderLifecycle {
+	type: "provider_lifecycle";
+	sessionId?: string;
+}
+/** Exact native auxiliary request receipt, without summary or prompt content. */
+export interface CompactionUsageEvent {
+	type: "compaction_usage";
+	sessionId: string;
+	nativeAttemptId: string;
+	provider: string;
+	model: string;
+	responseId?: string;
+	timestamp: number;
+	usage: AssistantMessage["usage"];
+}
+
+
 
 /**
  * Fired before an ordinary prompt or an actually dequeued user-containing batch reaches the provider
@@ -1701,6 +1764,8 @@ export type ExtensionEvent =
 	| BeforeProviderRequestEvent
 	| AfterProviderResponseEvent
 	| ProviderAttemptEvent
+	| ProviderLifecycleEvent
+	| CompactionUsageEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
 	| AgentStartEvent
@@ -1926,6 +1991,8 @@ export interface ExtensionAPI {
 	): void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
 	on(event: "provider_attempt", handler: ExtensionHandler<ProviderAttemptEvent>): void;
+	on(event: "provider_lifecycle", handler: ExtensionHandler<ProviderLifecycleEvent>): void;
+	on(event: "compaction_usage", handler: ExtensionHandler<CompactionUsageEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
 	on(
 		event: "before_subagent_spawn",
@@ -2468,6 +2535,7 @@ export interface ExtensionActions {
 export interface ExtensionContextActions {
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
+	hasPendingUserInteraction?: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
