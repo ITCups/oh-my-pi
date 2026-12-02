@@ -4,7 +4,7 @@ import { NativeAttachments } from "./attachments";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ContinuousIdle } from "./idle-policy";
+import { NativeIdleController, nativeIdleInterval } from "./idle-controller";
 import { WindowsAttachments } from "./windows-attachments";
 import { privatePath, windowsNative } from "./platform-security";
 
@@ -16,13 +16,8 @@ let stopHost: (() => Promise<void>) | undefined;
 let stopRequested = false;
 let attachments: NativeAttachments | WindowsAttachments | undefined;
 let transitionDepth = 0;
-let idleClock = new ContinuousIdle();
-let idleTimer: NodeJS.Timeout | undefined;
-let idleContext: (() => boolean) | undefined;
-let idleEpoch = 0;
-let idleState = {eligible: false, elapsed: 0, due: false, epoch: idleEpoch, reason: "unknown"};
+const idle = new NativeIdleController({now: idleNow, every: nativeIdleInterval});
 let activityUnsubscribe: (() => void) | undefined;
-let idleAdmission: (() => boolean) | undefined;
 
 function idleNow(): number {
   if (process.platform === "win32") {
@@ -37,13 +32,7 @@ function idleNow(): number {
 }
 
 export function recordNativeActivity(): void {
-  idleEpoch++;
-  idleClock.reset();
-  idleState.eligible = false;
-  idleState.elapsed = 0;
-  idleState.due = false;
-  idleState.epoch = idleEpoch;
-  idleState.reason = "activity_since_last_observation";
+  idle.activity();
 }
 
 export function assertNativePromptAdmission(session: unknown): void {
@@ -54,20 +43,16 @@ export function assertNativePromptAdmission(session: unknown): void {
   }
 }
 
-export function nativeIdleState() { return {...idleState}; }
+export function nativeIdleState() { return idle.state(); }
 
 export function setNativeIdleProbe(binding: HostBinding, probe: () => boolean): void {
   if (current?.binding.generation !== binding.generation) throw new Error("Stale idle probe");
-  idleContext = probe;
-  idleClock.reset();
-  recordNativeActivity();
-  clearInterval(idleTimer);
   let continuity: string | undefined;
   let scopeContinuity: string | undefined;
   const eligible = () => {
-    if (stopRequested || transitionDepth || !current || !hostSession || !attachments || !idleContext ||
+    if (stopRequested || transitionDepth || !current || !hostSession || !attachments ||
         hostSession.sessionManager.getSessionId() !== current.binding.sessionId ||
-        hostSession.nativeIdleEvidence?.() !== "idle" || current.snapshot().length || !idleContext() ||
+        hostSession.nativeIdleEvidence?.() !== "idle" || current.snapshot().length || !probe() ||
         attachments.attendance()) return false;
     const root = process.env.ATLAS_HOST_ROOT, probePath = process.env.ATLAS_SCOPE_PROBE;
     if (!root || (process.platform !== "win32" && !probePath)) return false;
@@ -96,40 +81,22 @@ export function setNativeIdleProbe(binding: HostBinding, probe: () => boolean): 
     const result = spawnSync("python3", [probePath!, path.join(root, "host.json")], {encoding: "utf8", timeout: 6000});
     return result.status === 0 && result.stdout.trim() === "infrastructure_only" && attachments.attendance() === 0;
   };
-  idleAdmission = () => {
-    try {
-      const ready = eligible();
-      const sample = idleClock.sample(ready, idleNow());
-      if (!ready || sample.elapsed < idleState.elapsed) idleEpoch++;
-      idleState = {...sample, epoch: idleEpoch,
-        reason: ready ? "proven_idle_unattended" : "busy_attended_or_unknown"};
-      return idleState.due;
-    } catch {
-      recordNativeActivity();
-      return false;
-    }
-  };
-  // Publish due proof only. Tracker first fences its own queued input and admits
-  // an epoch-bound idle_stop through the existing durable command ledger.
-  idleTimer = setInterval(() => { idleAdmission?.(); }, 30000);
-  idleTimer.unref();
+  idle.start(eligible);
 }
 
 export function requestNativeIdleStop(binding: HostBinding, epoch: number): boolean {
   if (stopRequested || current?.binding.generation !== binding.generation ||
-      current.binding.sessionId !== binding.sessionId || current.binding.machine !== binding.machine ||
-      idleEpoch !== epoch || !idleAdmission?.() || idleEpoch !== epoch) return false;
-  if (attachments instanceof WindowsAttachments) {
-    if (!attachments.stopIfIdle(binding)) {
-      recordNativeActivity();
-      return false;
+      current.binding.sessionId !== binding.sessionId || current.binding.machine !== binding.machine) return false;
+  return idle.admit(epoch, () => {
+    if (attachments instanceof WindowsAttachments) {
+      if (!attachments.stopIfIdle(binding)) return false;
+      stopRequested = true;
+      current!.cancelPending();
+    } else {
+      requestNativeStop(binding);
     }
-    stopRequested = true;
-    current.cancelPending();
-  } else {
-    requestNativeStop(binding);
-  }
-  return true;
+    return true;
+  });
 }
 
 /** Native SDK transition hook, restricted to the owning interactive session. */
@@ -261,9 +228,7 @@ export function nativeDialogsForSession(sessionId: string): NativeDialogBroker |
 
 export function releaseNativeDialogs(broker: NativeDialogBroker): void {
   if (current !== broker) return;
-  idleContext = undefined;
-  idleAdmission = undefined;
-  clearInterval(idleTimer);
+  idle.dispose();
   attachments?.invalidate();
   current = undefined;
   broker.close();

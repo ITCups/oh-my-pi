@@ -4,6 +4,7 @@
 
 ### Added
 
+- Isolate native idle elapsed-clock/scheduler ownership for deterministic lifecycle proofs, fence disposed timer callbacks and preserve real boot-clock freshness, 24-hour continuity and broker admission. No production clock override is exposed.
 - Fence persistent native host attachment/session transitions and post-Stop admission, and expose conservative SDK idle evidence for explicit Atlas hosts.
 - Expose read-only pending-user-interaction state to extensions across TUI, RPC/print, ACP and direct session contexts so coordination wakes can defer while native dialogs are open.
 - Deliver local provider lifecycle observations to extensions without awaiting them on the inference path.
