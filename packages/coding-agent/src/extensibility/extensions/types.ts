@@ -417,6 +417,9 @@ export interface ExtensionUIContext {
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionAskDialogResult | undefined>;
 
+	/** Native-local scoped confirmation; only an explicit Submit returns action-bound evidence. */
+	ownerActionDialog?(action: CompletionOwnerAction, signal?: AbortSignal): Promise<object | undefined>;
+
 	/**
 	 * Show an HTML `<form>` (see `src/tools/html-form/parse.ts`) as an interactive form and
 	 * resolve its data on submit, `undefined` on cancel. With `timeout`, the form's current values
@@ -851,6 +854,15 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface CompletionOwnerAction {
+	kind: "correction" | "resume";
+	scopeId: string;
+	originalTaskId: string;
+	before: string;
+	after: string;
+	explanation: string;
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -883,6 +895,8 @@ export interface ExtensionContext {
 	models: ExtensionModelQuery;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
+	/** Native dialog state; absent or undefined means this host cannot establish whether a user wait is open. */
+	hasPendingUserInteraction?(): boolean | undefined;
 	/** Abort the current agent operation */
 	abort(): void;
 	/** Whether there are queued messages waiting */
@@ -2588,6 +2602,7 @@ export interface ExtensionActions {
 export interface ExtensionContextActions {
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
+	hasPendingUserInteraction?: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;

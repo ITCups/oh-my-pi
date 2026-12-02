@@ -11,6 +11,13 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { createTestSession, disposeTestSessions, harnessDir, onDispose } from "./helpers/t-agent-session-7";
+import {
+	bindNativeControlSession,
+	installNativeDialogs,
+	releaseNativeDialogs,
+	requestNativeStop,
+} from "../src/local-control/runtime-api";
+import { tryAcquireSessionLease } from "../src/session/session-storage";
 
 const BODY = "which files do you own?";
 /** A 1x1 PNG, so a message carries an image whose normalization a test can hold. */
@@ -45,6 +52,69 @@ async function createSessionFile(name: string, elsewhere = false): Promise<strin
 	await manager.close();
 	return file;
 }
+it("native Stop fences direct Bash and session replacement without blocking unrelated sessions", async () => {
+	const target = createSession();
+	const other = createSession();
+	const binding = {
+		machine: "native-stop-test",
+		sessionId: target.sessionManager.getSessionId(),
+		generation: crypto.randomUUID(),
+	};
+	const inheritedRoot = process.env.ATLAS_HOST_ROOT;
+	delete process.env.ATLAS_HOST_ROOT;
+	try {
+		bindNativeControlSession(target, async () => {});
+		const broker = installNativeDialogs(binding);
+		try {
+			requestNativeStop(binding);
+			expect(() => target.executeBash("printf must-not-run")).toThrow("Persistent native host is stopping");
+			await expect(target.newSession()).rejects.toThrow("Persistent native host is stopping");
+			expect(await other.newSession()).toBe(true);
+		} finally {
+			releaseNativeDialogs(broker);
+		}
+	} finally {
+		if (inheritedRoot === undefined) delete process.env.ATLAS_HOST_ROOT;
+		else process.env.ATLAS_HOST_ROOT = inheritedRoot;
+	}
+});
+
+it("a refused native SDK switch retains its rollback history until all transition work settles", async () => {
+	const target = createSession();
+	target.sessionManager.requireExclusiveOwnership();
+	await target.sessionManager.ensureOnDisk();
+	const originalId = target.sessionManager.getSessionId();
+	const originalFile = target.sessionManager.getSessionFile();
+	const inheritedRoot = process.env.ATLAS_HOST_ROOT;
+	delete process.env.ATLAS_HOST_ROOT;
+	let pending: RefusedSwitch | undefined;
+	try {
+		bindNativeControlSession(target, async () => {});
+		const broker = installNativeDialogs({
+			machine: "rollback-test",
+			sessionId: originalId,
+			generation: crypto.randomUUID(),
+		});
+		try {
+			pending = await startRefusedSwitch(target, "native-refusal");
+			const unreserved = tryAcquireSessionLease(originalId);
+			const rollbackWasAvailableToAnotherHost = unreserved !== null;
+			unreserved?.release();
+			expect(rollbackWasAvailableToAnotherHost).toBe(false);
+			pending.refuse();
+			expect(await pending.done).toBe(false);
+			expect(target.sessionManager.getSessionId()).toBe(originalId);
+			expect(target.sessionManager.getSessionFile()).toBe(originalFile);
+		} finally {
+			pending?.refuse();
+			await pending?.done.catch(() => {});
+			releaseNativeDialogs(broker);
+		}
+	} finally {
+		if (inheritedRoot === undefined) delete process.env.ATLAS_HOST_ROOT;
+		else process.env.ATLAS_HOST_ROOT = inheritedRoot;
+	}
+});
 
 type RefusedSwitch = { refuse(): void; done: Promise<boolean> };
 

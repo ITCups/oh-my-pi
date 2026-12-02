@@ -33,9 +33,12 @@ import type {
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
+import { createOwnerActionDialog } from "../../extensibility/extensions/owner-action";
+import type { CompletionOwnerAction } from "../../extensibility/extensions/types";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
+import { bindNativeControlSession, nativeDialogsForSession } from "../../local-control/runtime-api";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
@@ -249,6 +252,7 @@ export class ExtensionUiController {
 
 	/** Initialize the hook system with TUI-based UI context. */
 	async initHooksAndCustomTools(): Promise<void> {
+		bindNativeControlSession(this.ctx.session, () => this.ctx.shutdown({ cancellable: false }));
 		const uiContext: ExtensionHostUIContext = {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
@@ -256,6 +260,7 @@ export class ExtensionUiController {
 			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
+			ownerActionDialog: (action, signal) => this.showOwnerActionDialog(action, signal),
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
 			declinableFormDialog: (html, dialogOptions) => this.showDeclinableFormDialog(html, dialogOptions),
 			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
@@ -366,6 +371,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
+			hasPendingUserInteraction: () => session.hasPendingUserInteraction,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown: () => this.ctx.requestShutdown(),
@@ -677,11 +683,84 @@ export class ExtensionUiController {
 		// Normalized once for both race participants: malformed entries coerce to empty
 		// strings/arrays instead of throwing on the guest path or taking down the local render.
 		const normalized = normalizeDialogQuestions(questions);
-		return this.#raceGuest(
+		const local = (signal: AbortSignal | undefined) =>
+			this.#raceGuest(
+				signal,
+				localSignal => this.#showLocalAskDialog(normalized, localSignal, dialogOptions),
+				(host, remoteSignal) => this.#runGuestAskDialog(host, normalized, remoteSignal),
+			);
+		const broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());
+		if (!broker) return local(dialogOptions?.signal);
+		let localResult: ExtensionAskDialogResult | undefined;
+		const outcome = await broker.raceWithWinner(
+			{
+				kind: "ask",
+				questions: normalized.map(question => ({
+					id: question.id,
+					question: question.question,
+					multi: question.multi,
+					options: question.options.map(option => ({ label: option.label, description: option.description })),
+				})),
+			},
+			async signal => {
+				const result = await local(signal);
+				if (!signal.aborted) localResult = result;
+				return result;
+			},
 			dialogOptions?.signal,
-			signal => this.#showLocalAskDialog(normalized, signal, dialogOptions),
-			(host, signal) => this.#runGuestAskDialog(host, normalized, signal),
 		);
+		if (outcome.source === "local") return localResult;
+		const answer = outcome.answer;
+		if (answer === undefined) return undefined;
+		if (typeof answer !== "object") throw new Error("Unexpected native ask result");
+		if (answer.kind === "chat") return answer;
+		return {
+			kind: "submit",
+			results: normalized.map(question => {
+				const result = answer.results.find(item => item.id === question.id);
+				if (!result) throw new Error("Missing native ask answer");
+				return {
+					...result,
+					question: question.question,
+					options: question.options.map(option => option.label),
+					multi: question.multi ?? false,
+				};
+			}),
+		};
+	}
+
+	/** Owner-action evidence comes only from this native-local form, never a broker or guest answer. */
+	showOwnerActionDialog(action: CompletionOwnerAction, signal?: AbortSignal): Promise<object | undefined> {
+		return this.#presentDialog<object>({ kind: "question", msg: action.explanation }, signal, settle => {
+			const model = createOwnerActionDialog(
+				action,
+				{
+					focused: false,
+					vim: this.ctx.dialogVim(),
+					native: () => this.ctx.shell.native(),
+					claimKeys: () => this.focusAsk(),
+					releaseKeys: () => this.#focusComposer(),
+				},
+				settle,
+			);
+			const media = formMedia(model.form, this.ctx.sessionManager.getCwd());
+			const timeout = 120_000;
+			return this.#mountAsk(
+				() =>
+					HtmlFormDialog({
+						model,
+						media,
+						now: askClock(timeout),
+						timeout,
+						terminalRows: () => this.ctx.shell.size().rows,
+						skipNotice: () => this.#skipNotice(),
+						terminalCursor: () => this.ctx.composer.caret() === "terminal",
+					}),
+				() => settle(undefined),
+				focused => model.focused.set(focused),
+				() => htmlFormKeyHints(model),
+			);
+		});
 	}
 
 	/**
@@ -754,11 +833,32 @@ export class ExtensionUiController {
 	}
 
 	/** Race a single local prompt against the same prompt mirrored to collab guests. */
-	#raceCollabDialog(
+	async #raceCollabDialog(
 		request: CollabUiRequestDraft,
 		signal: AbortSignal | undefined,
 		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
 	): Promise<string | undefined> {
+		const broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());
+		if (broker) {
+			const spec =
+				request.kind === "select"
+					? {
+							kind: "select" as const,
+							title: request.title,
+							options: request.options.map(option => (typeof option === "string" ? option : option.label)),
+						}
+					: { kind: "input" as const, title: request.title, maxLength: 65536 };
+			const answer = await broker.race(
+				spec,
+				localSignal =>
+					this.#raceGuest(localSignal, local, (host, remoteSignal) =>
+						host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true }),
+					),
+				signal,
+			);
+			if (answer !== undefined && typeof answer !== "string") throw new Error("Unexpected native dialog answer");
+			return answer;
+		}
 		return this.#raceGuest(signal, local, (host, remoteSignal) =>
 			host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true }),
 		);
@@ -1488,14 +1588,46 @@ export class ExtensionUiController {
 		message: string,
 		dialogOptions?: InteractiveSelectorDialogOptions,
 	): Promise<boolean> {
-		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], dialogOptions, {
-			kind: "permission",
-		});
-		return result === "Yes";
+		const local = async (signal: AbortSignal | undefined) => {
+			const result = await this.showHookSelector(
+				`${title}\n${message}`,
+				["Yes", "No"],
+				{ ...dialogOptions, signal },
+				{
+					kind: "permission",
+				},
+			);
+			return result === "Yes";
+		};
+		const broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());
+		if (!broker) return local(dialogOptions?.signal);
+		return (await broker.race({ kind: "confirm", title, message }, local, dialogOptions?.signal)) === true;
 	}
 
 	/** Show a text input for hooks. */
 	showHookInput(
+		title: string,
+		placeholder?: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<string | undefined> {
+		const broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());
+		if (broker) {
+			return broker
+				.race(
+					{ kind: "input", title, maxLength: 65536 },
+					signal => this.#showLocalHookInput(title, placeholder, { ...dialogOptions, signal }),
+					dialogOptions?.signal,
+				)
+				.then(answer => {
+					if (answer !== undefined && typeof answer !== "string")
+						throw new Error("Unexpected native input answer");
+					return answer;
+				});
+		}
+		return this.#showLocalHookInput(title, placeholder, dialogOptions);
+	}
+
+	#showLocalHookInput(
 		title: string,
 		placeholder?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
