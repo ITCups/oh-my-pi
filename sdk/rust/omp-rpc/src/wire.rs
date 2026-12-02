@@ -4006,6 +4006,10 @@ pub struct AutoRetryStartEvent {
 	pub error_message: String,
 	#[serde(rename = "errorId", default, skip_serializing_if = "Option::is_none")]
 	pub error_id: Option<i64>,
+	#[serde(rename = "recoveryElapsedMs", default, skip_serializing_if = "Option::is_none")]
+	pub recovery_elapsed_ms: Option<i64>,
+	#[serde(rename = "recoveryRemainingMs", default, skip_serializing_if = "Option::is_none")]
+	pub recovery_remaining_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

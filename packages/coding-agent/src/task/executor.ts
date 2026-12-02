@@ -61,7 +61,7 @@ import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { PreparedExtension } from "../extensibility/extensions/types";
+import type { PreparedExtension, TaskSpawnIdentity } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
@@ -125,11 +125,12 @@ import { ToolAbortError } from "../tools/tool-errors";
 import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { trackLateCleanup } from "../utils/late-cleanup";
-import { isMainThread } from "../thread/identity";
+import { currentThreadId, isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
+import type { TaskFamilyContext } from "./family-budget";
 import { isCompletionProbeEnabled, startCompletionProbe } from "./completion-probe";
 import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./widget-inputs";
 import { TextTap } from "../job-widgets/text-tap";
@@ -478,6 +479,8 @@ export interface ExecutorOptions {
 	costGate?: CostGateApi;
 	/** Additional workspace directories to seed on the subagent session (multi-root). */
 	additionalDirectories?: string[];
+	/** Restrict configured workspace roots to the immutable completion snapshot. */
+	completionSnapshot?: boolean;
 	/** Exact provider credential resolver inherited from the parent session. */
 	getApiKey?: CreateAgentSessionOptions["getApiKey"];
 	/** Parent session's manager; the child and its revived turns use this exact delivery scope. */
@@ -541,6 +544,7 @@ export interface ExecutorOptions {
 	perCallModelGrants?: PerCallModelGrants;
 	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
 	callerSelectedModel?: boolean;
+	exactModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
 	effort?: TaskEffort;
@@ -563,6 +567,9 @@ export interface ExecutorOptions {
 	outputSchemaOverridesAgent?: boolean;
 	/** Parent task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** Root-owned parent context, forwarded across worker RPC without copying authority. */
+	taskFamily?: TaskFamilyContext;
+	spawnIdentity?: TaskSpawnIdentity;
 	/**
 	 * Override the `task.maxRuntimeMs` wall-clock cap for this run. When provided
 	 * it wins over the settings value; `0` disables the per-subagent wall-clock
@@ -4964,6 +4971,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// unavailable. The spawn's prewalk stays configured; the coordinator sees it was spent.
 		// A per-call worker never switches models, so its warm revive never prepends a session-local switch.
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
+		let revivedFamily: TaskFamilyContext | undefined;
 		try {
 			try {
 				const options = buildSubagentSessionOptions(
@@ -4973,6 +4981,11 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 					expectedAgentRef,
 					mcpFollower,
 				);
+				if (options.taskFamily) {
+					revivedFamily = await options.taskFamily.revive(reopened.getSessionId(), currentThreadId());
+					options.taskFamily = revivedFamily;
+					capture.spec.options.taskFamily = revivedFamily;
+				}
 				({ session: revived } = await createAgentSession({
 					...options,
 					...(sessionLocalModel
@@ -4996,6 +5009,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 						: undefined,
 				}));
 			} catch (error) {
+				await revivedFamily?.shutdown();
 				mcpFollower?.dispose();
 				throw error;
 			}
@@ -5038,7 +5052,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
-	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
+	return pool ? runSubprocessPlaced(pool, options, runSubprocessTracked) : runSubprocessTracked(options);
 }
 
 /** A routed {@link runSubprocess} call as it crosses into a worker. */
@@ -5059,7 +5073,30 @@ export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest
 export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
 	const settings: SubagentChainSettings | undefined = request.options.settings;
 	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
-	return runSubprocessOnThisThread(request.options);
+	return runSubprocessTracked(request.options);
+}
+
+/** The executing thread reports real completion even if its spawning worker disappears. */
+async function runSubprocessTracked(options: ExecutorOptions): Promise<SingleResult> {
+	let status: "completed" | "failed" | "aborted" = "failed";
+	let reason: string | undefined;
+	try {
+		const result = await runSubprocessOnThisThread(options);
+		status = result.aborted ? "aborted" : result.exitCode !== 0 || result.error ? "failed" : "completed";
+		reason = result.stderr;
+		return result;
+	} catch (error) {
+		reason = error instanceof Error ? error.message : String(error);
+		throw error;
+	} finally {
+		if (options.taskFamily && options.spawnIdentity) {
+			try {
+				await options.taskFamily.childSettled(options.spawnIdentity.attemptId, options.id, status, reason);
+			} catch (error) {
+				logger.warn("Task family child settlement failed", { error: String(error) });
+			}
+		}
+	}
 }
 
 /**
@@ -5144,7 +5181,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			...subagentLspWritethroughSettings(settings),
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 			// Isolated runs must not expose roots outside the worktree.
-			...(worktree !== undefined ? { "workspace.additionalDirectories": [] } : undefined),
+			...(worktree !== undefined || options.completionSnapshot
+				? { "workspace.additionalDirectories": [] }
+				: undefined),
 			...(advisorSelection ? { "advisor.enabled": true } : undefined),
 			...(advisorRolePattern
 				? { modelRoles: { ...settings.getModelRoles(), advisor: advisorRolePattern } }
@@ -5158,8 +5197,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// <= 0 disables parking (the session stays live until process teardown).
 	const agentIdleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(settings)) || 0);
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
-	const parentDepth = options.taskDepth ?? 0;
-	const childDepth = parentDepth + 1;
+	const parentDepth = options.taskFamily?.depth ?? options.taskDepth ?? 0;
+	const childDepth = options.spawnIdentity?.depth ?? parentDepth + 1;
 	const restrictToolNames = options.restrictToolNames === true;
 	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
 
@@ -5326,16 +5365,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			checkAbort();
 
-			if (options.perCallModelGrants) {
+			if (options.perCallModelGrants || options.exactModel) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
-			const allowedProvider = cfgOffline.get(settings)
-				? (options.parentActiveProvider ??
-					(options.parentActiveModelPattern
-						? resolveModelOverride([options.parentActiveModelPattern], modelRegistry, settings).model?.provider
-						: undefined) ??
-					null)
-				: undefined;
+			const allowedProvider = options.exactModel
+				? (options.parentActiveProvider ?? null)
+				: cfgOffline.get(settings)
+					? (options.parentActiveProvider ??
+						(options.parentActiveModelPattern
+							? resolveModelOverride([options.parentActiveModelPattern], modelRegistry, settings).model?.provider
+							: undefined) ??
+						null)
+					: undefined;
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
 			const inheritedRetryFallbackChain =
 				configuredModelPatterns.length === 1
@@ -5358,13 +5399,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
+					{ exactOnly: !!(options.perCallModelGrants || options.exactModel), allowedProvider },
 				),
 			);
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
-			if (options.perCallModelGrants && !model) {
+			if ((options.perCallModelGrants || options.exactModel) && !model) {
 				throw new PerCallModelError(
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
 				);
@@ -5403,22 +5444,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
-			const retryFallbackRole = installSubagentRetryFallbackChain({
-				settings: subagentSettings,
-				id,
-				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
-					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
-				),
-				inheritedFallbackChain:
-					allowedProvider === undefined
-						? inheritedRetryFallbackChain
-						: inheritedRetryFallbackChain?.filter(entry => {
-								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
-								return candidate?.provider === allowedProvider;
-							}),
-				model,
-				authFallbackUsed,
-			});
+			const retryFallbackRole = options.exactModel
+				? undefined
+				: installSubagentRetryFallbackChain({
+						settings: subagentSettings,
+						id,
+						candidates: resolveSubagentRetryFallbackCandidates(
+							modelPatterns,
+							modelRegistry,
+							subagentSettings,
+						).filter(candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider),
+						inheritedFallbackChain:
+							allowedProvider === undefined
+								? inheritedRetryFallbackChain
+								: inheritedRetryFallbackChain?.filter(entry => {
+										const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
+										return candidate?.provider === allowedProvider;
+									}),
+						model,
+						authFallbackUsed,
+					});
 			if (retryFallbackRole) {
 				logger.debug("Configured subagent runtime model fallback chain", {
 					role: retryFallbackRole,
@@ -5532,14 +5577,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const unconditionalPattern = perCallModelGrants
-				? undefined
-				: resolveAgentPrewalkPattern({
-						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
-						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
-					});
+			const unconditionalPattern =
+				perCallModelGrants || options.exactModel
+					? undefined
+					: resolveAgentPrewalkPattern({
+							settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
+							agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
+						});
 			const autoEntry =
-				unconditionalPattern === undefined && !perCallModelGrants && !restrictToolNames
+				unconditionalPattern === undefined && !perCallModelGrants && !options.exactModel && !restrictToolNames
 					? cfgTaskAgentPrewalkAuto.get(settings)[agent.name]?.trim()
 					: undefined;
 			const autoTarget = cfgPrewalkAutoTarget.get(settings);
@@ -5625,11 +5671,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelPatternDefaultFallbackChain:
 						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
 					thinkingLevel: effectiveThinkingLevel,
-					...(perCallModelGrants || allowedProvider !== undefined
+					...(perCallModelGrants || options.exactModel || allowedProvider !== undefined
 						? {
 								assertDispatchModel: (dispatchModel: Model) => {
 									if (allowedProvider !== undefined && dispatchModel.provider !== allowedProvider) {
-										throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
+										throw new Error("Subagent dispatch must use the admitted parent provider.");
+									}
+									if (
+										options.exactModel &&
+										(!model ||
+											formatModelStringWithRouting(dispatchModel) !== formatModelStringWithRouting(model))
+									) {
+										throw new Error("Guarded subagent dispatch must use its exact admitted model.");
 									}
 									if (perCallModelGrants) {
 										assertPerCallModelApproved(dispatchModel, perCallModelGrants, modelRegistry);
@@ -5637,7 +5690,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 											assertModelSupportsEffortCeiling(dispatchModel, spawnEffortCeiling);
 									}
 								},
-								...(perCallModelGrants ? { disableModelFallback: true } : {}),
+								...(perCallModelGrants || options.exactModel ? { disableModelFallback: true } : {}),
 								disableServerSideFallback: true,
 							}
 						: {}),
@@ -5710,6 +5763,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			};
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
+			if (options.taskFamily && options.spawnIdentity) {
+				sessionSpec.options.taskFamily = await options.taskFamily.attach(
+					options.spawnIdentity.attemptId,
+					sessionManager.getSessionId(),
+					currentThreadId(),
+				);
+			}
 			if (options.parentArtifactManager) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			}
@@ -5833,7 +5893,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				const reviveCapture: WarmReviveCapture = {
 					sessionFile,
 					spec: sessionSpec,
-					perCallModel: perCallModelGrants !== undefined,
+					perCallModel: perCallModelGrants !== undefined || options.exactModel === true,
 					settings: captureSubagentSettings(settings, subagentSettings),
 					parentArtifactManager: options.parentArtifactManager,
 					keepTodo: prewalk !== undefined,
@@ -5854,6 +5914,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				sessionFile: subtaskSessionFile,
 				index,
 			});
+
+			if (options.taskFamily && options.spawnIdentity) {
+				await options.taskFamily.started(options.spawnIdentity.attemptId, id, sessionManager.getSessionId());
+			}
 
 			const subagentToolNames = session.getEnabledToolNames();
 			const filteredSubagentTools = subagentToolNames.filter(name => !isParentOwnedTool(name));
@@ -5882,7 +5946,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
 				resolvedModel: progress.resolvedModel,
-				...(perCallModelGrants
+				...(perCallModelGrants || options.exactModel
 					? {
 							perCallModel: true,
 							// Display selectors can conflate literal :level ids with effort, so revival records each separately.

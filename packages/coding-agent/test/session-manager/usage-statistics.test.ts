@@ -149,3 +149,18 @@ describe("SessionManager usage statistics", () => {
 		expect(stats.cost).toBeCloseTo(14.629, 8);
 	});
 });
+
+it("retains the provider response ID on the exact native usage entry", () => {
+	const session = SessionManager.inMemory();
+	const id = session.appendModelUsage(
+		{ ...modelUsage, purpose: "switch-compaction", responseId: "response-1" },
+		{
+			sessionId: session.getSessionId(),
+			parentId: session.getLeafId(),
+		},
+	);
+	expect(session.getEntries().find(entry => entry.id === id)).toMatchObject({
+		type: "model_usage",
+		responseId: "response-1",
+	});
+});

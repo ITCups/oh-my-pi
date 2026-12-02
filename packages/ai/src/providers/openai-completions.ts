@@ -1,3 +1,4 @@
+import { LifecycleObserver } from "./lifecycle-observer";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -1008,6 +1009,16 @@ const streamOpenAICompletionsOnce = (
 	options?: OpenAICompletionsOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
+	const lifecycle = options?.onProviderLifecycle
+		? new LifecycleObserver(
+				{
+					onProviderLifecycle: options.onProviderLifecycle,
+					nativeRequestAttemptId: options.nativeRequestAttemptId,
+					signal: options.signal,
+				},
+				model,
+			)
+		: undefined;
 
 	(async () => {
 		const startTime = performance.now();
@@ -1128,19 +1139,23 @@ const streamOpenAICompletionsOnce = (
 						headers,
 						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
 					);
+					const requestFetch = wrapFetchForCopilotFallback(
+						wrapFetchForRequestCompression(
+							lifecycle ? lifecycle.fetch(options?.fetch ?? fetch) : (options?.fetch ?? fetch),
+							model,
+						),
+						model.provider === "github-copilot",
+						resolveCopilotRequestIdentity(options?.headers),
+						copilotCacheKey,
+						copilotCacheSnapshot,
+					);
 					const { events, response, requestId } = await postOpenAIStream<ChatCompletionChunk>({
 						url: completionsUrl,
 						headers: headersWithTimeout,
 						body: params,
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
-						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-							model.provider === "github-copilot",
-							resolveCopilotRequestIdentity(options?.headers),
-							copilotCacheKey,
-							copilotCacheSnapshot,
-						),
+						fetch: requestFetch,
 						// Transient 408/429/5xx get Retry-After-aware transport retries.
 						// The first-event watchdog above aborts `requestSignal`, which
 						// bounds every attempt and backoff sleep — retries cannot
@@ -1397,6 +1412,7 @@ const streamOpenAICompletionsOnce = (
 				const thinking = typeof rawThinking === "string" ? rawThinking : "";
 				const signature = typeof rawSignature === "string" ? rawSignature : "";
 				if (!thinking && !signature) return;
+				if (thinking) lifecycle?.visible("reasoning");
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				let block = currentBlock === liteLLMThinkingBlock ? liteLLMThinkingBlock : undefined;
 				if (!block || (thinking && block.thinkingSignature)) {
@@ -1417,6 +1433,7 @@ const streamOpenAICompletionsOnce = (
 
 			const appendTextDelta = (text: string): void => {
 				if (!text) return;
+				lifecycle?.visible("text");
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				appendText(text);
 			};
@@ -1434,6 +1451,7 @@ const streamOpenAICompletionsOnce = (
 				source: "delta" | "cumulative" = "delta",
 			): void => {
 				if (!thinking) return;
+				lifecycle?.visible("reasoning");
 				let emittedThinking = thinking;
 				if (source === "cumulative") {
 					const key = signature ?? "";
@@ -1567,6 +1585,7 @@ const streamOpenAICompletionsOnce = (
 				awaitDrainOnReturn: options?.waitForTerminalDrain,
 			});
 			for await (const chunk of terminalAwareStream) {
+				lifecycle?.chunk();
 				if (!chunk || typeof chunk !== "object") continue;
 				// Rate-limit/overload bodies sent inside an HTTP 200 stream (Azure,
 				// LiteLLM-style aggregators, some gates) arrive as an `error` member or
@@ -2096,8 +2115,10 @@ const streamOpenAICompletionsOnce = (
 			}
 
 			output.errorMessage = undefined;
+			lifecycle?.end(true);
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
+			lifecycle?.end(false);
 			// Close open blocks first so consumers tracking text_/thinking_/toolcall_
 			// lifecycles never see orphaned starts on the error path. Best-effort: a
 			// throw here must not prevent the terminal error event below.

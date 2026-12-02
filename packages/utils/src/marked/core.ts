@@ -346,6 +346,8 @@ export interface MarkedOptions {
 	gfm?: boolean;
 	pedantic?: boolean;
 	silent?: boolean;
+	/** Retain original fenced-code and quote whitespace while parsing normalized Markdown structure. */
+	preserveCodeSource?: boolean;
 	tokenizer?: Tokenizer | TokenizerObject | null;
 	/** Built-in tokenizer overrides composed by Marked.use(). */
 	tokenizerOverrides?: TokenizerObject;
@@ -889,6 +891,23 @@ function stripFinalNewline(value: string): string {
 	return value.endsWith("\n") ? value.slice(0, -1) : value;
 }
 
+/** Source sidecars keep line endings/tabs; structural parsing still uses normalized lines. */
+function sourceLineArray(src: string): string[] {
+	return (
+		src.match(/[^\r\n]*(?:\r\n|\r|\n|$)/g)?.filter((line, index, all) => line !== "" || index < all.length - 1) ?? []
+	);
+}
+
+/** Remove normalized container columns, retaining tabs wholly inside the code body. */
+function sliceNormalizedPrefix(source: string, length: number): string {
+	let index = 0;
+	let consumed = 0;
+	while (index < source.length && consumed < length) {
+		consumed += source[index++] === "\t" ? 4 : 1;
+	}
+	return " ".repeat(Math.max(0, consumed - length)) + source.slice(index);
+}
+
 function makeTable(lines: string[], index: number, lexer: Lexer): { token: Tokens.Table; count: number } | undefined {
 	if (index + 1 >= lines.length) return undefined;
 	const headerLine = lines[index]!;
@@ -933,13 +952,18 @@ function makeTable(lines: string[], index: number, lexer: Lexer): { token: Token
 	};
 }
 
-function parseList(lines: string[], index: number, lexer: Lexer): { token: Tokens.List; count: number } | undefined {
+function parseList(
+	lines: string[],
+	index: number,
+	lexer: Lexer,
+	sourceLines?: readonly string[],
+): { token: Tokens.List; count: number } | undefined {
 	const first = isList(lines[index]!);
 	if (!first) return undefined;
 	const ordered = /^\d/.test(first[2]!);
 	const delimiter = ordered ? first[2]!.at(-1)! : first[2]!;
 	const start = ordered ? Number.parseInt(first[2]!, 10) : "";
-	const rawItems: Array<{ raw: string; text: string; taskRaw?: string; checked?: boolean }> = [];
+	const rawItems: Array<{ raw: string; text: string; source?: string; taskRaw?: string; checked?: boolean }> = [];
 	let cursor = index;
 	while (cursor < lines.length) {
 		const match = isList(lines[cursor]!);
@@ -953,6 +977,9 @@ function parseList(lines: string[], index: number, lexer: Lexer): { token: Token
 		const markerWidth = match[1]!.length + match[2]!.length + 1;
 		let text = match[3] ?? "";
 		if (lines[cursor]!.endsWith("\n")) text += "\n";
+		let source = sourceLines
+			? sliceNormalizedPrefix(sourceLines[cursor]!, lines[cursor]!.length - text.length)
+			: undefined;
 		cursor++;
 		while (cursor < lines.length) {
 			const next = lines[cursor]!;
@@ -981,9 +1008,12 @@ function parseList(lines: string[], index: number, lexer: Lexer): { token: Token
 					if (!compatible) break;
 				}
 				text += next;
+				if (source !== undefined)
+					source += sliceNormalizedPrefix(sourceLines![cursor]!, Math.min(indent, markerWidth));
 			} else {
 				const remove = Math.min(indent, markerWidth);
 				text += next.slice(remove);
+				if (source !== undefined) source += sliceNormalizedPrefix(sourceLines![cursor]!, remove);
 			}
 			cursor++;
 			if (/\n\s*\n$/.test(text) && cursor < lines.length && !/^\s/.test(lines[cursor]!)) break;
@@ -998,14 +1028,15 @@ function parseList(lines: string[], index: number, lexer: Lexer): { token: Token
 			taskRaw = task[0];
 			checked = task[1]!.toLowerCase() === "x";
 			text = text.slice(task[0].length);
+			if (source !== undefined) source = sliceNormalizedPrefix(source, task[0].length);
 		}
-		rawItems.push({ raw, text: stripFinalNewline(text), taskRaw, checked });
+		rawItems.push({ raw, text: stripFinalNewline(text), source, taskRaw, checked });
 	}
 	if (rawItems.length === 0) return undefined;
 	const raw = lines.slice(index, cursor).join("");
 	const loose = rawItems.some(item => /\n\s*\n/.test(item.raw)) || /\n\s*\n/.test(raw);
 	const items = rawItems.map(item => {
-		let tokens = lexer.blockTokens(item.text, []);
+		let tokens = lexer.blockTokens(item.text, [], item.source);
 		if (!loose)
 			tokens = tokens.map(token =>
 				token.type === "paragraph"
@@ -1028,8 +1059,9 @@ function parseList(lines: string[], index: number, lexer: Lexer): { token: Token
 	return { token: { type: "list", raw, ordered, start, loose, items }, count: cursor - index };
 }
 
-function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
+function blockTokens(src: string, lexer: Lexer, output: Token[], source?: string): Token[] {
 	const lines = lineArray(src);
+	const sourceLines = source === undefined ? undefined : sourceLineArray(source);
 	// `lines` tiles `src` exactly, so the unconsumed source at line `i` is
 	// `src.slice(lineStarts[i])`. Only block extensions and an lheading override
 	// read it; computing offsets once keeps the loop linear.
@@ -1109,18 +1141,29 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 				const marker = fence[1]!;
 				let raw = line;
 				let text = "";
+				let closed = false;
 				i++;
 				const closer = new RegExp(`^ {0,3}${marker[0]}{${marker.length},}[ \\t]*(?:\\n|$)$`);
 				while (i < lines.length) {
 					const next = lines[i++]!;
 					if (closer.test(next)) {
 						raw += next;
+						closed = true;
 						break;
 					}
 					raw += next;
-					text += next;
+					text += sourceLines?.[i - 1] ?? next;
 				}
-				text = stripFinalNewline(text);
+				if (sourceLines) {
+					if (closed) {
+						text = text.replace(/(?:\r\n|\r|\n)$/, "");
+					} else {
+						// Container grammar trims its terminal newline, but open code retains it.
+						for (let at = i; at < sourceLines.length; at++) text += sourceLines[at]!;
+					}
+				} else {
+					text = stripFinalNewline(text);
+				}
 				const rawToken = i < lines.length && isBlankNewline(lines[i]!) ? stripFinalNewline(raw) : raw;
 				output.push({ type: "code", raw: rawToken, lang: fence[2]!.trim(), text });
 				continue;
@@ -1145,24 +1188,35 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 		} else if (ch === 0x3e) {
 			let raw = "";
 			let text = "";
+			let sourceText = sourceLines ? "" : undefined;
 			while (i < lines.length) {
 				const next = lines[i]!;
 				if (isBlockquote(next)) {
 					raw += next;
 					text += next.replace(/^ {0,3}>[ \t]?/, "");
+					if (sourceText !== undefined) {
+						const prefix = /^ {0,3}>[ \t]?/.exec(next)![0].length;
+						sourceText += sliceNormalizedPrefix(sourceLines![i]!, prefix);
+					}
 					i++;
 					continue;
 				}
 				if (!isBlankNewline(next) && !isBlockStart(lines, i)) {
 					raw += next;
 					text += next;
+					if (sourceText !== undefined) sourceText += sourceLines![i]!;
 					i++;
 					continue;
 				}
 				break;
 			}
 			text = stripFinalNewline(text);
-			output.push({ type: "blockquote", raw, tokens: lexer.blockTokens(text, []), text });
+			output.push({
+				type: "blockquote",
+				raw,
+				tokens: lexer.blockTokens(text, [], sourceText),
+				text: sourceText === undefined ? text : sourceText.replace(/(?:\r\n|\r|\n)$/, ""),
+			});
 			continue;
 		} else if (ch === 0x3c) {
 			if (isHtmlStart(line)) {
@@ -1211,7 +1265,7 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 			}
 		}
 		if (ch === 0x2a || ch === 0x2b || ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
-			const list = parseList(lines, i, lexer);
+			const list = parseList(lines, i, lexer, sourceLines);
 			if (list) {
 				output.push(list.token);
 				i += list.count;
@@ -1356,14 +1410,14 @@ export class Lexer {
 	lex(src: string): TokensList {
 		this.tokens = tokenList();
 		this.inlineQueue = [];
-		this.blockTokens(normalizeSource(src), this.tokens);
+		this.blockTokens(normalizeSource(src), this.tokens, this.options.preserveCodeSource ? src : undefined);
 		for (const queued of this.inlineQueue) this.inlineTokens(queued.src, queued.tokens);
 		this.inlineQueue = [];
 		return this.tokens;
 	}
 	/** Appends block tokens to an output array. */
-	blockTokens(src: string, tokens: Token[] | TokensList = this.tokens): Token[] | TokensList {
-		return blockTokens(src, this, tokens);
+	blockTokens(src: string, tokens: Token[] | TokensList = this.tokens, source?: string): Token[] | TokensList {
+		return blockTokens(src, this, tokens, source);
 	}
 	/** Queues inline tokenization compatibly with marked. */
 	inline(src: string, tokens: Token[] = []): Token[] {

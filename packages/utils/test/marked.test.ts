@@ -47,6 +47,48 @@ describe("marked compatibility", () => {
 		});
 	});
 
+	test("retains fenced source through partial-tab list dedentation without changing block grammar", () => {
+		const source = "- example:\n\t~~~py\n\t\tvalue\t \r\n\t~~~\n";
+		const normalized = Lexer.lex(source);
+		const preserved = Lexer.lex(source, { preserveCodeSource: true });
+		expect([...preserved]).toMatchObject([
+			{
+				type: "list",
+				items: [
+					{
+						tokens: [
+							{ type: "text", text: "example:" },
+							{ type: "code", lang: "py", text: "  \tvalue\t " },
+						],
+					},
+				],
+			},
+		]);
+		expect(preserved[0]!.raw).toBe(normalized[0]!.raw);
+		expect([...Lexer.lex("prose\ttext", { preserveCodeSource: true })]).toMatchObject([
+			{ type: "paragraph", text: "prose    text" },
+		]);
+	});
+
+	test("source-preserving fences retain CRLF and open terminal newlines but not a closed separator", () => {
+		for (const [source, text] of [
+			["```py\r\n\tfirst\r\n\tsecond  \r\n```", "\tfirst\r\n\tsecond  "],
+			["```sh\nprintf ok\n", "printf ok\n"],
+			["```sh\nprintf ok\n\n```", "printf ok\n"],
+		]) {
+			expect(Lexer.lex(source!, { preserveCodeSource: true })[0]).toMatchObject({ type: "code", text });
+		}
+	});
+
+	test("source-preserving quote text retains tabs and line endings without changing default grammar", () => {
+		const source = "> a\tb\r\n> c  \r\n";
+		const normalized = Lexer.lex(source);
+		const preserved = Lexer.lex(source, { preserveCodeSource: true });
+		expect(preserved[0]).toMatchObject({ type: "blockquote", text: "a\tb\r\nc  " });
+		expect(normalized[0]).toMatchObject({ type: "blockquote", text: "a    b\nc  " });
+		expect(preserved[0]!.raw).toBe(normalized[0]!.raw);
+	});
+
 	for (const golden of goldens) {
 		test(`matches marked tokens and HTML for ${golden.name}`, () => {
 			expect([...Lexer.lex(golden.source)]).toEqual(golden.tokens);

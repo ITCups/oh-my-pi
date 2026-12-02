@@ -268,6 +268,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
+	/** Per-loop native stream invocation identity; cleared outside an active invocation. */
+	onNativeRequestAttemptId?: (attemptId: string | undefined) => void;
 
 	/** Reports whether this loop has reached a safe process-pause boundary. */
 	onPauseChange?: (paused: boolean) => void;
@@ -517,6 +519,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * provider-bound context.
 	 */
 	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+	/** Held after native preparation, before a model/effort snapshot is captured. */
+	inferenceBoundary?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+	/** Native request admission, before provider context transformation. */
+	onRequestAttempt?: (attemptId: string, model: Model, effort: Effort | undefined) => void | Promise<void>;
+	onRequestAdmissionComplete?: () => void;
 
 	/**
 	 * Asked after the complete provider context has been built, including

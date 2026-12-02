@@ -502,6 +502,11 @@ export class Agent {
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
+	/** Native session owner only; executes after all ordinary preparation hooks. */
+	inferenceBoundary?: AgentLoopConfig["inferenceBoundary"];
+	onRequestAttempt?: AgentLoopConfig["onRequestAttempt"];
+	onRequestAdmissionComplete?: AgentLoopConfig["onRequestAdmissionComplete"];
+	onSelectionMutation?: () => void;
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
 	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
@@ -977,6 +982,10 @@ export class Agent {
 		}
 		return merged ?? this.#state.tools;
 	}
+	/** Tools a request to this exact model would use, without changing the session model. */
+	toolsForModel(model: Model): AgentTool[] {
+		return this.#toolsForModel(model);
+	}
 
 	/**
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
@@ -1331,6 +1340,7 @@ export class Agent {
 	}
 
 	setModel(model: Model) {
+		this.onSelectionMutation?.();
 		// Sessions may start with no model selected (`initialState.model: undefined`).
 		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
 		this.#state.model = resolved;
@@ -1348,6 +1358,7 @@ export class Agent {
 	}
 
 	setThinkingLevel(l: Effort | undefined) {
+		this.onSelectionMutation?.();
 		this.#state.thinkingLevel = l;
 	}
 
@@ -2055,8 +2066,12 @@ export class Agent {
 		};
 
 		let requestModel: Model | undefined;
+		let nativeRequestAttemptId: string | undefined;
 		const config: AgentLoopConfig = {
 			model,
+			onNativeRequestAttemptId: attemptId => {
+				nativeRequestAttemptId = attemptId;
+			},
 			reasoning,
 			disableReasoning: this.#state.disableReasoning,
 			temperature: this.#temperature,
@@ -2088,6 +2103,9 @@ export class Agent {
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
+			inferenceBoundary: (context, signal) => this.inferenceBoundary?.(context, signal),
+			onRequestAttempt: (attemptId, model, effort) => this.onRequestAttempt?.(attemptId, model, effort),
+			onRequestAdmissionComplete: () => this.onRequestAdmissionComplete?.(),
 			syncContextBeforeModelCall: async (context, signal) => {
 				await this.#runBeforeModelCallHooks(signal, context);
 				if (this.#listeners.size > 0) {
@@ -2342,6 +2360,7 @@ export class Agent {
 							errorFromAgentLoop,
 							timestamp: Date.now(),
 						};
+			if (nativeRequestAttemptId !== undefined) errorMsg.nativeRequestAttemptId = nativeRequestAttemptId;
 
 			if (shouldEmitVisibleError) {
 				if (!turnOpen) {

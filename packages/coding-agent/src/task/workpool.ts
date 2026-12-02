@@ -17,6 +17,7 @@ import {
 } from "./structured-subagent";
 import { type AgentProgress, oneLineLabel, type SingleResult, type TaskToolDetails } from "./task-details";
 import { buildWorkPoolOutputSchema, type WorkPoolYieldItem } from "./workpool-yield";
+import type { TaskNestedBenefit } from "./task-details";
 
 import { cfgEvalWorkpoolFreshAgents } from "../eval/settings";
 import { cfgTaskMaxConcurrency, cfgTaskMaxRuntimeMs } from "./settings";
@@ -94,6 +95,7 @@ export interface WorkPoolCreateOptions {
 	policy: EffectiveSubagentPolicy;
 	context?: string;
 	customTools?: CustomTool[];
+	nestedBenefit?: TaskNestedBenefit;
 }
 
 interface TurnOutcome {
@@ -115,6 +117,7 @@ export class WorkPool {
 	readonly policy: EffectiveSubagentPolicy;
 	readonly #model?: string;
 	readonly context?: string;
+	readonly nestedBenefit?: TaskNestedBenefit;
 	readonly customTools: CustomTool[];
 	readonly freshAgents: boolean;
 	readonly agents: WorkPoolAgent[] = [];
@@ -138,6 +141,7 @@ export class WorkPool {
 		this.policy = options.policy;
 		this.#model = options.model;
 		this.context = options.context;
+		this.nestedBenefit = options.nestedBenefit;
 		this.customTools = options.customTools ?? [];
 		this.freshAgents = cfgEvalWorkpoolFreshAgents.get(session.settings);
 		if (!session.asyncJobManager) {
@@ -387,6 +391,7 @@ export class WorkPool {
 							session: this.session,
 							invocationKind: "eval",
 							assignment: message,
+							nestedBenefit: this.nestedBenefit,
 							...(this.context ? { context: this.context } : {}),
 							agent: this.policy.agentName,
 							...(this.#model !== undefined ? { perCallModel: this.#model } : {}),

@@ -12,7 +12,7 @@ import { ToolAbortError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkOptions,
 } from "../tools/output-meta";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -574,7 +574,7 @@ export async function executeWithKernelBase<
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkOptions(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 	});

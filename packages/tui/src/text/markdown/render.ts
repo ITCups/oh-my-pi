@@ -18,7 +18,7 @@ import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
 import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
-import { pieces, spaces, truncate, visibleWidth, wrap } from "../width";
+import { pieces, spaces, truncate, visibleWidth, wrap, wrapChars } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
 	lexInline,
@@ -388,7 +388,7 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 		const line = options.hyperlinks ? linkUrls(lines[i]!) : lines[i]!;
 		if (indent > 0) out.push(...wrap(spaces(indent) + line, width));
 		else if (line === "") out.push({ literal: "" });
-		else for (const literal of wrap(line, r.fullWidth)) out.push({ literal });
+		else for (const literal of wrapChars(line, r.fullWidth)) out.push({ literal });
 	}
 	out.push(...border(framed ? frameBar(options.theme, barWidth) : "```"));
 	return out;

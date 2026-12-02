@@ -72,6 +72,35 @@ describe("journalCompletion", () => {
 		]);
 	});
 
+	it("retains exact native response evidence without replacing upstream usage and timing fields", () => {
+		const manager = SessionManager.inMemory();
+		const message = reply("summary");
+		message.responseId = "response-native";
+		message.nativeRequestAttemptId = "native-invocation";
+		message.requestEvidence = {
+			schemaVersion: 1,
+			source: "final_transport_request",
+			attemptId: "physical-send",
+			transport: "http",
+			provider: message.provider,
+			model: message.model,
+			responseId: message.responseId,
+			reasoningEffort: "low",
+		};
+		journalCompletion(manager, { purpose: "compaction", usageOnly: true })?.(message);
+		const durable = JSON.parse(JSON.stringify(journaled(manager)[0]));
+		expect(durable).toMatchObject({
+			responseId: message.responseId,
+			nativeRequestAttemptId: message.nativeRequestAttemptId,
+			requestEvidence: message.requestEvidence,
+			messageTimestamp: 1,
+			duration: 640,
+			ttft: 410,
+			usage: USAGE,
+		});
+		expect(durable.completion).toBeUndefined();
+	});
+
 	it("drops an attempt that settles after the session was replaced", async () => {
 		const manager = SessionManager.inMemory();
 		const journal = journalCompletion(manager, { purpose: "recap" });

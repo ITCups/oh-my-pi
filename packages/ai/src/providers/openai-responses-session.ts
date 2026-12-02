@@ -66,6 +66,7 @@ export class StandardResponsesWebSocketSession {
 			chain: boolean;
 			supportsImageDetailOriginal?: boolean;
 			onSseEvent?: (event: RawSseEvent) => void;
+			onDispatch?: () => void;
 			/** Reports whether a sent continuation anchor was accepted or definitely rejected as stale. */
 			onChainResult?: (accepted: boolean) => void;
 		},
@@ -99,6 +100,13 @@ export class StandardResponsesWebSocketSession {
 					{},
 					options.signal,
 					options.onSseEvent,
+					undefined,
+					options.onDispatch
+						? {
+								serialize: frame => JSON.stringify(frame),
+								onDispatch: options.onDispatch,
+							}
+						: undefined,
 				)) {
 					const event = raw as unknown as ResponseStreamEvent;
 					const anchorError = event.type === "response.failed" ? event.response.error : raw;

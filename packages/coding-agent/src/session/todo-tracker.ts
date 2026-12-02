@@ -128,6 +128,13 @@ export class TodoTracker {
 		return this.#clonePhases(this.#phases);
 	}
 
+	/** Returns whether any task still requires work. */
+	get hasUnfinished(): boolean {
+		return this.#phases.some(phase =>
+			phase.tasks.some(task => task.status === "pending" || task.status === "in_progress"),
+		);
+	}
+
 	/** Replaces todo phases with a defensive clone. */
 	setPhases(phases: TodoPhase[]): void {
 		this.#phases = this.#clonePhases(phases);
@@ -266,8 +273,6 @@ export class TodoTracker {
 			!cfgTodoEnabled.get(this.#host.settings) ||
 			!this.#host.getActiveToolNames().includes("todo")
 		) {
-			this.#reminderCount = 0;
-			this.#reminderAwaitingProgress = false;
 			return false;
 		}
 		const remindersMax = cfgTodoRemindersMax.get(this.#host.settings);
@@ -277,8 +282,6 @@ export class TodoTracker {
 		}
 		const phases = this.phases;
 		if (phases.length === 0) {
-			this.#reminderCount = 0;
-			this.#reminderAwaitingProgress = false;
 			return false;
 		}
 		const incompleteByPhase = phases
@@ -294,8 +297,6 @@ export class TodoTracker {
 			.filter(phase => phase.tasks.length > 0);
 		const incomplete = incompleteByPhase.flatMap(phase => phase.tasks);
 		if (incomplete.length === 0) {
-			this.#reminderCount = 0;
-			this.#reminderAwaitingProgress = false;
 			return false;
 		}
 		if (isAwaitingUserAnswer(message)) {

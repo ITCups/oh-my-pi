@@ -2,6 +2,7 @@
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
  */
+import { createHash } from "node:crypto";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
@@ -1348,7 +1349,16 @@ async function runLoopBody(
 			stream,
 			messages.filter(message => !undelivered.has(message)),
 		);
-		const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
+		const aborted = emitAbortedAssistantMessage(
+			null,
+			false,
+			new Set(),
+			currentContext,
+			config,
+			stream,
+			signal,
+			undefined,
+		);
 		newMessages.push(aborted);
 		await emitTurnEnd(stream, currentContext, aborted, [], config, signal, { willContinue: false });
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
@@ -1522,6 +1532,8 @@ async function runLoopBody(
 						directiveResolvedForTurn = true;
 					}
 
+					await config.inferenceBoundary?.(currentContext, signal);
+					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
 					laps?.lap("prepareProviderMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
@@ -2048,6 +2060,9 @@ interface PreparedProviderCall {
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
+	reasoning: AgentLoopConfig["reasoning"];
+	disableReasoning: AgentLoopConfig["disableReasoning"];
+	attemptId: string;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 }
@@ -2123,6 +2138,12 @@ async function prepareProviderCall(
 	signal: AbortSignal | undefined,
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
+	const reasoning = config.getReasoning ? config.getReasoning() : config.reasoning;
+	const disableReasoning = config.getDisableReasoning ? config.getDisableReasoning() : config.disableReasoning;
+	const attemptId = crypto.randomUUID();
+	const admission = config.onRequestAttempt?.(attemptId, model, typeof reasoning === "string" ? reasoning : undefined);
+	if (admission) await admission;
+	config.onRequestAdmissionComplete?.();
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
@@ -2182,7 +2203,8 @@ async function prepareProviderCall(
 		// The transformed standby definitions, when no request has declared tools yet.
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	config.onRequestAdmissionComplete?.();
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, reasoning, disableReasoning, attemptId };
 }
 
 /**
@@ -2205,13 +2227,14 @@ async function streamAssistantResponse(
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 ): Promise<AssistantMessage> {
+	config.onNativeRequestAttemptId?.(undefined);
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const { model, context: llmContext, promptToolWireTools, ownedDialect } = providerCall;
 
 	const streamFunction = streamFn || streamSimple;
 
-	const dynamicReasoning = config.getReasoning?.();
-	const dynamicDisableReasoning = config.getDisableReasoning?.();
+	const dynamicReasoning = providerCall.reasoning;
+	const dynamicDisableReasoning = providerCall.disableReasoning;
 	// `getServiceTier` is authoritative when present (replaces the static tier
 	// for both the wire request and telemetry), so callers can scope priority
 	// per model without touching the shared session `serviceTier`.
@@ -2259,8 +2282,9 @@ async function streamAssistantResponse(
 		harmonyRetryAttempt > 0 && config.temperature !== undefined ? config.temperature + 0.05 : config.temperature;
 	// Owned tool calling sends no native tools, so any tool_choice would error.
 	const effectiveToolChoice = ownedDialect ? undefined : (hostToolChoice ?? forcedToolChoice ?? config.toolChoice);
-	const effectiveReasoning = dynamicReasoning ?? config.reasoning;
-	const effectiveDisableReasoning = dynamicDisableReasoning ?? config.disableReasoning;
+	const effectiveReasoning = dynamicReasoning;
+	const effectiveDisableReasoning = dynamicDisableReasoning;
+	const nativeRequestAttemptId = providerCall.attemptId;
 	// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;
@@ -2340,6 +2364,7 @@ async function streamAssistantResponse(
 	};
 
 	const finishChat = async (message: AssistantMessage): Promise<void> => {
+		config.onNativeRequestAttemptId?.(undefined);
 		await finishChatSpan(telemetry, chatSpan, message, {
 			stepNumber: chatStepNumber,
 			modelId: model.id,
@@ -2355,8 +2380,10 @@ async function streamAssistantResponse(
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
 			onProviderStart?.();
+			config.onNativeRequestAttemptId?.(nativeRequestAttemptId);
 			let response = await streamFunction(model, llmContext, {
 				...config,
+				nativeRequestAttemptId,
 				apiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
@@ -2438,6 +2465,7 @@ async function streamAssistantResponse(
 					config,
 					stream,
 					requestSignal,
+					nativeRequestAttemptId,
 				);
 				await finishChat(aborted);
 				return aborted;
@@ -2477,6 +2505,7 @@ async function streamAssistantResponse(
 					}
 
 					const event = next.value;
+					if ("partial" in event) event.partial.nativeRequestAttemptId = nativeRequestAttemptId;
 					if (event.type === "done" || event.type === "error") {
 						let finalMessage = recoverTransientErrorToolTurn(
 							retainCompletedToolCalls(await response.result(), completedToolCallIds),
@@ -2499,7 +2528,9 @@ async function streamAssistantResponse(
 								throw new HarmonyLeakInterruption(detection, removed, recovered);
 							}
 						}
+						finalMessage.nativeRequestAttemptId = nativeRequestAttemptId;
 						finalMessage = snapshotAssistantMessage(finalMessage);
+						Object.assign(finalMessage, { nativeRequestAttemptId });
 						if (dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage)) dsmlLeakMessages.add(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
@@ -2766,6 +2797,7 @@ async function streamAssistantResponse(
 					retainCompletedToolCalls(await response.result(), completedToolCallIds),
 					context.tools ?? [],
 				);
+				trailing.nativeRequestAttemptId = nativeRequestAttemptId;
 				if (harmonyMitigationEnabled) {
 					const detection = detectHarmonyLeakInAssistantMessage(trailing);
 					if (detection) {
@@ -2787,6 +2819,7 @@ async function streamAssistantResponse(
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
+				Object.assign(trailing, { nativeRequestAttemptId });
 				trailing = snapshotAssistantMessage(trailing);
 				if (dsmlLeakNudge) dsmlLeakMessages.add(trailing);
 				const finalToolCallsCanDispatch =
@@ -2981,6 +3014,7 @@ function emitAbortedAssistantMessage(
 	config: AgentLoopConfig,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	requestSignal: AbortSignal | undefined,
+	nativeRequestAttemptId: string | undefined,
 ): AssistantMessage {
 	const model = config.getModel?.() ?? config.model;
 	const errorMessage = abortReasonText(requestSignal);
@@ -3009,6 +3043,7 @@ function emitAbortedAssistantMessage(
 				errorId,
 				timestamp: Date.now(),
 			};
+	base.nativeRequestAttemptId = nativeRequestAttemptId;
 	// Only tool calls that reached `toolcall_end` survive abort/error replay. A
 	// labeled user interrupt still surfaces through `errorMessage`, but partial
 	// tool arguments are unsafe to keep and can carry incomplete provider IDs.
@@ -3045,6 +3080,18 @@ interface PreparedToolCall {
 	/** Transform failure retained for execution's scheduled error result. */
 	transformError?: unknown;
 	validationErrorMessage?: string;
+	contractSha256?: string;
+	/** Structural proof of an original model call rejected before execution. */
+	invocationFailure?: {
+		invocation_id: string;
+		invocation_kind: "tool" | "mcp" | "process";
+		name: string;
+		contract_sha256: string;
+		failure_code: "invalid_arguments" | "unknown_tool";
+		responsibility: "agent";
+		evidence_basis: "validation" | "dispatch";
+		state: "failure";
+	};
 	blocked?: boolean;
 	blockReason?: string;
 	prepareError?: unknown;
@@ -3296,6 +3343,11 @@ async function prepareToolCallDispatch(
 			toolCall.name = tool.name;
 		}
 		const entry: PreparedToolCall = { tool, args: toolCall.arguments as Record<string, unknown> };
+		if (tool && process.env.PI_TOOL_MUTATION_METRICS === "1") {
+			entry.contractSha256 = createHash("sha256")
+				.update(JSON.stringify(toolWireSchema(tool)))
+				.digest("hex");
+		}
 		prepared.set(toolCall.id, entry);
 		let argsForExecution = toolCall.arguments as Record<string, unknown>;
 		if (intentTracing) {
@@ -3318,7 +3370,7 @@ async function prepareToolCallDispatch(
 				}
 			}
 		}
-		const validate = (args: Record<string, unknown>): Record<string, unknown> | undefined => {
+		const validate = (args: Record<string, unknown>, modelAuthored = true): Record<string, unknown> | undefined => {
 			try {
 				if (!tool) {
 					throw new Error(formatToolNotFoundMessage(toolCall.name, context.tools, suggestFallbackToolNames?.()));
@@ -3329,6 +3381,25 @@ async function prepareToolCallDispatch(
 				entry.args = parseFailed ? { __parseError: args.__parseError } : args;
 				entry.validationErrorMessage =
 					validationError instanceof Error ? validationError.message : String(validationError);
+				// A hook revision, denied approval or a valid tool's runtime error is
+				// not evidence of agent misuse. Retain only the original rejection.
+				if (modelAuthored) {
+					entry.invocationFailure = {
+						invocation_id: toolCall.id,
+						invocation_kind:
+							toolCall.name === "bash" ? "process" : toolCall.name.startsWith("mcp_") ? "mcp" : "tool",
+						name: toolCall.name,
+						contract_sha256: createHash("sha256")
+							.update(
+								JSON.stringify(tool ? toolWireSchema(tool) : (context.tools ?? []).map(t => t.name).sort()),
+							)
+							.digest("hex"),
+						failure_code: tool ? "invalid_arguments" : "unknown_tool",
+						responsibility: "agent",
+						evidence_basis: tool ? "validation" : "dispatch",
+						state: "failure",
+					};
+				}
 				return undefined;
 			}
 		};
@@ -3358,7 +3429,7 @@ async function prepareToolCallDispatch(
 		}
 		if (beforeResult?.args !== undefined) {
 			// Revalidate: a hook revision is untrusted input to the tool schema.
-			const revised = validate(beforeResult.args);
+			const revised = validate(beforeResult.args, false);
 			if (revised === undefined) continue;
 			// Bake the revision into the message itself. On the streamed path this
 			// precedes every consumer snapshot, so there is exactly one version of
@@ -3551,6 +3622,8 @@ async function executeToolCalls(
 			toolResultMessage: undefined as ToolResultMessage | undefined,
 			resultEmitted: false,
 			validationErrorMessage: prepared.validationErrorMessage,
+			invocationFailure: prepared.invocationFailure,
+			contractSha256: prepared.contractSha256,
 			blocked: prepared.blocked === true,
 			blockReason: prepared.blockReason,
 			prepareError: prepared.prepareError,
@@ -3668,6 +3741,22 @@ async function executeToolCalls(
 	const emitToolResult = (record: (typeof records)[number], result: AgentToolResult<any>, isError: boolean): void => {
 		if (record.resultEmitted) return;
 		const { toolCall } = record;
+		if (!isError && record.started && record.contractSha256) {
+			result = {
+				...result,
+				details: {
+					...result.details,
+					observability_invocation_success: {
+						invocation_id: toolCall.id,
+						invocation_kind:
+							toolCall.name === "bash" ? "process" : toolCall.name.startsWith("mcp_") ? "mcp" : "tool",
+						name: toolCall.name,
+						contract_sha256: record.contractSha256,
+						state: "success",
+					},
+				},
+			};
+		}
 		if (!record.started) {
 			stream.push({
 				type: "tool_execution_start",
@@ -3747,7 +3836,11 @@ async function executeToolCalls(
 				record,
 				{
 					content: [{ type: "text" as const, text: record.validationErrorMessage }],
-					details: { isError: true, error: record.validationErrorMessage },
+					details: {
+						isError: true,
+						error: record.validationErrorMessage,
+						...(record.invocationFailure ? { observability_invocation: record.invocationFailure } : {}),
+					},
 				},
 				true,
 			);

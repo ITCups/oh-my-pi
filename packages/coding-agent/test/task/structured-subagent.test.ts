@@ -1,4 +1,6 @@
+import { createTaskFamily, type TaskFamilyEvent } from "@oh-my-pi/pi-coding-agent/task/family-budget";
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,7 +18,10 @@ import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolv
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BeforeSubagentSpawnEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	BeforeSubagentSpawnEvent,
+	TaskSpawnIdentity,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
@@ -26,6 +31,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 
+import { parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -34,6 +40,7 @@ import {
 	buildStructuredSubagentRecoveryHint,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
+	withCompletionValidatorRole,
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
@@ -919,6 +926,97 @@ describe("session upstream routing inheritance", () => {
 			expect(dispatched[0]).toMatchObject({ modelOverride: [ROUTED], parentActiveModelPattern: ROUTED });
 		} finally {
 			await parentSession.dispose();
+		}
+	});
+});
+
+describe("trusted completion validator routing", () => {
+	it.each(["openai/gpt-4o:high", "anthropic/other:low"])(
+		"rejects hook reroute %s before executor dispatch",
+		async replacement => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "completion-route-"));
+			try {
+				const file = path.join(dir, "completion_validator.md");
+				const content =
+					"---\nname: completion_validator\ndescription: Review\nblocking: true\n---\nReview independently.\n";
+				await fs.writeFile(file, content);
+				mockDiscovery(parseAgent(file, content, "user", "warn"));
+				const child = session({ config: { "task.perCallModel": "on", modelRoles: { review: GPT } } });
+				child.getActiveModel = () => getBundledModel("openai", "gpt-4o");
+				child.emitBeforeSubagentSpawn = async () => ({ model: replacement });
+				const dispatch = captureDispatch();
+				const selector = `${GPT}:low`;
+				const role = { path: file, sha256: createHash("sha256").update(content).digest("hex"), selector };
+				await expect(
+					withCompletionValidatorRole(role, () =>
+						runStructuredSubagent(
+							request({
+								session: child,
+								agent: "completion_validator",
+								perCallModel: selector,
+							}),
+						),
+					),
+				).rejects.toThrow(/completion validator.*route/i);
+				expect(dispatch).toHaveLength(0);
+			} finally {
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		},
+	);
+});
+
+describe("guarded native spawn admission", () => {
+	it.each(["openai/*", "anthropic/foreign-model"])(
+		"denies hook replacement %s before executor dispatch",
+		async replacement => {
+			mockDiscovery();
+			const dispatch = captureDispatch();
+			const family = createTaskFamily("guard-root", undefined, true);
+			const guarded = session();
+			guarded.taskFamily = family;
+			guarded.getActiveModel = () => getBundledModel("openai", "gpt-4o");
+			guarded.emitBeforeSubagentSpawn = async () => ({ model: replacement });
+			try {
+				await expect(runStructuredSubagent(request({ session: guarded }))).rejects.toThrow(/exact|Cross-provider/);
+				expect(dispatch).toHaveLength(0);
+			} finally {
+				await family.shutdown();
+			}
+		},
+	);
+	it("keeps native identity and exact policy through hook routing and failed startup", async () => {
+		mockDiscovery();
+		const events: TaskFamilyEvent[] = [];
+		const family = createTaskFamily(
+			"guard-root-start",
+			async event => {
+				events.push(event);
+			},
+			true,
+		);
+		const guarded = session();
+		guarded.taskFamily = family;
+		guarded.getActiveModel = () => getBundledModel("openai", "gpt-4o");
+		let identity: TaskSpawnIdentity | undefined;
+		guarded.emitBeforeSubagentSpawn = async event => {
+			identity = event.identity;
+			return { model: "openai/gpt-4o" };
+		};
+		let dispatched: executorModule.ExecutorOptions | undefined;
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			dispatched = options;
+			throw new Error("startup failed");
+		});
+		try {
+			await expect(settle({ session: guarded })).rejects.toThrow("startup failed");
+			if (!identity) throw new Error("Spawn hook did not receive an identity");
+			expect(dispatched?.exactModel).toBe(true);
+			expect(dispatched?.spawnIdentity).toEqual(identity);
+			expect(events.filter(event => event.type === "subagent_spawn_terminal")).toHaveLength(1);
+			expect(events[0]?.identity).toEqual(identity);
+		} finally {
+			await family.shutdown();
 		}
 	});
 });

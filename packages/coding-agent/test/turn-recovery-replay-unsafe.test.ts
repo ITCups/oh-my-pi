@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -15,6 +16,14 @@ import {
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import {
+	cfgRetryTransportRecoveryWindowMs,
+	cfgRetryFallbackOn,
+	cfgRetryBaseDelayMs,
+	cfgRetryEnabled,
+	cfgRetryMaxRetries,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
 import { streamFactoryDroidGemini } from "../../ai/src/providers/factory-droid/gemini";
 import { captureFetch, gemini as factoryGemini } from "../../ai/test/helpers/factory-droid";
@@ -135,7 +144,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		...(options.modelRoles ? { modelRoles: options.modelRoles } : {}),
 	});
 	for (const [role, selector] of Object.entries(options.modelRoles ?? {})) settings.setModelRole(role, selector);
-	const state = { messages: options.messages ?? [] };
+	const state = { messages: options.messages ?? [], systemPrompt: [], tools: [] };
 	return {
 		agent: {
 			state,
@@ -310,6 +319,278 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const message = msg(content);
 		expect(recovery.isRetryableError(message)).toBe(expected);
 		expect(recovery.isHardErrorFallbackEligible(message)).toBe(expected);
+	});
+
+	describe("connection recovery window", () => {
+		const handshake = "EPROTO: The TLS handshake failed. Does the server speak TLS on this port?";
+		let now: number;
+		let host: TurnRecoveryHost;
+		let recovery: TurnRecovery;
+		let events: AgentSessionEvent[];
+		let continuations: Array<(() => boolean) | undefined>;
+
+		beforeEach(() => {
+			now = 0;
+			events = [];
+			continuations = [];
+			const wallStart = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => wallStart + now);
+			vi.spyOn(performance, "now").mockImplementation(() => now);
+			vi.spyOn(scheduler, "wait").mockImplementation(async (ms, options) => {
+				options?.signal?.throwIfAborted();
+				now += ms;
+				options?.signal?.throwIfAborted();
+			});
+			host = createHost(model, {
+				fallbackChains: { default: ["openai/gpt-4o-mini"] },
+			});
+			cfgRetryTransportRecoveryWindowMs.override(host.settings, 300_000);
+			cfgRetryFallbackOn.override(host.settings, "usage-limit");
+			cfgRetryBaseDelayMs.override(host.settings, 500);
+			host.emitSessionEvent = async event => {
+				events.push(event);
+			};
+			host.scheduleAgentContinue = options => {
+				continuations.push(options.shouldContinue);
+			};
+			recovery = new TurnRecovery(host);
+		});
+		afterEach(() => {
+			recovery.abortRetry();
+			vi.restoreAllMocks();
+		});
+		function failure(): AssistantMessage {
+			return createProviderErrorMessage(model, new Error(handshake));
+		}
+
+		it("retries the actual normalized handshake on the same model past ten failures, then stops at five minutes", async () => {
+			const switchModel = vi.spyOn(host, "setModelWithProviderSessionReset");
+			let attempts = 0;
+			for (;;) {
+				attempts++;
+				const message = failure();
+				expect(recovery.isRetryableError(message)).toBe(true);
+				if (!(await recovery.handleRetryableError(message))) {
+					expect(message.errorMessage).toContain("Connection recovery exhausted");
+					break;
+				}
+				expect(continuations.at(-1)?.()).toBe(true);
+				expect(attempts).toBeLessThan(100);
+			}
+			expect(attempts).toBeGreaterThan(10);
+			expect(now).toBe(300_000);
+			expect(recovery.isRetrying).toBe(false);
+			expect(switchModel).not.toHaveBeenCalled();
+			const starts = events.filter(event => event.type === "auto_retry_start");
+			expect(starts[0].recoveryRemainingMs).toBe(300_000);
+			expect(starts.at(-1)?.recoveryElapsedMs).toBeGreaterThan(290_000);
+			expect(events.at(-1)).toMatchObject({ type: "auto_retry_end", success: false });
+		});
+
+		it("does not sleep again when retry event delivery consumes the recovery window", async () => {
+			host.emitSessionEvent = async event => {
+				events.push(event);
+				if (event.type === "auto_retry_start") now += 300_000;
+			};
+			expect(await recovery.handleRetryableError(failure())).toBe(false);
+			expect(now).toBe(300_000);
+			expect(continuations).toEqual([]);
+			expect(events.at(-1)).toMatchObject({ type: "auto_retry_end", success: false });
+		});
+
+		it("uses a fresh window after a successful answer without timing out that answer", async () => {
+			await recovery.handleRetryableError(failure());
+			now += 100_000;
+			const answer = {
+				...msg([{ type: "text", text: "Recovered answer" }], {}, model),
+				stopReason: "stop" as const,
+			};
+			await recovery.onAssistantSettledSuccessfully(answer);
+			expect(recovery.isRetrying).toBe(false);
+			await recovery.handleRetryableError(failure());
+			expect(events.filter(event => event.type === "auto_retry_start").at(-1)?.recoveryRemainingMs).toBe(300_000);
+		});
+
+		it("honors retry disablement and preserves the count budget when the window is disabled", async () => {
+			cfgRetryEnabled.override(host.settings, false);
+			expect(await recovery.handleRetryableError(failure())).toBe(false);
+			expect(continuations).toEqual([]);
+			cfgRetryEnabled.override(host.settings, true);
+			cfgRetryTransportRecoveryWindowMs.override(host.settings, 0);
+			cfgRetryMaxRetries.override(host.settings, 1);
+			expect(await recovery.handleRetryableError(failure())).toBe(true);
+			expect(await recovery.handleRetryableError(failure())).toBe(false);
+			expect(continuations).toHaveLength(1);
+		});
+
+		it("cancels an active connection wait without scheduling another request", async () => {
+			const entered = Promise.withResolvers<void>();
+			vi.spyOn(scheduler, "wait").mockImplementation((_ms, options) => {
+				const waiting = Promise.withResolvers<void>();
+				options?.signal?.addEventListener("abort", () => waiting.reject(options.signal?.reason), { once: true });
+				entered.resolve();
+				return waiting.promise;
+			});
+			const pending = recovery.handleRetryableError(failure());
+			await entered.promise;
+			recovery.abortRetry();
+			expect(await pending).toBe(false);
+			expect(continuations).toEqual([]);
+			expect(recovery.isRetrying).toBe(false);
+		});
+
+		it("does not start a wait when cancellation arrives during persistence or event delivery", async () => {
+			const wait = vi.spyOn(scheduler, "wait");
+			host.waitForSessionMessagePersistence = async () => {
+				recovery.abortRetry();
+			};
+			expect(await recovery.handleRetryableError(failure())).toBe(false);
+			expect(wait).not.toHaveBeenCalled();
+			host.waitForSessionMessagePersistence = async () => {};
+			host.emitSessionEvent = async event => {
+				events.push(event);
+				if (event.type === "auto_retry_start") recovery.abortRetry();
+			};
+			expect(await recovery.handleRetryableError(failure())).toBe(false);
+			expect(wait).not.toHaveBeenCalled();
+			expect(continuations).toEqual([]);
+		});
+
+		it("gives a newer count-bounded prompt a fresh budget while cancelled persistence is still pending", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			host.waitForSessionMessagePersistence = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const cancelled = recovery.handleRetryableError(failure());
+			await entered.promise;
+			recovery.abortRetry();
+			host.waitForSessionMessagePersistence = async () => {};
+			host.promptGeneration = () => 1;
+			cfgRetryMaxRetries.override(host.settings, 1);
+			const next = createProviderErrorMessage(
+				model,
+				Object.assign(new Error("server unavailable"), { status: 503 }),
+			);
+			expect(await recovery.handleRetryableError(next)).toBe(true);
+			release.resolve();
+			expect(await cancelled).toBe(false);
+			expect(recovery.isRetrying).toBe(true);
+			expect(recovery.attempt).toBe(1);
+		});
+
+		it("does not let a deferred cancellation-end delivery clear a newer retry saga", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			host.emitSessionEvent = async event => {
+				if (event.type === "auto_retry_start") recovery.abortRetry();
+				if (event.type === "auto_retry_end") {
+					entered.resolve();
+					await release.promise;
+				}
+			};
+			const cancelled = recovery.handleRetryableError(failure());
+			await entered.promise;
+			host.emitSessionEvent = async event => {
+				events.push(event);
+			};
+			host.promptGeneration = () => 1;
+			expect(await recovery.handleRetryableError(failure())).toBe(true);
+			release.resolve();
+			expect(await cancelled).toBe(false);
+			expect(recovery.isRetrying).toBe(true);
+			expect(recovery.attempt).toBe(1);
+		});
+
+		it("does not let a stale continuation cancel a newer connection recovery episode", async () => {
+			await recovery.handleRetryableError(failure());
+			const old = continuations.at(-1);
+			recovery.abortRetry();
+			host.promptGeneration = () => 1;
+			await recovery.handleRetryableError(failure());
+			expect(old?.()).toBe(false);
+			expect(recovery.isRetrying).toBe(true);
+			expect(continuations.at(-1)?.()).toBe(true);
+		});
+
+		it("rechecks deadline and model ownership at delayed continuation dispatch", async () => {
+			await recovery.handleRetryableError(failure());
+			const expired = continuations.at(-1);
+			now = 300_000;
+			const settled = recovery.retryPromise;
+			expect(expired?.()).toBe(false);
+			await settled;
+			expect(recovery.isRetrying).toBe(false);
+
+			await recovery.handleRetryableError(failure());
+			const superseded = continuations.at(-1);
+			const cancelled = recovery.retryPromise;
+			host.model = () => ({ ...model, id: "owner-selected-model" });
+			expect(superseded?.()).toBe(false);
+			await cancelled;
+			expect(recovery.isRetrying).toBe(false);
+		});
+
+		it("invalidates a waiting connection attempt when a newer prompt takes ownership", async () => {
+			vi.spyOn(scheduler, "wait").mockImplementation(async ms => {
+				now += ms;
+				host.promptGeneration = () => 1;
+			});
+			expect(await recovery.handleRetryableError(failure())).toBe(false);
+			expect(continuations).toEqual([]);
+		});
+
+		it("keeps certificate failures terminal and refuses replay after committed output", async () => {
+			const trustFailure = createProviderErrorMessage(
+				model,
+				new Error(handshake, { cause: new Error("certificate has expired") }),
+			);
+			expect(recovery.isRetryableError(trustFailure)).toBe(false);
+			const committed = failure();
+			committed.content = [{ type: "text", text: "Already committed answer" }];
+			expect(recovery.isRetryableError(committed)).toBe(false);
+		});
+
+		it("keeps certificate failures and quota-only policy off Fireworks intrinsic fallback", () => {
+			const fast = getBundledModel("fireworks", "kimi-k3-fast");
+			if (!fast) throw new Error("Expected bundled Fast model");
+			const fastHost = createHost(fast);
+			const fastRecovery = new TurnRecovery(fastHost);
+			const trust = createProviderErrorMessage(fast, new Error("certificate has expired"));
+			expect(fastRecovery.isFireworksFastFallbackEligible(trust)).toBe(false);
+			expect(fastRecovery.isHardErrorFallbackEligible(trust)).toBe(false);
+			cfgRetryFallbackOn.override(fastHost.settings, "usage-limit");
+			expect(fastRecovery.isFireworksFastFallbackEligible(msg([], {}, fast))).toBe(false);
+		});
+
+		it("uses the count limit rather than the connection window for a provider HTTP failure", async () => {
+			cfgRetryMaxRetries.override(host.settings, 1);
+			const error = () =>
+				createProviderErrorMessage(
+					model,
+					Object.assign(new Error("Unable to connect to database"), { status: 503 }),
+				);
+			expect(await recovery.handleRetryableError(error())).toBe(true);
+			expect(await recovery.handleRetryableError(error())).toBe(false);
+			expect(events.filter(event => event.type === "auto_retry_start")[0].recoveryRemainingMs).toBeUndefined();
+		});
+
+		it("leaves ordinary rate limits count-bounded and admits only exhausted quota to fallback", async () => {
+			cfgRetryMaxRetries.override(host.settings, 1);
+			const rateLimit = () => createProviderErrorMessage(model, new Error("429 per minute rate limit"));
+			const switchModel = vi.spyOn(host, "setModelWithProviderSessionReset");
+			expect(await recovery.handleRetryableError(rateLimit())).toBe(true);
+			expect(await recovery.handleRetryableError(rateLimit())).toBe(false);
+			expect(switchModel).not.toHaveBeenCalled();
+			const quota = createProviderErrorMessage(model, new Error("429 insufficient_quota: quota exhausted"));
+			cfgRetryMaxRetries.override(host.settings, 0);
+			// Native fallback availability is exercised without any provider request.
+			const apply = vi.spyOn(recovery, "applyRetryFallbackCandidate").mockResolvedValue(true);
+			vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("fixture-key");
+			expect(await recovery.handleRetryableError(quota)).toBe(true);
+			expect(apply).toHaveBeenCalled();
+		});
 	});
 
 	it("keeps pre-stream provider diagnostics replay-safe", () => {

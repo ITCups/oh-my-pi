@@ -466,6 +466,43 @@ export interface ProviderResponseMetadata {
 	metadata?: Record<string, unknown>;
 }
 
+/** Local transport-attempt evidence; not a provider billing receipt. */
+export interface ProviderAttempt {
+	phase: "start" | "complete" | "error";
+	nativeAttemptId?: string;
+	providerAttemptId: string;
+	payload?: unknown;
+	responseId?: string;
+	status?: number;
+	diagnostics: {
+		parentProviderAttemptId?: string;
+		transport: "websocket" | "sse";
+		retryReason?: "websocket_fallback" | "retry";
+		attempt: number;
+	};
+}
+/** Local structural transport timing; contains neither request nor response content. */
+export interface ProviderLifecycle {
+	phase: "start" | "progress" | "complete" | "error";
+	nativeAttemptId?: string;
+	providerAttemptId: string;
+	occurredAt: number;
+	monotonicMs: number;
+	cancelled?: boolean;
+	lifecycleSignal?:
+		| "dispatch"
+		| "response_headers"
+		| "first_response"
+		| "first_text"
+		| "first_reasoning"
+		| "stream_progress"
+		| "retry"
+		| "backoff_start"
+		| "backoff_end";
+	lifecycleMetrics?: { chunk_count?: number; gap_ms?: number; max_gap_ms?: number; dropped_count?: number };
+	diagnostics: { transport: "websocket" | "sse"; attempt: number };
+}
+
 export interface RawSseEvent {
 	event: string | null;
 	data: string;
@@ -723,6 +760,12 @@ export interface StreamOptions {
 	beforeDispatch?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
+	/** Native stream invocation UUID; never serialized into provider payloads. */
+	nativeRequestAttemptId?: string;
+	/** Read-only Codex transport lifecycle observer. Observer errors do not affect inference. */
+	onProviderAttempt?: (event: ProviderAttempt, model?: Model<Api>) => void | Promise<void>;
+	/** Metadata-only, nonblocking local transport observer. */
+	onProviderLifecycle?: (event: ProviderLifecycle, model?: Model<Api>) => void | Promise<void>;
 	/**
 	 * Optional callback for inspecting or replacing provider payloads before sending.
 	 * Return undefined to keep the payload unchanged.
@@ -1432,6 +1475,22 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+/**
+ * Bounded evidence from one physical provider send, bound to its response-body ID.
+ * Describes dispatched wire controls, not whether the provider honored them.
+ * Absence (including on unsupported providers) means unknown.
+ */
+export interface ProviderRequestEvidence {
+	schemaVersion: 1;
+	source: "final_transport_request";
+	attemptId: string;
+	transport: "http" | "websocket";
+	provider: string;
+	model: string;
+	reasoningEffort?: string;
+	responseId: string;
+}
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (
@@ -1453,6 +1512,10 @@ export interface AssistantMessage {
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
+	/** Exact final-transport evidence when this response can be bound to its own physical send. */
+	requestEvidence?: ProviderRequestEvidence;
+	/** Native stream invocation UUID, not a provider response ID or HTTP/billing receipt. */
+	nativeRequestAttemptId?: string;
 	/**
 	 * Name of the upstream provider an aggregator routed this request to, as
 	 * reported in the response (e.g. OpenRouter's top-level `provider` field:

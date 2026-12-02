@@ -1,3 +1,4 @@
+import type { TaskFamilyContext } from "../task/family-budget";
 import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ToolConversationState } from "./tool-state";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
@@ -172,6 +173,7 @@ export interface FileChangeReport {
 
 /** Session context for tool factories */
 export interface ToolSession {
+	taskFamily?: TaskFamilyContext;
 	/** Current working directory */
 	cwd: string;
 	/** Agent-owned database references, released independently from other sessions. */

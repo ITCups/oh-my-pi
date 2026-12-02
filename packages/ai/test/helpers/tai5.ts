@@ -120,7 +120,7 @@ export function requireRecord(value: unknown, label: string): Record<string, unk
  * Decode a captured Codex SSE request body. The provider zstd-compresses the
  * body by default, so a binary payload is decompressed before JSON parsing.
  */
-function decodeCodexRequestBody(body: RequestInit["body"]): string {
+export function decodeCodexRequestBody(body: RequestInit["body"]): string {
 	if (typeof body === "string") return body;
 	if (body instanceof Uint8Array) return new TextDecoder().decode(Bun.zstdDecompressSync(body));
 	throw new Error("expected a string or binary Codex request body");

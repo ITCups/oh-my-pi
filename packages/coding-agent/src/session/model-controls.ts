@@ -136,6 +136,7 @@ export interface ModelControlsHost {
 	model(): Model | undefined;
 	sessionId(): string;
 	promptGeneration(): number;
+	assertSelectionCurrent?(): void;
 	resolveActiveEditMode(): EditModeSetting;
 	syncAfterModelChange(previousEditMode: EditModeSetting): Promise<void>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
@@ -296,10 +297,12 @@ export class ModelControls {
 		}
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+		this.#host.assertSelectionCurrent?.();
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
+		this.#host.assertSelectionCurrent?.();
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
 		if (options?.persist) {
 			this.#host.settings.setModelRole(
@@ -340,15 +343,18 @@ export class ModelControls {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
+		this.#host.assertSelectionCurrent?.();
 		// A caller that loaded the metadata ahead of time (auto-prewalk, while its judge ran) skips the second probe.
 		const targetModel = options?.metadataResolved
 			? model
 			: await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+		this.#host.assertSelectionCurrent?.();
 		if (isCurrent?.() === false) return false;
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel, selection);
+		this.#host.assertSelectionCurrent?.();
 		// Identity, not object equality: the agent's resolver and metadata rebinds swap in refitted rows of the
 		// same model. Only a different model means another selection replaced this one during reconciliation.
 		const landed = routedModelsAreEqual(this.#model, targetModel);
@@ -455,6 +461,7 @@ export class ModelControls {
 	 */
 	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
 		await this.setModel(entry.model, entry.role);
+		this.#host.assertSelectionCurrent?.();
 		if (entry.explicitThinkingLevel && entry.thinkingLevel !== undefined) {
 			this.setThinkingLevel(entry.thinkingLevel);
 		}
@@ -506,6 +513,7 @@ export class ModelControls {
 	async #cycleScopedModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		const scopedModels = await this.#getScopedModelsWithApiKey();
+		this.#host.assertSelectionCurrent?.();
 		if (scopedModels.length <= 1) return undefined;
 
 		let currentIndex = findScopedModelIndex(scopedModels, this.#model);
@@ -519,6 +527,7 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(next.model));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(next.model);
+		this.#host.assertSelectionCurrent?.();
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(next.model));
 		this.#host.settings.getStorage()?.recordModelUsage(`${next.model.provider}/${next.model.id}`);
 
@@ -626,6 +635,7 @@ export class ModelControls {
 	 * user turn. Later classifications persist only changed concrete resolutions.
 	 */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+		this.#host.assertSelectionCurrent?.();
 		if (level === AUTO_THINKING) {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,

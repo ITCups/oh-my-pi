@@ -439,6 +439,13 @@ export const cfgTaskPerCallModelAllow = register({
 	},
 });
 
+/** Explicit opt-in for guarded root-family nesting; independent of per-session task concurrency. */
+export const cfgTaskFamilyBudget = register({
+	id: "task.familyBudget",
+	type: "boolean",
+	default: false,
+});
+
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
 	protocolDefault: ["rpc", "acp"],

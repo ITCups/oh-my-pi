@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Retain native invocation UUIDs through streaming and failures; add restricted loopback experiments and structural tool-invocation receipts.
+- Expose held inference-boundary selection and awaited native request admission with selection invalidation.
+- Observe individual native compaction attempts and preserve partial provider counters.
+
+
 ### Fixed
 
 - Context estimates now count replayed GitHub Copilot reasoning summaries without charging for the encrypted state. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))

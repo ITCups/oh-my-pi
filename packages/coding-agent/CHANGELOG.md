@@ -4,12 +4,27 @@
 
 ### Added
 
+- Expose provider-attempt, provider-lifecycle and compaction-usage extension events; retain native response evidence on auxiliary usage journals and opt-in verified write mutation receipts.
+- Add guarded same-provider session switching, durable selection/usage provenance, and extension SDK controls.
+- Add opt-in root-family depth/concurrency admission and exact fail-closed delegated model dispatch and revival.
+- Expose native finite task-family observation sealing with request membership and untracked-inference fencing.
+- Persistent native hosts retain exclusive session history, generation-bound local/remote dialogs and attachment fences, and independently timed unattended-idle shutdown on the current runtime APIs.
+- Require an explicit Submit action before native scoped owner confirmations can approve a change.
+- Add explicit trusted completion validation, immutable POSIX snapshot checks, and signed, single-use scoped owner confirmations without making validation a default lifecycle gate.
+- Add bounded same-model connection recovery with elapsed/remaining progress and cancellation on selection changes.
+
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
 - Each file a bash run or eval cell changes outside the edit tools (`sed -i`, redirections, the programs it runs, a JS cell's `node:fs`/`Bun.write` writes, eval's `sh()`/`write()`) now follows the call in the transcript as its own Edit or Write card
 - What the programs the agent runs write is now recorded as the agent's edits, so `/commit` and `commit.draft()` preselect it instead of listing it as Unrecorded: on Linux any program (`sed`, `rustfmt`, `cargo fix`, …), elsewhere Python, Node and Bun, under bash, `sh()` and in eval cells
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 
 ### Fixed
+
+- Preserve creation of missing parent directories with write metrics enabled, and omit mutation receipts for non-lossless UTF-8 preimages while retaining BOM-inclusive byte hashes.
+- Keep owner pauses effective until an owner turn is admitted, and bound stop-guard and todo reminder continuations.
+- Freeze SDK skill/device prompt metadata until an explicit refresh while preserving late skill notices.
+
+- Honor configured spill thresholds and independent head/tail byte and line preview windows across streaming tools without re-saving valid previews.
 
 - `wait` returns as soon as a background job finishes, or the call is cancelled, while the background-service daemon is still being reached, instead of holding until it answers ([#16303](https://github.com/can1357/oh-my-pi/issues/16303))
 - ACP tool calls waiting on `session/request_permission` emit `tool_approval_requested` / `tool_approval_resolved` to extensions, so status and hook extensions see the permission wait ([#18637](https://github.com/can1357/oh-my-pi/issues/18637))

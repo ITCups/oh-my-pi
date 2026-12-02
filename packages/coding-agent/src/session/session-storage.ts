@@ -246,6 +246,12 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
 	): (() => void) | null;
+	/** Native persistent history refuses unavailable OS ownership evidence. */
+	claimExclusiveSession?(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+	): (() => void) | null;
 	/**
 	 * Whether another live process holds the claim (see `claimSession`) on the
 	 * session journaled at `sessionPath`, observed without taking it, so the
@@ -1427,6 +1433,23 @@ export class FileSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
 	): (() => void) | null {
+		return this.#claimSession(sessionId, sessionPath, false, options);
+	}
+
+	claimExclusiveSession(
+		sessionId: string,
+		sessionPath: string,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+	): (() => void) | null {
+		return this.#claimSession(sessionId, sessionPath, true, options);
+	}
+
+	#claimSession(
+		sessionId: string,
+		sessionPath: string,
+		failClosed: boolean,
+		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
+	): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
 		let held = sessionLeases.get(sessionId);
@@ -1455,7 +1478,7 @@ export class FileSessionStorage implements SessionStorage {
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
 				if (draftCwd !== undefined) throw err;
-				return () => {};
+				return failClosed ? null : () => {};
 			} finally {
 				moveLock?.release();
 			}

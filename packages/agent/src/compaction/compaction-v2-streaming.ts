@@ -78,6 +78,12 @@ export interface ResponsesCompactionUsage {
 	cacheWriteTokens?: number;
 	reasoningOutputTokens?: number;
 }
+export type CompactionRequestObserver = (
+	model: Model,
+	attemptId: string,
+	usage: Partial<ResponsesCompactionUsage> | undefined,
+	status: "completed" | "failed",
+) => void;
 
 /** Provider-ready Responses body and local state needed for V2 compaction. */
 export interface CompactionV2Request {
@@ -284,6 +290,7 @@ export async function requestCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		onAttempt?: CompactionRequestObserver;
 	},
 ): Promise<CompactionV2Response> {
 	model = await withResolvedHeaders(model, signal);
@@ -320,16 +327,26 @@ export async function requestCompactionV2Streaming(
 	let lastError: Error | undefined;
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
+		const attemptId = crypto.randomUUID();
+		let observed = false;
+		let observedUsage: Partial<ResponsesCompactionUsage> | undefined;
 		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
 		try {
-			return await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
+			const result = await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
 				codexMetadata,
 				providerSessionState: options?.providerSessionState,
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				onUsage: usage => {
+					observedUsage = usage;
+				},
 			});
+			observed = true;
+			options?.onAttempt?.(model, attemptId, observedUsage ?? result.usage, "completed");
+			return result;
 		} catch (err) {
+			if (!observed) options?.onAttempt?.(model, attemptId, observedUsage, "failed");
 			const error = toError(err);
 			if (signal?.aborted) throw error;
 
@@ -365,6 +382,7 @@ async function attemptCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		onUsage?: (usage: Partial<ResponsesCompactionUsage>) => void;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -397,7 +415,7 @@ async function attemptCompactionV2Streaming(
 				implementation: "responses_compaction_v2",
 			}),
 		});
-		return collectCompactionV2Events(eventStream, request);
+		return collectCompactionV2Events(eventStream, request, options.onUsage);
 	}
 
 	const response = await fetchImpl(endpoint, {
@@ -425,7 +443,7 @@ async function attemptCompactionV2Streaming(
 		);
 	}
 
-	return collectCompactionV2Output(response, request);
+	return collectCompactionV2Output(response, request, options.onUsage);
 }
 
 function buildCompactionV2Headers(
@@ -498,6 +516,7 @@ interface CompactionV2CollectionState {
 	compactionItems: Array<Record<string, unknown>>;
 	sawCompleted: boolean;
 	usage: ResponsesCompactionUsage | undefined;
+	observedUsage?: Partial<ResponsesCompactionUsage>;
 }
 
 function createCompactionV2CollectionState(): CompactionV2CollectionState {
@@ -512,10 +531,15 @@ function createCompactionV2CollectionState(): CompactionV2CollectionState {
 async function collectCompactionV2Events(
 	events: AsyncIterable<Record<string, unknown>>,
 	request: CompactionV2Request,
+	onUsage?: (usage: Partial<ResponsesCompactionUsage>) => void,
 ): Promise<CompactionV2Response> {
 	const state = createCompactionV2CollectionState();
 	for await (const event of events) {
-		handleCompactionV2Event(event, undefined, state);
+		try {
+			handleCompactionV2Event(event, undefined, state);
+		} finally {
+			if (state.observedUsage) onUsage?.(state.observedUsage);
+		}
 	}
 	return finishCompactionV2Collection(state, request);
 }
@@ -523,6 +547,7 @@ async function collectCompactionV2Events(
 async function collectCompactionV2Output(
 	response: Response,
 	request: CompactionV2Request,
+	onUsage?: (usage: Partial<ResponsesCompactionUsage>) => void,
 ): Promise<CompactionV2Response> {
 	const reader = response.body?.getReader();
 	if (!reader) {
@@ -541,7 +566,11 @@ async function collectCompactionV2Output(
 				eventName = undefined;
 				return;
 			}
-			handleCompactionV2SseEvent(dataLines.join("\n"), eventName, state);
+			try {
+				handleCompactionV2SseEvent(dataLines.join("\n"), eventName, state);
+			} finally {
+				if (state.observedUsage) onUsage?.(state.observedUsage);
+			}
 			eventName = undefined;
 			dataLines = [];
 		};
@@ -638,12 +667,14 @@ function handleCompactionV2Event(
 	}
 
 	if (type === "response.completed" || type === "response.done") {
+		state.observedUsage = parsePartialCompactionUsage(event);
 		state.sawCompleted = true;
 		state.usage = parseResponsesCompactionUsage(isRecord(event.response) ? event.response.usage : undefined);
 		return;
 	}
 
 	if (type === "response.failed" || type === "response.incomplete") {
+		state.observedUsage = parsePartialCompactionUsage(event);
 		throw new Error(formatCompactionV2Failure(event, type));
 	}
 
@@ -654,6 +685,24 @@ function handleCompactionV2Event(
 		const status = numberField(event, "status");
 		throw status === undefined ? new Error(message) : new AIError.ProviderHttpError(message, status);
 	}
+}
+
+export function parsePartialCompactionUsage(
+	event: Record<string, unknown>,
+): Partial<ResponsesCompactionUsage> | undefined {
+	const response = isRecord(event.response) ? event.response : undefined;
+	const usage = response && isRecord(response.usage) ? response.usage : undefined;
+	if (!usage) return undefined;
+	const input = isRecord(usage.input_tokens_details) ? usage.input_tokens_details : undefined;
+	const output = isRecord(usage.output_tokens_details) ? usage.output_tokens_details : undefined;
+	return {
+		inputTokens: numberField(usage, "input_tokens"),
+		outputTokens: numberField(usage, "output_tokens"),
+		totalTokens: numberField(usage, "total_tokens"),
+		cachedInputTokens: input ? numberField(input, "cached_tokens") : undefined,
+		cacheWriteTokens: input ? numberField(input, "cache_write_tokens") : undefined,
+		reasoningOutputTokens: output ? numberField(output, "reasoning_tokens") : undefined,
+	};
 }
 
 /** A Responses `usage` object; undefined when it is missing or lacks the token totals. */

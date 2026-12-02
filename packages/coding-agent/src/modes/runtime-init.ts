@@ -7,7 +7,7 @@
  * caller-supplied hooks.
  */
 import { toError } from "@oh-my-pi/pi-utils";
-import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
+import { runExtensionCompact } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
@@ -129,9 +129,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			setActiveTools: (toolNames: string[]) =>
 				session.setActiveToolsByName(filterActiveTools ? filterActiveTools(toolNames) : toolNames),
 			getCommands: () => getSessionSlashCommands(session),
-			setModel: model => runExtensionSetModel(session, model),
+			setModel: model => session.setModelFromExtension(model),
 			getThinkingLevel: () => session.thinkingLevel,
-			setThinkingLevel: level => session.setThinkingLevel(level),
+			setThinkingLevel: level => session.setThinkingLevel(level, false, "extension"),
 			getServiceTiers: () => session.serviceTierByFamily,
 			setServiceTier: (family, tier) => session.setServiceTierFamily(family, tier),
 			getSessionName: () => session.sessionManager.getSessionName(),
@@ -142,7 +142,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		// ExtensionContextActions
 		{
 			getModel: () => session.model,
+			sessionSwitching: session.sessionSwitching,
 			isIdle: () => !session.isStreaming,
+			hasPendingUserInteraction: () => session.hasPendingUserInteraction,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown,

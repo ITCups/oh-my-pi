@@ -1,3 +1,11 @@
+import { assertCompletionSnapshot } from "../../task/completion-snapshot";
+import { cfgTaskBatch, cfgTaskMaxEffort, cfgTaskSteps, perCallModelEnabled } from "../../task/settings";
+import { withCompletionValidatorRole } from "../../task/structured-subagent";
+import { ExtensionToolWrapper } from "./wrapper";
+import { consumeOwnerInteraction, ownerActionIdentity } from "./owner-action";
+import { loadOwnerAuditKey, signOwnerAudit, verifyOwnerAudit } from "./owner-action-audit";
+import type { CompletionOwnerAction, CompletionOwnerDecision, CompletionValidationSnapshot } from "./types";
+import completionValidatorContext from "../../prompts/tools/completion-validator-context.md" with { type: "text" };
 /**
  * Extension runner - executes extensions and manages their lifecycle.
  */
@@ -17,6 +25,8 @@ import type {
 	ImageContent,
 	Judge,
 	Model,
+	ProviderAttempt,
+	ProviderLifecycle,
 	ProviderResponseMetadata,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
@@ -640,6 +650,7 @@ export class ExtensionRunner {
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
 	#isIdleFn: () => boolean = () => true;
+	#hasPendingUserInteractionFn?: () => boolean;
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
@@ -828,6 +839,254 @@ export class ExtensionRunner {
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
+	#completionGate?: (before: unknown, after: unknown, closing: boolean) => boolean;
+	#completionCommit?: (before: unknown, after: unknown) => void;
+	#completionRole?: { path: string; sha256: string };
+	#ownerActionEpoch = new AbortController();
+	#ownerActionReceipts = new Map<
+		string,
+		{
+			identity: string;
+			sessionId: string;
+			anchor: string;
+			navigation: number;
+			signal: AbortSignal;
+			consumed: boolean;
+			auditKey: string;
+		}
+	>();
+
+	/** Stop and tree/session transitions revoke pending and previously issued authority. */
+	invalidateOwnerActions(): void {
+		this.#ownerActionEpoch.abort();
+		this.#ownerActionEpoch = new AbortController();
+		this.#ownerActionReceipts.clear();
+	}
+
+	async confirmOwnerAction(action: CompletionOwnerAction, signal?: AbortSignal): Promise<CompletionOwnerDecision> {
+		const identity = ownerActionIdentity(action);
+		const proposal = Object.freeze(structuredClone(action));
+		const show = this.#uiContext.ownerActionDialog;
+		if (!show) return { status: "unsupported" };
+		const sessionId = this.sessionId;
+		const leaf = this.sessionManager.getLeafId();
+		const navigation = this.sessionManager.branchNavigationRevision;
+		const epoch = this.#ownerActionEpoch;
+		const combined = signal ? AbortSignal.any([signal, epoch.signal]) : epoch.signal;
+		if (combined.aborted) return { status: "stale" };
+		const evidence = await show(proposal, combined);
+		const explicit = consumeOwnerInteraction(evidence, proposal);
+		const auditKey = explicit ? await loadOwnerAuditKey(this.sessionManager, true) : undefined;
+		if (
+			combined.aborted ||
+			sessionId !== this.sessionId ||
+			leaf !== this.sessionManager.getLeafId() ||
+			navigation !== this.sessionManager.branchNavigationRevision ||
+			identity !== ownerActionIdentity(action)
+		)
+			return { status: "stale" };
+		if (!explicit || !auditKey) return { status: "rejected" };
+		const receiptId = crypto.randomUUID();
+		const anchor = this.sessionManager.appendCustomEntry("completion_owner_decision", undefined, (id, parentId) => ({
+			version: 1,
+			receiptId,
+			sessionId,
+			branchAnchor: parentId,
+			action: proposal,
+			signature: signOwnerAudit(auditKey, "decision", [receiptId, sessionId, id, parentId, identity]),
+			provenance: "native-local-form-explicit-submit",
+			decision: "approved",
+		}));
+		this.#ownerActionReceipts.set(receiptId, {
+			identity,
+			sessionId,
+			anchor,
+			navigation,
+			signal: combined,
+			consumed: false,
+			auditKey,
+		});
+		return { status: "approved", receiptId };
+	}
+
+	consumeOwnerAction(
+		receiptId: string,
+		action: CompletionOwnerAction,
+	): "authorized" | "already_consumed" | "rejected" {
+		const receipt = this.#ownerActionReceipts.get(receiptId);
+		if (
+			!receipt ||
+			receipt.signal.aborted ||
+			receipt.sessionId !== this.sessionId ||
+			receipt.identity !== ownerActionIdentity(action) ||
+			receipt.navigation !== this.sessionManager.branchNavigationRevision ||
+			!this.sessionManager.getBranchView().some(entry => entry.id === receipt.anchor)
+		)
+			return "rejected";
+		if (receipt.consumed) return "already_consumed";
+		// Persist before returning authority. Reloaded entries remain audit evidence only.
+		this.sessionManager.appendCustomEntry("completion_owner_decision_consumed", undefined, (id, parentId) => ({
+			version: 1,
+			receiptId,
+			sessionId: receipt.sessionId,
+			decisionEntryId: receipt.anchor,
+			actionIdentity: receipt.identity,
+			signature: signOwnerAudit(receipt.auditKey, "consumption", [
+				receiptId,
+				receipt.sessionId,
+				id,
+				parentId,
+				receipt.anchor,
+				receipt.identity,
+			]),
+		}));
+		receipt.consumed = true;
+		return "authorized";
+	}
+	checkCompletionValidation(before: unknown, after: unknown, closing = true): boolean {
+		return this.#completionGate ? this.#completionGate(before, after, closing) === true : true;
+	}
+	commitCompletionValidation(before: unknown, after: unknown): void {
+		this.#completionCommit?.(before, after);
+	}
+	completionValidationCapabilities() {
+		return {
+			gateRegistered: !!this.#completionGate,
+			taskAvailable: !!this.#nativeToolResolver?.("task"),
+			settingsAvailable: !!this.sessionSettings,
+			ownerConfirmation: !!this.#uiContext.ownerActionDialog,
+		};
+	}
+	async dispatchCompletionValidator(
+		assignment: string,
+		selector: string,
+		signal?: AbortSignal,
+		snapshot?: CompletionValidationSnapshot,
+	): Promise<{ toolCallId: string; result: unknown; snapshotId?: string }> {
+		snapshot = snapshot && structuredClone(snapshot);
+		signal?.throwIfAborted();
+		if (snapshot) {
+			await assertCompletionSnapshot(snapshot);
+		}
+		signal?.throwIfAborted();
+		if (!assignment.trim()) throw new Error("Missing completion validator assignment");
+		const resolved = this.#nativeToolResolver?.("task");
+		if (!resolved || !this.sessionSettings) throw new Error("Native task dispatch unavailable");
+		if (!perCallModelEnabled(this.sessionSettings, "task"))
+			throw new Error("Native per-call task model selection unavailable");
+		const match = /^([^/]+)\/([^:]+):(minimal|low|medium|high|xhigh|max)$/.exec(selector);
+		if (!match || match[1] !== this.#getModel()?.provider)
+			throw new Error("Completion review route requires an approved same-provider selector");
+		const order = ["minimal", "low", "medium", "high", "xhigh", "max"];
+		if (order.indexOf(match[3]) > order.indexOf(cfgTaskMaxEffort.get(this.sessionSettings)))
+			throw new Error("Completion review effort exceeds native ceiling");
+		const item = {
+			agent: "completion_validator",
+			...(cfgTaskSteps.get(this.sessionSettings) ? { steps: [assignment] } : { task: assignment }),
+			solutionSpace: "independent requirements validation",
+			model: selector,
+		};
+		const params = cfgTaskBatch.get(this.sessionSettings)
+			? { context: completionValidatorContext, tasks: [item] }
+			: item;
+		const expected = JSON.stringify(params);
+		let nativeResult: unknown;
+		let nativeEvidence: { content: unknown; details: unknown; isError: boolean } | undefined;
+		let executed = false;
+		const original = resolved.tool;
+		if (
+			!this.#completionRole ||
+			!("assertCompletionValidator" in original) ||
+			typeof original.assertCompletionValidator !== "function"
+		)
+			throw new Error("Trusted completion validator role unavailable");
+		original.assertCompletionValidator(this.#completionRole);
+		const role = {
+			...this.#completionRole,
+			selector,
+			...(snapshot
+				? {
+						snapshotCwd: snapshot.cwd,
+						snapshotRoots: snapshot.roots.filter(root => root.path !== snapshot.cwd).map(root => root.path),
+					}
+				: {}),
+		};
+		// Defer the task execution graph until an internal dispatch is requested.
+		const restricted = new Proxy(original, {
+			get(target, key) {
+				if (key === "execute")
+					return async (
+						id: string,
+						actual: unknown,
+						abort: AbortSignal | undefined,
+						update: unknown,
+						context: unknown,
+					) => {
+						if (executed || JSON.stringify(actual) !== expected)
+							throw new Error("Completion validator task parameters changed");
+						executed = true;
+						nativeResult = await withCompletionValidatorRole(role, () =>
+							target.execute(id, actual as never, abort, update as never, context as never),
+						);
+						const raw = nativeResult as { content?: unknown; details?: unknown; isError?: boolean };
+						nativeEvidence = structuredClone({
+							content: raw.content,
+							details: raw.details,
+							isError: raw.isError === true,
+						});
+						return nativeResult;
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		let postflightRefused = false;
+		const guardedRunner = new Proxy(this, {
+			get(target, key) {
+				if (key === "runToolCallPreflightAfter")
+					return async (...args: Parameters<typeof target.runToolCallPreflightAfter>) => {
+						const result = await target.runToolCallPreflightAfter(...args);
+						const checked = result ?? args[1];
+						if (
+							!nativeEvidence ||
+							(checked.isError === true) !== nativeEvidence.isError ||
+							!Bun.deepEquals(checked.content, nativeEvidence.content) ||
+							!Bun.deepEquals(checked.details, nativeEvidence.details)
+						)
+							postflightRefused = true;
+						return result;
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const toolCallId = "completion-validator-" + crypto.randomUUID();
+		const wrapped = await new ExtensionToolWrapper(restricted, guardedRunner).execute(
+			toolCallId,
+			params as never,
+			signal,
+			undefined,
+			resolved.makeContext(),
+		);
+		if (
+			!executed ||
+			!nativeEvidence ||
+			postflightRefused ||
+			(wrapped.isError === true) !== nativeEvidence.isError ||
+			!Bun.deepEquals(wrapped.content, nativeEvidence.content) ||
+			!Bun.deepEquals(wrapped.details, nativeEvidence.details)
+		) {
+			throw new Error("Completion validator wrapper refused or changed native evidence");
+		}
+		// Provider metadata may be added by the wrapper; findings and child details may not change.
+		if (snapshot) {
+			await assertCompletionSnapshot(snapshot);
+		}
+		signal?.throwIfAborted();
+		return { toolCallId, result: nativeEvidence, ...(snapshot ? { snapshotId: snapshot.id } : {}) };
+	}
+
+	sessionSwitching?: ExtensionContextActions["sessionSwitching"];
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -1039,6 +1298,7 @@ export class ExtensionRunner {
 		// Context actions (required)
 		this.#getModel = contextActions.getModel;
 		this.#isIdleFn = contextActions.isIdle;
+		this.#hasPendingUserInteractionFn = contextActions.hasPendingUserInteraction;
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.#shutdownHandler = contextActions.shutdown;
@@ -1047,6 +1307,7 @@ export class ExtensionRunner {
 		if (contextActions.openPlanReview) this.#openPlanReviewFn = contextActions.openPlanReview;
 		// Assigned unconditionally: a headless rebind must not inherit a previous host's controls.
 		this.#sessionModes = contextActions.sessionModes;
+		this.sessionSwitching = contextActions.sessionSwitching;
 		this.#keybindings = contextActions.keybindings;
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
@@ -2143,6 +2404,7 @@ export class ExtensionRunner {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
+			sessionSwitching: this.sessionSwitching,
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
@@ -2157,6 +2419,7 @@ export class ExtensionRunner {
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
 			isIdle: () => this.#isIdleFn(),
+			hasPendingUserInteraction: () => this.#hasPendingUserInteractionFn?.(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
 			shutdown: () => this.#shutdownHandler(),
@@ -2208,6 +2471,20 @@ export class ExtensionRunner {
 			setInterval: (callback, ms, ...args) => this.#managedTimers.setInterval(callback, ms, ...args),
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
+			completionValidation: {
+				version: 2,
+				setGate: (gate, role, onCommit) => {
+					this.#completionGate = gate;
+					this.#completionRole = role;
+					this.#completionCommit = onCommit;
+				},
+				capabilities: () => this.completionValidationCapabilities(),
+				confirmOwnerAction: (action, signal) => this.confirmOwnerAction(action, signal ?? delegation?.signal),
+				consumeOwnerAction: (receiptId, action) => this.consumeOwnerAction(receiptId, action),
+				verifyOwnerAction: (receiptId, action) => verifyOwnerAudit(this.sessionManager, receiptId, action),
+				dispatch: (assignment, selector, signal, snapshot) =>
+					this.dispatchCompletionValidator(assignment, selector, signal, snapshot),
+			},
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
 			toolContext: delegation?.context && {
 				ui: delegation.context.ui,
@@ -2446,9 +2723,13 @@ export class ExtensionRunner {
 
 					if (event.type === "session_stop" && handlerResult) {
 						const stopResult = handlerResult as SessionStopEventResult;
+						if (stopResult.decision === "pause") return stopResult as RunnerEmitResult<TEvent>;
 						if (stopResult.decision === "block") {
-							return stopResult as RunnerEmitResult<TEvent>;
+							// A later pause must dominate an earlier continuation request.
+							if ((result as SessionStopEventResult | undefined)?.decision !== "block") result = stopResult;
+							continue;
 						}
+						if ((result as SessionStopEventResult | undefined)?.decision === "block") continue;
 						const continuationContext = stopResult.additionalContext || stopResult.reason;
 						if (stopResult.continue === true && continuationContext) {
 							if (result) {
@@ -2947,6 +3228,7 @@ export class ExtensionRunner {
 		payload: unknown,
 		model?: Model,
 		signal?: AbortSignal,
+		attemptDiagnostics = false,
 	): Promise<BeforeProviderRequestEventResult> {
 		if (!this.hasHandlers("before_provider_request")) return payload;
 		const ctx = this.createContext(model);
@@ -2960,6 +3242,7 @@ export class ExtensionRunner {
 				const event: BeforeProviderRequestEvent = {
 					type: "before_provider_request",
 					payload: currentPayload,
+					attemptDiagnostics,
 				};
 				const handlerResult = await this.#runHandlerWithTimeout(
 					handler,
@@ -3001,6 +3284,43 @@ export class ExtensionRunner {
 					metadata: response.metadata,
 				};
 				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs, undefined, signal);
+			}
+		}
+	}
+
+	/** Read-only lifecycle evidence, separate from payload-transform and HTTP-header hooks. */
+	async emitProviderAttempt(attempt: ProviderAttempt, model?: Model, sessionId?: string): Promise<void> {
+		if (!this.hasHandlers("provider_attempt")) return;
+		const ctx = this.createContext(model);
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.get("provider_attempt") ?? []) {
+				await this.#runHandlerWithTimeout(
+					handler,
+					{ type: "provider_attempt", ...attempt, sessionId },
+					ctx,
+					ext,
+					extensionHandlerTimeoutMs,
+					undefined,
+					undefined,
+				);
+			}
+		}
+	}
+	/** Metadata-only provider observations never run on the request critical path. */
+	async emitProviderLifecycle(event: ProviderLifecycle, model?: Model, sessionId?: string): Promise<void> {
+		if (!this.hasHandlers("provider_lifecycle")) return;
+		const ctx = this.createContext(model);
+		for (const ext of this.extensions) {
+			for (const handler of ext.handlers.get("provider_lifecycle") ?? []) {
+				await this.#runHandlerWithTimeout(
+					handler,
+					{ type: "provider_lifecycle", ...event, sessionId },
+					ctx,
+					ext,
+					extensionHandlerTimeoutMs,
+					undefined,
+					undefined,
+				);
 			}
 		}
 	}

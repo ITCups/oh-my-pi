@@ -47,8 +47,13 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
-import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import {
+	createPersistedSubagentReviverFactory,
+	revivePersistedSubagent,
+	type PersistedReviveSpec,
+} from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { createTaskFamily, sealTaskFamily, type TaskFamilyContext } from "@oh-my-pi/pi-coding-agent/task/family-budget";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -202,6 +207,7 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
+	taskFamily?: TaskFamilyContext;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
@@ -214,6 +220,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		preparedExtensions: owner.preparedExtensions,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
+		taskFamily: owner.taskFamily,
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
@@ -346,6 +353,56 @@ afterEach(async () => {
 });
 
 describe("persisted subagent revival", () => {
+	it("fails closed before opening a cold child without live guarded lineage", async () => {
+		const create = vi.spyOn(sdkModule, "createAgentSession");
+		const spec = { settings: Settings.isolated({ "task.familyBudget": true }) } as PersistedReviveSpec;
+		await expect(revivePersistedSubagent(spec, createRef("not-opened"))).rejects.toThrow("lineage_unavailable");
+		expect(create).not.toHaveBeenCalled();
+	});
+	it("revives historical opt-out children without inventing lineage and excludes finite coverage", async () => {
+		const family = createTaskFamily("root-session");
+		const created = stubCreate();
+		try {
+			await revivePersisted({}, { taskFamily: family });
+			expect(created.spy).toHaveBeenCalledTimes(1);
+			expect(created.options?.taskFamily).toBeUndefined();
+			expect(() => sealTaskFamily(family)).toThrow("family_not_settled");
+		} finally {
+			await family.shutdown();
+		}
+	});
+
+	it("does not revive an unknown historical child in a guarded native family", async () => {
+		const family = createTaskFamily("root-session", undefined, true);
+		const created = stubCreate();
+		try {
+			await expect(
+				revivePersisted(
+					{},
+					{
+						taskFamily: family,
+						settings: Settings.isolated({ "task.familyBudget": true }),
+					},
+				),
+			).rejects.toThrow("lineage_unavailable");
+			expect(created.spy).not.toHaveBeenCalled();
+		} finally {
+			await family.shutdown();
+		}
+	});
+
+	it("cannot revive an untracked historical child after the opt-out observation is sealed", async () => {
+		const family = createTaskFamily("root-session");
+		const created = stubCreate();
+		sealTaskFamily(family);
+		try {
+			await expect(revivePersisted({}, { taskFamily: family })).rejects.toThrow("lineage_unavailable");
+			expect(created.spy).not.toHaveBeenCalled();
+		} finally {
+			await family.shutdown();
+		}
+	});
+
 	beforeEach(() => {
 		MCPManager.setInstance(fakeMcpManager(() => []));
 	});

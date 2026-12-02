@@ -35,7 +35,7 @@ import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
 import { formatOutputNotice } from "./output-meta-format";
-import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
+import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkOptions } from "./output-meta";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
@@ -603,7 +603,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		const outputSink = new OutputSink({
 			allocateArtifact: session.allocateOutputArtifact,
-			headBytes: resolveOutputSinkHeadBytes(session.settings),
+			...resolveOutputSinkOptions(session.settings),
 			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 			maxColumns: resolveOutputMaxColumns(session.settings),
 			onChunk: chunk => {

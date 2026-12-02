@@ -48,6 +48,7 @@ export * from "./modes";
 export * from "./ui/theme/service";
 // SDK for programmatic usage
 export * from "./sdk";
+export * from "./task/family-budget";
 export * from "./session/agent-session";
 // Auth and model registry
 export * from "./session/auth-storage";

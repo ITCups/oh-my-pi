@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Keep native Git subprocess launches hidden on Windows.
 - Commits made by the commit helper take their identity and run their hooks from the file `GIT_CONFIG_GLOBAL` names, as `git commit` does ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed `renderHtml` and `Reader` crashing or corrupting superscripts and subscripts after emphasized punctuation ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the built-in `sed` reading an escaped `\$` or `\^` in a regex as an anchor instead of a literal `$` or `^`, so `sed 's/\$/\\$/g'` appended `\$` to every line ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).

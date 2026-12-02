@@ -39,6 +39,13 @@ describe("/copy slash command", () => {
 			"Copied code block to clipboard",
 		],
 		[
+			"code",
+			[text("> ```py\r\n> \tprint('quoted    value')  \r\n> ```")],
+			"\tprint('quoted    value')  ",
+			"Copied code block to clipboard",
+		],
+		["code", [text("- example:\n  ```sh\n  printf ok\n")], "printf ok\n", "Copied code block to clipboard"],
+		[
 			"cmd",
 			[call("bash", { command: "echo old" }), call("eval", { language: "py", code: "print(42)" })],
 			"print(42)",

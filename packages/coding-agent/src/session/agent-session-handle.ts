@@ -24,6 +24,7 @@ import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { AgentDefinition } from "../task/types";
+import type { TaskFamilyContext } from "../task/family-budget";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
 import type { AgentSession } from "./agent-session";
@@ -115,6 +116,7 @@ export interface AgentModelSelectionState {
 export interface AgentSessionHandle {
 	/** Cross-thread identity token: `${homeThreadId}:${snowflake}`, unique per session object. */
 	readonly instanceKey: string;
+	readonly taskFamily?: TaskFamilyContext;
 	/** Agent loop pause flag and live state. */
 	readonly agent: AgentSessionLoopHandle;
 	/** Session-manager reads. */
@@ -329,14 +331,18 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Thinking levels selectable for the current model. */
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[];
 	/** Set the thinking level, optionally persisting it. */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
+	setThinkingLevel(
+		level: ConfiguredThinkingLevel | undefined,
+		persist?: boolean,
+		origin?: "owner" | "extension" | "native" | "unknown",
+	): void;
 	/** Advance to the next thinking level. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	/** Switch model without persisting it as the default. */
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; origin?: "owner" | "extension" | "native" | "unknown" },
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;

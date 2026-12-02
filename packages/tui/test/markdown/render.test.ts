@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { cellGrid, firstCellDiff, plainRows } from "../../src/testing/cells";
+import { cellGrid, cellRow, firstCellDiff, plainRows } from "../../src/testing/cells";
 import {
 	EXTENSION_LINK_ID,
 	type MarkdownOptions,
@@ -8,6 +8,7 @@ import {
 	takeExtensionLinks,
 } from "../../src/text/markdown";
 import { setMarkdownLook } from "../../src/text/markdown/look";
+import { stripEscapes } from "../../src/text/ansi";
 import { visibleWidth } from "../../src/text/width";
 import { loadThemeSync } from "../../src/theme";
 
@@ -178,6 +179,82 @@ describe("layout", () => {
 			expect(literal.join("")).toBe(`${long}EOF`);
 			expect(literal.length).toBeGreaterThan(2);
 		}
+	});
+
+	it("hard-wraps literal code without losing indentation, quoted spaces or trailing spaces in containers", () => {
+		const code = '  result = "alpha    beta    gamma"  ';
+		const fence = `\`\`\`py\n${code}\n\`\`\``;
+		const chunks = Array.from({ length: Math.ceil(code.length / 12) }, (_, index) =>
+			code.slice(index * 12, (index + 1) * 12),
+		);
+		for (const source of [
+			fence,
+			`- example:\n\n${fence
+				.split("\n")
+				.map(line => `  ${line}`)
+				.join("\n")}`,
+			fence
+				.split("\n")
+				.map(line => `> ${line}`)
+				.join("\n"),
+		]) {
+			const rows = render(source, 12, { paddingX: 1, codeIndent: 0, codeFrame: false }).map(stripEscapes);
+			const opener = rows.findIndex(row => row.includes("```"));
+			const closer = rows.findIndex((row, index) => index > opener && row.includes("```"));
+			const body = rows.slice(opener + 1, closer);
+			// renderMarkdown returns full terminal rows, including right-edge filler.
+			// Compare every cell without trimming: the source's final space must occupy its own fourth row.
+			expect(body).toEqual(chunks.map(chunk => chunk.padEnd(12, " ")));
+			expect(body.map((row, index) => row.slice(0, chunks[index]!.length)).join("")).toBe(code);
+			expect(body.every(row => visibleWidth(row) === 12)).toBe(true);
+		}
+	});
+
+	it("keeps literal-code graphemes whole across hard-wrap boundaries", () => {
+		const code = '  漢字e\u0301👩‍💻 "alpha    beta"  ';
+		const rows = render(`\`\`\`\n${code}\n\`\`\``, 8, { codeIndent: 0, codeFrame: false })
+			.map(stripEscapes)
+			.slice(1, -1);
+		// Seven cells precede the two-cell emoji: the first row has one filler cell, not a split grapheme.
+		const chunks = ["  漢字e\u0301", '👩‍💻 "alph', "a    bet", 'a"  '];
+		expect(chunks.join("")).toBe(code);
+		expect(rows).toEqual(chunks.map(chunk => chunk + " ".repeat(8 - visibleWidth(chunk))));
+		const boundaries = new Set([0]);
+		for (const part of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(code)) {
+			boundaries.add(part.index + part.segment.length);
+		}
+		let end = 0;
+		for (let index = 0; index < rows.length; index++) {
+			// Remove only the explicitly expected terminal filler, retaining all source whitespace.
+			const content = rows[index]!.slice(0, chunks[index]!.length);
+			end += content.length;
+			expect(boundaries.has(end)).toBe(true);
+			expect(visibleWidth(rows[index]!)).toBe(8);
+		}
+		expect(rows.map((row, index) => row.slice(0, chunks[index]!.length)).join("")).toBe(code);
+	});
+
+	it("isolates literal-code OSC 8 links from neighboring whitespace across hard wraps", () => {
+		const url = "https://example.com/long/path";
+		const code = `  before ${url} after  `;
+		const rows = render(`\`\`\`\n${code}\n\`\`\``, 12, { codeIndent: 0, codeFrame: false, hyperlinks: true }).slice(
+			1,
+			-1,
+		);
+		const chunks = Array.from({ length: Math.ceil(code.length / 12) }, (_, index) =>
+			code.slice(index * 12, (index + 1) * 12),
+		);
+		expect(rows.map(stripEscapes)).toEqual(chunks.map(chunk => chunk.padEnd(12, " ")));
+		expect(rows.map((row, index) => stripEscapes(row).slice(0, chunks[index]!.length)).join("")).toBe(code);
+		// cellGrid intentionally drops undecorated trailing blanks; cellRow retains every rendered cell.
+		const targets = rows.flatMap(row => cellRow(row).map(cell => cell.link || null));
+		// Check source whitespace and actual terminal filler alike for URL link bleed.
+		const padded = code.padEnd(chunks.length * 12, " ");
+		expect(targets).toEqual(
+			[...padded].map((_, index) =>
+				index >= code.indexOf(url) && index < code.indexOf(url) + url.length ? url : null,
+			),
+		);
 	});
 });
 

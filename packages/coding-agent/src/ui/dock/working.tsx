@@ -43,6 +43,8 @@ export type WorkingVariant =
 			readonly delayMs: number;
 			/** Why the last attempt failed (one line), if known. */
 			readonly reason?: string;
+			readonly recoveryElapsedMs?: number;
+			readonly recoveryRemainingMs?: number;
 	  }
 	| { readonly kind: "compaction" };
 
@@ -98,7 +100,10 @@ function oneRow(text: string): string {
 export function workingLabel(spec: WorkingSpec): string {
 	const variant = spec.variant;
 	if (variant?.kind === "retry") {
-		const attempt = `Retrying · attempt ${variant.attempt} of ${variant.max}`;
+		const attempt =
+			variant.recoveryRemainingMs === undefined
+				? `Retrying · attempt ${variant.attempt} of ${variant.max}`
+				: `Reconnecting · attempt ${variant.attempt}`;
 		return variant.reason ? `${attempt} · ${variant.reason}` : attempt;
 	}
 	return oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
@@ -112,7 +117,11 @@ export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: s
 		variant === undefined || spec.interruptKey === undefined ? "" : ` (${keyLabel(spec.interruptKey)} to cancel)`;
 	if (variant?.kind === "retry") {
 		const remaining = Math.max(0, variant.delayMs - (now - spec.startedAt));
-		const wait = `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`;
+		const elapsed = Math.max(0, now - spec.startedAt);
+		const wait =
+			variant.recoveryRemainingMs === undefined
+				? `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`
+				: `Reconnecting · attempt ${variant.attempt} in ${formatDuration(remaining)} · ${formatDuration((variant.recoveryElapsedMs ?? 0) + elapsed)} elapsed, ${formatDuration(Math.max(0, variant.recoveryRemainingMs - elapsed))} recovery left`;
 		return `${variant.reason ? `${wait} · ${variant.reason}` : `${wait}…`}${cancel}`;
 	}
 	const label = oneRow(typeof spec.label === "function" ? spec.label() : spec.label);

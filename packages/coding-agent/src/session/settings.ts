@@ -847,6 +847,29 @@ export const cfgRetryMaxRetries = register({
 
 export const cfgRetryBaseDelayMs = register({ id: "retry.baseDelayMs", type: "number", default: 500 });
 
+export const cfgRetryTransportRecoveryWindowMs = register({
+	id: "retry.transportRecoveryWindowMs",
+	type: "number",
+	default: 0,
+	validate: raw => {
+		if (raw === undefined || (typeof raw === "number" && Number.isFinite(raw) && raw >= 0)) return;
+		throw new Error("Invalid retry.transportRecoveryWindowMs: expected finite nonnegative milliseconds.");
+	},
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Connection Recovery Window",
+		description:
+			"Retry safely replayable connection failures on the same model for this many milliseconds instead of using the attempt limit. 0 keeps count-based retries. Certificate failures remain terminal; this is not a request timeout.",
+		options: [
+			{ value: "0", label: "Attempt limit" },
+			{ value: "60000", label: "1 minute" },
+			{ value: "120000", label: "2 minutes" },
+			{ value: "300000", label: "5 minutes" },
+		],
+	},
+});
+
 export const cfgRetryMaxDelayMs = register({
 	id: "retry.maxDelayMs",
 	type: "number",
@@ -1031,6 +1054,7 @@ export const cfgRetry = combine({
 	maxRetries: cfgRetryMaxRetries,
 	baseDelayMs: cfgRetryBaseDelayMs,
 	maxDelayMs: cfgRetryMaxDelayMs,
+	transportRecoveryWindowMs: cfgRetryTransportRecoveryWindowMs,
 	waitForUsageReset: cfgRetryWaitForUsageReset,
 	modelFallback: cfgRetryModelFallback,
 	fallbackOn: cfgRetryFallbackOn,

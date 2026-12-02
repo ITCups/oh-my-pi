@@ -599,10 +599,14 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Applied to the mirror at once; the home worker applies it (with clamping) and its next patch reconciles. */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void {
+	setThinkingLevel(
+		level: ConfiguredThinkingLevel | undefined,
+		persist?: boolean,
+		origin?: "owner" | "extension" | "native" | "unknown",
+	): void {
 		this.#view = { ...this.#view, configuredThinkingLevel: level, isAutoThinking: level === AUTO_THINKING };
 		if (level !== AUTO_THINKING) this.#state = { ...this.#state, thinkingLevel: level };
-		this.#notify("setThinkingLevel", level, persist);
+		this.#notify("setThinkingLevel", level, persist, origin);
 	}
 
 	/** Next selector in the mirrored cycle order (off → auto → minimal..max → off), applied like {@link setThinkingLevel}. */
@@ -621,7 +625,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; origin?: "owner" | "extension" | "native" | "unknown" },
 	): Promise<void> {
 		return this.#command("setModelTemporary", toWireData(model), thinkingLevel, options);
 	}

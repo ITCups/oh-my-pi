@@ -449,6 +449,22 @@ let runningCommand: string | undefined;
 
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
+	if (argv.length === 1 && argv[0] === "--capabilities") {
+		process.stdout.write(
+			JSON.stringify({
+				schema: 1,
+				capabilities: [
+					"completion-validation-native-v1",
+					"completion-validation-native-v2",
+					"transport-recovery-v1",
+					"guarded-model-switch-v1",
+					"task-family-budget-v1",
+					"task-spawn-identity-v1",
+				],
+			}) + "\n",
+		);
+		return;
+	}
 	// `omp zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
 	// `--profile`, `-c` included), so it dispatches before profile bootstrap,
 	// prepaint, network setup and the command table.

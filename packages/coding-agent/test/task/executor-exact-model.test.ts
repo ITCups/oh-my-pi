@@ -1,3 +1,4 @@
+import { createTaskFamily } from "@oh-my-pi/pi-coding-agent/task/family-budget";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
@@ -31,7 +32,8 @@ let runs = 0;
 /** Runs a bundled `worker` on `perCallModel` through the real executor, with `model` as the only registry entry. */
 async function runWorker(options: {
 	model: Model;
-	perCallModel: string;
+	perCallModel?: string;
+	guardedModel?: string;
 	effort?: TaskEffort;
 	spawnHookModel?: string;
 	settings?: Settings;
@@ -75,6 +77,14 @@ async function runWorker(options: {
 		getSessionAgents: () => [],
 		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
 	});
+	if (options.guardedModel) {
+		const family = createTaskFamily(`guard-${run}`, undefined, true);
+		session.taskFamily = family;
+		session.getSessionId = () => family.sessionId;
+		session.getActiveModel = () => model;
+		session.emitBeforeSubagentSpawn = async () => ({ model: options.guardedModel });
+		cleanups.push(() => family.shutdown());
+	}
 	const execution = await runStructuredSubagent({
 		session,
 		invocationKind: "task",
@@ -102,6 +112,29 @@ describe("per-call exact selection after background discovery", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		for (const cleanup of cleanups.splice(0)) await cleanup();
+	});
+
+	it("keeps extension-routed guarded spawns exact with fallback and prewalk disabled", async () => {
+		const model = createMockModel({ id: "guarded-model", handler: () => ({ content: ["Guarded answer."] }) });
+		let created: sdk.CreateAgentSessionOptions | undefined;
+		const result = await runWorker({
+			model,
+			guardedModel: `mock/${model.id}`,
+			setup: () => {
+				const create = sdk.createAgentSession;
+				vi.spyOn(sdk, "createAgentSession").mockImplementation(options => {
+					created ??= options;
+					return create(options);
+				});
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe("Guarded answer.");
+		expect(model.calls).toHaveLength(1);
+		expect(created?.disableModelFallback).toBe(true);
+		expect(created?.disableServerSideFallback).toBe(true);
+		expect(created?.prewalk).toBeUndefined();
+		expect(created?.taskFamily?.depth).toBe(1);
 	});
 
 	it.each([false, true])("holds exact selection through cold discovery (%s)", async exact => {

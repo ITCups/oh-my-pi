@@ -149,7 +149,7 @@ function joinProse(pieces: readonly ProsePiece[]): string {
 		text += piece.text;
 		afterReply = piece.reply;
 	}
-	return text.trim();
+	return text;
 }
 
 function assistantText(entry: TranscriptEntryLike): string {
@@ -181,9 +181,9 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 	const blocks: CopyBlock[] = [];
 	const links: CopyBlock[] = [];
 	const seen = new Set<string>();
-	const walk = (tokens: readonly MarkdownToken[] | undefined, top: boolean): void => {
+	const walk = (tokens: readonly MarkdownToken[] | undefined): void => {
 		for (const token of tokens ?? []) {
-			if (top && token.type === "code" && token.codeBlockStyle !== "indented") {
+			if (token.type === "code" && token.codeBlockStyle !== "indented") {
 				const lang = (token.lang ?? "").trim();
 				blocks.push({
 					label: lang ? `${lang} code` : "code",
@@ -194,9 +194,9 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 				});
 				continue;
 			}
-			if (top && token.type === "blockquote") {
-				blocks.push({ label: "quote", content: (token.text ?? "").replace(/\n+$/, ""), entry, kind: "quote" });
-				walk(token.tokens, false);
+			if (token.type === "blockquote") {
+				blocks.push({ label: "quote", content: token.text ?? "", entry, kind: "quote" });
+				walk(token.tokens);
 				continue;
 			}
 			if (token.type === "link" && token.href && /^https?:\/\//i.test(token.href) && !seen.has(token.href)) {
@@ -209,12 +209,11 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 					href: token.href,
 				});
 			}
-			if (token.type === "list") walk(token.items, top);
-			else if (token.type === "list_item") walk(token.tokens, top);
-			else walk(token.tokens, false);
+			if (token.type === "list") walk(token.items);
+			else walk(token.tokens);
 		}
 	};
-	walk(lexMarkdown(text) as unknown as MarkdownToken[], true);
+	walk(lexMarkdown(text, { preserveCodeSource: true }) as unknown as MarkdownToken[]);
 	return [...blocks, ...links];
 }
 
@@ -270,7 +269,7 @@ export function targetCopy(target: Target, blocks: readonly CopyBlock[]): { cont
 			return { content: textContent(message.content as never, "\n"), label: "user message" };
 		case "assistant": {
 			const text = turnProse(target);
-			if (text) return { content: text, label: "assistant message" };
+			if (text.trim()) return { content: text, label: "assistant message" };
 			break;
 		}
 		case "toolResult": {

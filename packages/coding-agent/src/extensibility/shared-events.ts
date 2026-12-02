@@ -252,6 +252,8 @@ export interface AgentStartEvent {
 export interface AgentEndEvent {
 	type: "agent_end";
 	messages: AgentMessage[];
+	/** True only while the same owner turn remains fully settled after stop guards. */
+	readonly stopGuardsSettled?: boolean;
 	/**
 	 * When true, this is not a terminal settle: an automatic continuation is
 	 * scheduled, or background work may resume the session. See
@@ -640,8 +642,8 @@ export interface SessionStopEventResult {
 	continue?: boolean;
 	/** OMP-native model-visible context for the continuation */
 	additionalContext?: string;
-	/** Claude/Codex-compatible block decision; maps to a continuation */
-	decision?: "block";
+	/** Pause dominates continuations; block requests a bounded continuation. */
+	decision?: "block" | "pause";
 	/** Claude/Codex-compatible model-visible continuation reason */
 	reason?: string;
 }

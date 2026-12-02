@@ -59,6 +59,7 @@ import {
 	withAnthropicCompactionPreserveData,
 } from "./anthropic";
 import {
+	type CompactionRequestObserver,
 	buildCompactionV2Request,
 	buildCompactionV2RequestFromBody,
 	getCompactionV2PreserveData,
@@ -732,6 +733,7 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
  * If previousSummary is provided, uses the update prompt to merge.
  */
 export interface SummaryOptions {
+	onRemoteCompactionAttempt?: CompactionRequestObserver;
 	promptOverride?: string;
 	extraContext?: string[];
 	/** Additional summary context fetched only when a compaction request consumes it. */
@@ -1067,18 +1069,27 @@ async function requestRemoteSummary(
 	signal: AbortSignal | undefined,
 	options: SummaryOptions,
 ): Promise<string> {
-	const remote = await withAuth(
-		apiKey,
-		key =>
-			requestRemoteCompaction(
-				endpoint,
-				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-				signal,
-				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
-			),
-		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
-	);
-	return remote.summary;
+	const attemptId = crypto.randomUUID();
+	let observed = false;
+	try {
+		const remote = await withAuth(
+			apiKey,
+			key =>
+				requestRemoteCompaction(
+					endpoint,
+					{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
+					signal,
+					{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+				),
+			{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+		);
+		observed = true;
+		options.onRemoteCompactionAttempt?.(model, attemptId, undefined, "completed");
+		return remote.summary;
+	} catch (error) {
+		if (!observed) options.onRemoteCompactionAttempt?.(model, attemptId, undefined, "failed");
+		throw error;
+	}
 }
 
 /** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
@@ -1894,6 +1905,7 @@ export async function compact(
 		buildProviderContext: options?.buildProviderContext,
 		isUserAuthored: options?.isUserAuthored,
 		telemetry: options?.telemetry,
+		onRemoteCompactionAttempt: options?.onRemoteCompactionAttempt,
 		// Honor /model thinking selection on every fan-out summarizer.
 		// Without this propagation, generateSummary / generateTurnPrefixSummary
 		// see options?.thinkingLevel === undefined and resolveCompactionEffort
@@ -2167,6 +2179,7 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						onAttempt: summaryOptions.onRemoteCompactionAttempt,
 					}),
 				{ signal },
 			);
@@ -2222,22 +2235,42 @@ export async function compact(
 			const startedAt = Date.now();
 			const { usage, ...remote } = await withAuth(
 				apiKey,
-				key =>
-					requestOpenAiRemoteCompaction(
-						model,
-						key,
-						remoteHistory,
-						summaryOptions.remoteSystemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT,
-						signal,
-						{
-							fetch: summaryOptions.fetch,
-							sessionId: summaryOptions.sessionId,
-							promptCacheKey: summaryOptions.remotePromptCacheKey,
-							providerSessionState: summaryOptions.providerSessionState,
-							codexCompaction: summaryOptions.codexCompaction,
-							rewriteOutputs,
-						},
-					),
+				async key => {
+					const attemptId = crypto.randomUUID();
+					let observed = false;
+					let observedUsage: Parameters<CompactionRequestObserver>[2];
+					try {
+						const result = await requestOpenAiRemoteCompaction(
+							model,
+							key,
+							remoteHistory,
+							summaryOptions.remoteSystemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT,
+							signal,
+							{
+								fetch: summaryOptions.fetch,
+								sessionId: summaryOptions.sessionId,
+								promptCacheKey: summaryOptions.remotePromptCacheKey,
+								providerSessionState: summaryOptions.providerSessionState,
+								codexCompaction: summaryOptions.codexCompaction,
+								onUsage: usage => {
+									observedUsage = usage;
+								},
+								rewriteOutputs,
+							},
+						);
+						observed = true;
+						summaryOptions.onRemoteCompactionAttempt?.(
+							model,
+							attemptId,
+							observedUsage ?? result.usage,
+							"completed",
+						);
+						return result;
+					} catch (error) {
+						if (!observed) summaryOptions.onRemoteCompactionAttempt?.(model, attemptId, observedUsage, "failed");
+						throw error;
+					}
+				},
 				{ signal },
 			);
 			reportRemoteUsage(usage, startedAt);

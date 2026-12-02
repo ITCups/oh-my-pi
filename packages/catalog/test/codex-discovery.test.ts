@@ -462,21 +462,22 @@ describe("Codex model discovery", () => {
 		});
 	});
 
-	it("keeps the plain route through authoritative discovery that advertises only the `-wm` slug", async () => {
-		// No artificial static input: the bundled Codex catalog licenses the plain-route synthesis.
-		const result = await resolveCodex(stubFetch(() => Response.json({ models: [{ slug: "gpt-5.6-luna-wm" }] })));
-		const ids = result.models.map(model => model.id);
-		expect(ids).toContain("gpt-5.6-luna");
-		expect(ids).toContain("gpt-5.6-luna-wm");
-		// The configured plain id binds by exact id, not through the `-wm` fuzzy match.
-		expect(resolveProviderModelReference("openai-codex", "gpt-5.6-luna", result.models)).toMatchObject({
-			id: "gpt-5.6-luna",
-			provider: "openai-codex",
-		});
-		expect(resolveProviderModelReference("openai-codex", "gpt-5.6-luna-wm", result.models)?.id).toBe(
-			"gpt-5.6-luna-wm",
-		);
-	});
+	it.each(["gpt-5.6-luna", "gpt-6.1-terra"])(
+		"keeps exact plain %s resolution through worker-only discovery",
+		async modelId => {
+			const result = await resolveCodex(stubFetch(() => Response.json({ models: [{ slug: `${modelId}-wm` }] })));
+			const ids = result.models.map(model => model.id);
+			expect(ids).toContain(modelId);
+			expect(ids).toContain(`${modelId}-wm`);
+			expect(resolveProviderModelReference("openai-codex", modelId, result.models)).toMatchObject({
+				id: modelId,
+				provider: "openai-codex",
+			});
+			expect(resolveProviderModelReference("openai-codex", `${modelId}-wm`, result.models)?.id).toBe(
+				`${modelId}-wm`,
+			);
+		},
+	);
 
 	it.each([
 		// The official backend never falls back to the Web roster at `/models`.

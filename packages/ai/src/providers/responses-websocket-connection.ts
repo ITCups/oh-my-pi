@@ -390,6 +390,11 @@ export class ResponsesWebSocketConnection {
 		signal?: AbortSignal,
 		observer?: (event: RawSseEvent) => void,
 		onOwned?: () => void,
+		evidence?: {
+			serialize(frame: Record<string, unknown>): string;
+			onDispatch?(payload: string): void;
+			observe?(event: Record<string, unknown>, discarded: boolean): void;
+		},
 	): AsyncGenerator<Record<string, unknown>> {
 		if (!this.isOpen())
 			throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable");
@@ -408,7 +413,7 @@ export class ResponsesWebSocketConnection {
 		try {
 			onOwned?.();
 			this.#streamObserver = observer;
-			if ("send" in exchange) this.#dropStaleFrames();
+			if ("send" in exchange) this.#dropStaleFrames(event => evidence?.observe?.(event, true));
 			signal?.addEventListener("abort", onAbort, { once: true });
 			if (signal?.aborted) onAbort();
 			if ("send" in exchange) {
@@ -424,7 +429,7 @@ export class ResponsesWebSocketConnection {
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
-				this.sendControl(exchange.send);
+				this.sendControl(exchange.send, evidence?.serialize(exchange.send), evidence?.onDispatch);
 			}
 			let sawFirstEvent = false;
 			let lastProgressAt = Date.now();
@@ -496,6 +501,7 @@ export class ResponsesWebSocketConnection {
 					eventType === "response.incomplete" ||
 					eventType === "response.failed" ||
 					eventType === "error";
+				evidence?.observe?.(next, false);
 				yield next;
 				if (terminal) break;
 			}
@@ -509,8 +515,8 @@ export class ResponsesWebSocketConnection {
 		}
 	}
 
-	sendControl(frame: Record<string, unknown>): void {
-		const payload = JSON.stringify(frame);
+	sendControl(frame: Record<string, unknown>, serialized?: string, onDispatch?: (payload: string) => void): void {
+		const payload = serialized ?? JSON.stringify(frame);
 		notifyFrame(this.#streamObserver, frame, payload, "→");
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
@@ -519,6 +525,7 @@ export class ResponsesWebSocketConnection {
 			});
 		}
 		try {
+			onDispatch?.(payload);
 			socket.send(payload);
 		} catch (error) {
 			throw new ResponsesWebSocketTransportError(
@@ -630,10 +637,11 @@ export class ResponsesWebSocketConnection {
 		this.#retire(error, closeReason);
 	}
 
-	#dropStaleFrames(): void {
+	#dropStaleFrames(onDiscard?: (event: Record<string, unknown>) => void): void {
 		let retained = 0;
 		for (const item of this.#queue) {
 			if (item instanceof Error) this.#queue[retained++] = item;
+			else onDiscard?.(item);
 		}
 		this.#queue.length = retained;
 	}

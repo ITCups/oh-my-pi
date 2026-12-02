@@ -97,18 +97,19 @@ export interface OutputSinkOptions {
 	 */
 	allocateArtifact?: ArtifactAllocator;
 	/**
-	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
-	 * window and rolling tail window share this budget, so a composed
-	 * `dump()` body never exceeds it (plus the elision marker).
+	 * Raw output byte threshold that starts artifact storage. Default DEFAULT_MAX_BYTES.
+	 * Explicit head/tail preview windows are independent; output below the threshold stays complete.
 	 */
 	spillThreshold?: number;
 	/**
 	 * When > 0, the sink keeps the first `headBytes` of output in addition to
-	 * the rolling tail window. Output between the two windows is elided
-	 * (middle elision). Clamped to `spillThreshold / 2` so the tail keeps at
-	 * least half the inline budget. Default 0 = tail-only behavior.
+	 * the rolling tail window. Explicit tail windows are independent of the
+	 * spill trigger. Without `tailBytes`, the legacy shared inline cap applies.
 	 */
 	headBytes?: number;
+	/** Inline tail byte/line windows after the spill threshold is crossed. */
+	tailBytes?: number;
+	tailLines?: number;
 	/**
 	 * Per-line byte cap. When > 0, lines wider than `maxColumns` bytes are
 	 * truncated with an ellipsis at write time; remaining bytes up to the next
@@ -978,6 +979,8 @@ export class OutputSink {
 	#allocateArtifact?: ArtifactAllocator;
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
+	readonly #tailLimit: number;
+	readonly #tailLineLimit: number;
 	readonly #onChunk?: (chunk: string) => void;
 	readonly #chunkThrottleMs: number;
 	readonly #maxColumns: number;
@@ -1005,6 +1008,8 @@ export class OutputSink {
 			allocateArtifact,
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
+			tailBytes,
+			tailLines = Number.POSITIVE_INFINITY,
 			maxColumns = 0,
 			onChunk,
 			chunkThrottleMs = 0,
@@ -1013,7 +1018,12 @@ export class OutputSink {
 		} = options ?? {};
 		this.#allocateArtifact = allocateArtifact;
 		this.#spillThreshold = spillThreshold;
-		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
+		this.#headLimit = Math.max(
+			0,
+			tailBytes === undefined ? Math.min(headBytes, Math.floor(spillThreshold / 2)) : headBytes,
+		);
+		this.#tailLimit = Math.max(0, tailBytes ?? spillThreshold - this.#headLimit);
+		this.#tailLineLimit = Math.max(0, tailLines);
 		this.#maxColumns = Math.max(0, maxColumns);
 		this.#onChunk = onChunk;
 		this.#chunkThrottleMs = chunkThrottleMs;
@@ -1121,7 +1131,7 @@ export class OutputSink {
 		// prior chunk already started the spill.
 		if (
 			this.#allocateArtifact &&
-			(this.#spilling || substituted || cappedThisChunk || this.#willOverflow(cappedBytes))
+			(this.#spilling || substituted || cappedThisChunk || this.#totalBytes > this.#spillThreshold)
 		) {
 			this.#writeToFile(chunk);
 		}
@@ -1243,23 +1253,10 @@ export class OutputSink {
 		return true;
 	}
 
-	// The rolling tail budget is whatever the head window has not consumed of
-	// the inline budget: `spillThreshold - #headBytes`. While the head window
-	// fills it shrinks toward `spillThreshold - headLimit`; after `replace()`
-	// (head cleared) it grows back to the full threshold. This keeps
-	// `head + tail <= spillThreshold`, so the composed dump body fits the
-	// inline byte cap by construction.
-
-	#willOverflow(dataBytes: number): boolean {
-		// Triggers file mirroring as soon as the next chunk would push us over
-		// the tail budget — i.e. the first byte that could be lost from memory.
-		return this.#bufferBytes + dataBytes > this.#spillThreshold - this.#headBytes;
-	}
-
 	#pushTail(chunk: string, dataBytes: number): void {
 		if (dataBytes === 0) return;
 
-		const threshold = Math.max(0, this.#spillThreshold - this.#headBytes);
+		const threshold = Math.max(this.#tailLimit, this.#spillThreshold - this.#headBytes);
 		const willOverflow = this.#bufferBytes + dataBytes > threshold;
 
 		if (!willOverflow) {
@@ -1292,7 +1289,7 @@ export class OutputSink {
 	#trimTail(): void {
 		if (!this.#tailUntrimmed) return;
 		this.#tailUntrimmed = false;
-		const threshold = Math.max(0, this.#spillThreshold - this.#headBytes);
+		const threshold = Math.max(this.#tailLimit, this.#spillThreshold - this.#headBytes);
 		if (this.#bufferBytes <= threshold) return;
 		const { text, bytes } = truncateTailBytes(this.#buffer, threshold);
 		this.#buffer = text;
@@ -1589,13 +1586,33 @@ export class OutputSink {
 		outputLines: number;
 		elidedBytes?: number;
 		elidedLines?: number;
+		truncated?: boolean;
 	} {
 		this.#trimTail();
 		const totalLines = this.#sawData ? this.#totalLines + 1 : 0;
-		const headBytes = this.#headBytes;
-		const tailBuf = this.#buffer;
-		const tailBytes = this.#bufferBytes;
-		const headLines = this.#headLines + (headBytes > 0 && !this.#head.endsWith("\n") ? 1 : 0);
+		let head = this.#head;
+		let tailBuf = this.#buffer;
+		let previewTruncated = false;
+		let headLineAligned = false;
+		let tailLineAligned = false;
+		// Keep sub-threshold output complete. Once spilled, preview and dump share
+		// the configured windows; the artifact still owns every original chunk.
+		if (this.#totalBytes > this.#spillThreshold) {
+			if (head.length > 0 && this.#tailLineLimit !== Number.POSITIVE_INFINITY) {
+				const retained = truncateHead(head, { maxBytes: this.#headLimit, maxLines: this.#tailLineLimit });
+				head = retained.content;
+				headLineAligned = retained.truncated === true && retained.lastLinePartial !== true;
+			}
+			if (this.#bufferBytes > this.#tailLimit || this.#tailLineLimit !== Number.POSITIVE_INFINITY) {
+				const retained = truncateTail(tailBuf, { maxBytes: this.#tailLimit, maxLines: this.#tailLineLimit });
+				tailBuf = retained.content;
+				previewTruncated = retained.truncated === true;
+				tailLineAligned = previewTruncated && retained.partialByteWindows !== true;
+			}
+		}
+		const headBytes = head === this.#head ? this.#headBytes : Buffer.byteLength(head, "utf-8");
+		const tailBytes = tailBuf === this.#buffer ? this.#bufferBytes : Buffer.byteLength(tailBuf, "utf-8");
+		const headLines = head.length > 0 ? countNewlines(head) + (head.endsWith("\n") ? 0 : 1) : 0;
 		const tailLines = tailBuf.length > 0 ? countNewlines(tailBuf) + 1 : 0;
 
 		// Bytes that survived the column cap. Middle elision operates on these,
@@ -1606,22 +1623,23 @@ export class OutputSink {
 			// Middle was elided. Emit head + marker + tail, each window cut back to whole lines (a window that is one
 			// line fragment stays as is): a line split at the marker reads as two lines, and the counts below would
 			// no longer name the source lines shown.
-			const headCut = this.#head.endsWith("\n") ? -1 : this.#head.lastIndexOf("\n");
-			const head = headCut >= 0 ? this.#head.slice(0, headCut + 1) : this.#head;
+			const headCut = headLineAligned || head.endsWith("\n") ? -1 : head.lastIndexOf("\n");
+			const keptHead = headCut >= 0 ? head.slice(0, headCut + 1) : head;
 			const tailCut = tailBuf.indexOf("\n");
-			const tail = tailCut >= 0 && tailCut < tailBuf.length - 1 ? tailBuf.slice(tailCut + 1) : tailBuf;
-			const keptHeadBytes = head === this.#head ? headBytes : Buffer.byteLength(head, "utf-8");
+			const tail =
+				!tailLineAligned && tailCut >= 0 && tailCut < tailBuf.length - 1 ? tailBuf.slice(tailCut + 1) : tailBuf;
+			const keptHeadBytes = keptHead === head ? headBytes : Buffer.byteLength(keptHead, "utf-8");
 			const keptTailBytes = tail === tailBuf ? tailBytes : Buffer.byteLength(tail, "utf-8");
-			const keptHeadLines = head === this.#head ? headLines : countNewlines(head);
+			const keptHeadLines = keptHead === head ? headLines : countNewlines(keptHead);
 			const keptTailLines = tail === tailBuf ? tailLines : countNewlines(tail) + 1;
 			const elidedBytes = Math.max(0, effectiveTotalBytes - keptHeadBytes - keptTailBytes);
 			const elidedLines = Math.max(0, totalLines - keptHeadLines - keptTailLines);
 			const marker = formatMiddleElisionMarker(elidedLines, elidedBytes);
 			const markerBytes = Buffer.byteLength(marker, "utf-8");
-			const headSep = head.endsWith("\n") ? "" : "\n";
+			const headSep = keptHead.endsWith("\n") ? "" : "\n";
 			const tailSep = tail.startsWith("\n") ? "" : "\n";
 			return {
-				body: `${head}${headSep}${marker}${tailSep}${tail}`,
+				body: `${keptHead}${headSep}${marker}${tailSep}${tail}`,
 				outputBytes: keptHeadBytes + markerBytes + keptTailBytes + headSep.length + tailSep.length,
 				outputLines: keptHeadLines + 1 + keptTailLines,
 				elidedBytes,
@@ -1630,14 +1648,14 @@ export class OutputSink {
 		}
 		if (headBytes > 0) {
 			// Head + tail combine into the full buffered output (no overlap or elision).
-			const body = `${this.#head}${tailBuf}`;
+			const body = `${head}${tailBuf}`;
 			return {
 				body,
 				outputBytes: headBytes + tailBytes,
 				outputLines: body.length > 0 ? countNewlines(body) + 1 : 0,
 			};
 		}
-		return { body: tailBuf, outputBytes: tailBytes, outputLines: tailLines };
+		return { body: tailBuf, outputBytes: tailBytes, outputLines: tailLines, truncated: previewTruncated };
 	}
 
 	async dump(notice?: string): Promise<OutputSummary> {
@@ -1654,8 +1672,8 @@ export class OutputSink {
 
 		await this.#finalizeFile();
 
-		const { body, outputBytes, outputLines, elidedBytes, elidedLines } = this.#composeBody();
-		if (elidedBytes !== undefined) this.#truncated = true;
+		const { body, outputBytes, outputLines, elidedBytes, elidedLines, truncated } = this.#composeBody();
+		if (truncated || elidedBytes !== undefined) this.#truncated = true;
 
 		return {
 			output: `${noticeLine}${body}`,

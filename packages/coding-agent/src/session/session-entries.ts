@@ -6,6 +6,7 @@ import type {
 import type {
 	ImageContent,
 	MessageAttribution,
+	ProviderRequestEvidence,
 	ServiceTierByFamily,
 	StopReason,
 	TextContent,
@@ -213,6 +214,8 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	api: string;
 	provider: string;
 	model: string;
+	/** Provider response identifier when the provider returned one. */
+	responseId?: string;
 	usage: Usage;
 	stopReason: StopReason;
 	errorMessage?: string;
@@ -221,6 +224,11 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	 * the cache lifetime then) and whether it read the cache. Absent on a failed, replaced or outdated refresh.
 	 */
 	cacheRefresh?: { sentAt: number; hit: boolean };
+	/** Exact dispatched controls, when known. */
+	requestEvidence?: ProviderRequestEvidence;
+	nativeRequestAttemptId?: string;
+	/** Native message timestamp, distinct from journal persistence time. */
+	messageTimestamp?: number;
 	/** Wall time of the request in milliseconds. */
 	duration?: number;
 	/** Milliseconds until the first streamed token. */

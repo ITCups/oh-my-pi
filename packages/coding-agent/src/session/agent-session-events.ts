@@ -23,7 +23,11 @@ import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-w
  * the extension `agent_end` keep their per-loop `agent_end` shape (see `loop-end-wire.ts`).
  */
 export type AgentSessionEvent =
-	| AgentEvent
+	| Exclude<AgentEvent, { type: "agent_end" }>
+	| (Extract<AgentEvent, { type: "agent_end" }> & {
+			/** Live evidence that the same owner turn remains fully settled after stop guards. */
+			readonly stopGuardsSettled?: boolean;
+	  })
 	| {
 			type: "agent_pause";
 			/** Messages of the model loop that stopped, as its `agent_end` would carry them. */
@@ -77,10 +81,13 @@ export type AgentSessionEvent =
 	| {
 			type: "auto_retry_start";
 			attempt: number;
+			/** Zero when recovery is bounded by elapsed time instead of attempts. */
 			maxAttempts: number;
 			delayMs: number;
 			errorMessage: string;
 			errorId?: number;
+			recoveryElapsedMs?: number;
+			recoveryRemainingMs?: number;
 	  }
 	| {
 			type: "auto_retry_end";

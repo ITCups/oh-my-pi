@@ -4,6 +4,7 @@ import type { AbortSourceTracker } from "../utils/abort";
 import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
 import { classify, classifyMessage, status } from "./flags";
 import { formatMessage } from "./format";
+import { connectionErrorMessage } from "./network-cause";
 
 /** Context a provider catch block hands to {@link finalize}. */
 export interface FinalizeOptions {
@@ -56,7 +57,11 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		const callerReason = opts.abortTracker
 			? opts.abortTracker.getCallerAbortReason()
 			: callerAbortReason(opts.signal);
-		message = localReason?.message ?? callerReason ?? (await formatMessage(error, opts));
+		message =
+			localReason?.message ??
+			callerReason ??
+			(currentStatus === undefined ? connectionErrorMessage(error) : undefined) ??
+			(await formatMessage(error, opts));
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
 	}

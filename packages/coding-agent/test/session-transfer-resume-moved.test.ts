@@ -1,9 +1,12 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	lastSessionTransfer,
 	markSessionMoved,
@@ -22,19 +25,60 @@ describe("resuming a session that moved away", () => {
 		return manager;
 	}
 
-	it("forks the stale copy with a visible notice, and resuming the fork does not fork again", async () => {
+	async function movedSession(): Promise<{ file: string; id: string }> {
 		const session = SessionManager.create(dirs.cwd);
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.close();
 		const file = session.getSessionFile()!;
 		await markSessionMoved(file, "cloud");
+		return { file, id: session.getSessionId() };
+	}
+
+	it("native resume refuses a moved copy without creating another journal or retaining its lease", async () => {
+		const { file, id } = await movedSession();
+		const original = await Bun.file(file).text();
+		const files = async () => (await fs.readdir(path.dirname(file))).filter(name => name.endsWith(".jsonl")).sort();
+		const before = await files();
+		await expect(
+			createSessionManager(parseArgs(["--resume", file]), dirs.cwd, Settings.isolated({}), undefined, {
+				exclusiveOwnership: true,
+			}),
+		).rejects.toThrow("automatic fork fallback is forbidden");
+		expect(await Bun.file(file).text()).toBe(original);
+		expect(await files()).toEqual(before);
+		const released = tryAcquireSessionLease(id);
+		expect(released).not.toBeNull();
+		released?.release();
+	});
+
+	it("native switching refuses moved history before replacing its active identity", async () => {
+		const { file } = await movedSession();
+		const active = SessionManager.create(dirs.cwd);
+		active.requireExclusiveOwnership();
+		await active.ensureOnDisk();
+		const previousId = active.getSessionId();
+		const previousFile = active.getSessionFile();
+		const original = await Bun.file(file).text();
+		try {
+			await expect(active.setSessionFile(file)).rejects.toThrow("automatic fork fallback is forbidden");
+			expect(active.getSessionId()).toBe(previousId);
+			expect(active.getSessionFile()).toBe(previousFile);
+			expect(await Bun.file(file).text()).toBe(original);
+		} finally {
+			await active.close();
+		}
+	});
+
+	it("forks the stale copy with a visible notice, and resuming the fork does not fork again", async () => {
+		const { file, id } = await movedSession();
+
 		const staleBefore = await Bun.file(file).text();
 
 		const fork = await resume(file);
 		const forkFile = fork.getSessionFile()!;
 		expect(forkFile).not.toBe(file);
-		expect(fork.getHeader()?.parentSession).toBe(session.getSessionId());
+		expect(fork.getHeader()?.parentSession).toBe(id);
 		expect(fork.getEntries().at(-1)).toMatchObject({
 			type: "custom_message",
 			customType: SESSION_TRANSFER_MESSAGE_TYPE,

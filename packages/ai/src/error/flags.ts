@@ -18,6 +18,7 @@ import {
 	parseJsonBody,
 	parseRateLimitReason,
 } from "./rate-limit";
+import { classifyNetworkCause, isTransientConnectionError } from "./network-cause";
 
 export const Flag = {
 	Class: 0x1000,
@@ -762,7 +763,8 @@ function classifyText(
 		// "unexpected EOF") is caught here too.
 		if (!isTerminalClientErrorStatus(statusClean)) {
 			if (isTimeoutText(errorMessage)) kinds |= Flag.Transient | Flag.Timeout;
-			else if (isTransientErrorText(errorMessage)) kinds |= Flag.Transient;
+			else if (isTransientErrorText(errorMessage) || isTransientConnectionError(errorMessage))
+				kinds |= Flag.Transient;
 			// A stream truncation, transport-level stream drop, or forwarded Codex
 			// HTTP body-read failure may not match TRANSIENT_TRANSPORT_PATTERN. Flag
 			// it explicitly so AIError.retriable and the turn-recovery layer treat it
@@ -930,6 +932,8 @@ export function classify(error: unknown, api?: Api): number {
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
+	if (!isTerminalClientErrorStatus(status(error)) && isTransientConnectionError(error)) kinds |= Flag.Transient;
+	if (classifyNetworkCause(error)?.kind === "tls") kinds &= ~(Flag.Transient | Flag.Timeout);
 
 	return kinds !== 0 ? create(kinds) : (status(error) ?? 0);
 }
@@ -1249,6 +1253,12 @@ export function classifyMessage(message: {
 		// because the same prompt reproduces the same malformed output, so the agent-level
 		// auto-retry would loop. Strip Transient so the recovery message surfaces immediately.
 		kinds &= ~Flag.Transient;
+	}
+	if (
+		classifyNetworkCause(classificationMessage)?.kind === "tls" ||
+		classifyNetworkCause(message.errorMessage)?.kind === "tls"
+	) {
+		kinds &= ~(Flag.Transient | Flag.Timeout);
 	}
 	const id = kinds !== 0 ? create(kinds) : (statusFromId(textId) ?? statusFromId(existingId) ?? currentStatus ?? 0);
 

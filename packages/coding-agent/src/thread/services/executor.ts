@@ -1,3 +1,4 @@
+import { releaseTaskFamiliesForWorker } from "../../task/family-budget";
 /**
  * Subagent run, follow-up turn, and cold-revive entry points across worker links.
  *
@@ -17,6 +18,10 @@ export const executorThreadService: ThreadService = {
 	installMain(peer) {
 		// A worker routes follow-ups of sessions homed elsewhere through main.
 		peer.link.handle("runFollowUpTurn", options => runSubagentFollowUpTurn(options));
+	},
+
+	onWorkerExit(peer) {
+		void releaseTaskFamiliesForWorker(peer.threadId);
 	},
 
 	installWorker(link) {

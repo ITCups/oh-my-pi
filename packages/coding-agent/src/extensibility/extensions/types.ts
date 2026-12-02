@@ -8,6 +8,9 @@
  * - Interact with the user via UI primitives
  */
 
+import type { SessionSwitchingAPI } from "../../session/session-switching";
+export * from "../../session/session-switching";
+import type { TaskNestedBenefit } from "../../task/task-details";
 import type {
 	AssistantTextRenderer,
 	AssistantThinkingRenderer,
@@ -65,6 +68,8 @@ import type {
 	ImageContent,
 	Model,
 	ModelSpec,
+	ProviderAttempt,
+	ProviderLifecycle,
 	ProviderResponseMetadata,
 	ServiceTier,
 	ServiceTierByFamily,
@@ -392,6 +397,8 @@ export type ExtensionApprovalAnswer =
 // and may be invoked from event handlers that have already taken the agent
 // loop's lock — hooks intentionally cannot.
 export interface ExtensionUIContext {
+	/** Only the native explicit-submit form may issue owner-action evidence. */
+	ownerActionDialog?(action: CompletionOwnerAction, signal?: AbortSignal): Promise<object | undefined>;
 	/** True when selector timeouts start only after the dialog is presented. */
 	timeoutStartsOnPresentation?: boolean;
 	/** True when pasteToEditor updates a local or remote composer; absent means unsupported. */
@@ -416,6 +423,9 @@ export interface ExtensionUIContext {
 		questions: ExtensionAskDialogQuestion[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionAskDialogResult | undefined>;
+
+	/** Native-local scoped confirmation; only an explicit Submit returns action-bound evidence. */
+	ownerActionDialog?(action: CompletionOwnerAction, signal?: AbortSignal): Promise<object | undefined>;
 
 	/**
 	 * Show an HTML `<form>` (see `src/tools/html-form/parse.ts`) as an interactive form and
@@ -851,9 +861,75 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface CompletionOwnerAction {
+	kind: "correction" | "resume";
+	scopeId: string;
+	originalTaskId: string;
+	before: string;
+	after: string;
+	explanation: string;
+}
+
+export interface CompletionOwnerDecision {
+	status: "approved" | "rejected" | "unsupported" | "stale";
+	receiptId?: string;
+}
+
+/** Historical audit evidence, never authority for a new action. */
+export type CompletionOwnerVerification =
+	| { status: "rejected" }
+	| {
+			status: "verified";
+			evidence: {
+				version: 1;
+				receiptId: string;
+				sessionId: string;
+				decisionEntryId: string;
+				consumptionEntryId: string;
+				action: CompletionOwnerAction;
+				provenance: "native-local-form-explicit-submit";
+			};
+	  };
+
+export interface CompletionValidationSnapshot {
+	id: string;
+	path: string;
+	cwd: string;
+	roots: { key: string; path: string }[];
+	inputs: { key: string; digest: string }[];
+}
+
 export interface ExtensionContext {
+	/** Native held-boundary switching; absent on hosts without this contract. */
+	sessionSwitching?: SessionSwitchingAPI;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
+	completionValidation?: {
+		readonly version: 2;
+		setGate(
+			gate: (before: unknown, after: unknown, closing: boolean) => boolean,
+			role?: { path: string; sha256: string },
+			onCommit?: (before: unknown, after: unknown) => void,
+		): void;
+		capabilities(): {
+			gateRegistered: boolean;
+			taskAvailable: boolean;
+			settingsAvailable: boolean;
+			ownerConfirmation: boolean;
+		};
+		confirmOwnerAction(action: CompletionOwnerAction, signal?: AbortSignal): Promise<CompletionOwnerDecision>;
+		consumeOwnerAction(
+			receiptId: string,
+			action: CompletionOwnerAction,
+		): "authorized" | "already_consumed" | "rejected";
+		verifyOwnerAction(receiptId: string, action: CompletionOwnerAction): Promise<CompletionOwnerVerification>;
+		dispatch(
+			assignment: string,
+			selector: string,
+			signal?: AbortSignal,
+			snapshot?: CompletionValidationSnapshot,
+		): Promise<{ toolCallId: string; result: unknown; snapshotId?: string }>;
+	};
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
 	mode: ExtensionMode;
 	/** Get current context usage for the active model. */
@@ -883,6 +959,8 @@ export interface ExtensionContext {
 	models: ExtensionModelQuery;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
+	/** Native dialog state; absent or undefined means this host cannot establish whether a user wait is open. */
+	hasPendingUserInteraction?(): boolean | undefined;
 	/** Abort the current agent operation */
 	abort(): void;
 	/** Whether there are queued messages waiting */
@@ -1254,11 +1332,32 @@ export type {
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
 	payload: unknown;
+	attemptDiagnostics?: boolean;
 }
 
 /** Fired after a provider response is received, before its stream body is consumed. */
 export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
 	type: "after_provider_response";
+}
+
+export interface ProviderAttemptEvent extends ProviderAttempt {
+	type: "provider_attempt";
+	sessionId?: string;
+}
+export interface ProviderLifecycleEvent extends ProviderLifecycle {
+	type: "provider_lifecycle";
+	sessionId?: string;
+}
+/** Exact native auxiliary request receipt, without summary or prompt content. */
+export interface CompactionUsageEvent {
+	type: "compaction_usage";
+	sessionId: string;
+	nativeAttemptId: string;
+	provider: string;
+	model: string;
+	responseId?: string;
+	timestamp: number;
+	usage: AssistantMessage["usage"];
 }
 
 /**
@@ -1276,9 +1375,44 @@ export interface BeforeAgentStartEvent {
 	systemPrompt: string[];
 }
 
+export interface TaskSpawnIdentity {
+	attemptId: string;
+	rootSessionId: string;
+	parentSessionId: string;
+	depth: number;
+	reservationId: string | null;
+}
+export interface SubagentStartedEvent {
+	type: "subagent_started";
+	identity: TaskSpawnIdentity;
+	agent: string;
+	id: string;
+	sessionId?: string;
+}
+export interface SubagentCompleteEvent {
+	type: "subagent_complete";
+	identity: TaskSpawnIdentity;
+	agent: string;
+	id: string;
+	sessionId?: string;
+	status?: "completed" | "failed" | "aborted" | "cancelled" | "denied";
+}
+export interface SubagentSpawnTerminalEvent {
+	type: "subagent_spawn_terminal";
+	identity: TaskSpawnIdentity;
+	nestedBenefit?: TaskNestedBenefit;
+	agent: string;
+	id?: string;
+	status: "completed" | "failed" | "aborted" | "cancelled" | "denied";
+	reason?: string;
+}
+
 /** Fired in the parent session before a subagent (task tool or eval `agent()`) resolves its model. */
 export interface BeforeSubagentSpawnEvent {
 	type: "before_subagent_spawn";
+	identity?: TaskSpawnIdentity;
+	nestedBenefit?: TaskNestedBenefit;
+	familyBudget?: { maxInflight: 4; maxDepth: 2 };
 	/** Agent definition name being spawned. */
 	agent: string;
 	invocationKind: "task" | "eval";
@@ -1726,8 +1860,14 @@ export type ExtensionEvent =
 	| CacheWarmingDecisionEvent
 	| BeforeProviderRequestEvent
 	| AfterProviderResponseEvent
+	| ProviderAttemptEvent
+	| ProviderLifecycleEvent
+	| CompactionUsageEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
+	| SubagentStartedEvent
+	| SubagentCompleteEvent
+	| SubagentSpawnTerminalEvent
 	| AgentStartEvent
 	| AgentEndEvent
 	| SessionStopEvent
@@ -2008,11 +2148,17 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>,
 	): void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
+	on(event: "provider_attempt", handler: ExtensionHandler<ProviderAttemptEvent>): void;
+	on(event: "provider_lifecycle", handler: ExtensionHandler<ProviderLifecycleEvent>): void;
+	on(event: "compaction_usage", handler: ExtensionHandler<CompactionUsageEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
 	on(
 		event: "before_subagent_spawn",
 		handler: ExtensionHandler<BeforeSubagentSpawnEvent, BeforeSubagentSpawnEventResult>,
 	): void;
+	on(event: "subagent_started", handler: ExtensionHandler<SubagentStartedEvent>): void;
+	on(event: "subagent_complete", handler: ExtensionHandler<SubagentCompleteEvent>): void;
+	on(event: "subagent_spawn_terminal", handler: ExtensionHandler<SubagentSpawnTerminalEvent>): void;
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
 	on(event: "session_stop", handler: ExtensionHandler<SessionStopEvent, SessionStopEventResult>): void;
@@ -2586,8 +2732,10 @@ export interface ExtensionActions {
 
 /** Actions for ExtensionContext (ctx.* in event handlers). */
 export interface ExtensionContextActions {
+	sessionSwitching?: SessionSwitchingAPI;
 	getModel: () => Model | undefined;
 	isIdle: () => boolean;
+	hasPendingUserInteraction?: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;

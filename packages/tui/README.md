@@ -12,6 +12,8 @@ TSP-first terminal UI: one retained tree of [Tern Surface Protocol](../wire/src/
 - **Driver.** Raw mode, input decoding (legacy/kitty/win32 keys, bracketed paste, SGR mouse, focus, terminal replies), capability and appearance probes, multiplexer passthrough, synchronized output, resize policies, inline images (kitty, SIXEL, iTerm2), notifications, OSC 8/52/66.
 - **Text and theme.** Width/wrap/truncate, ANSI tokenizing, Markdown (streaming-aware), syntax highlighting, diffs, LaTeX; theme files, color depths, symbol presets.
 
+Literal Markdown code (`codeIndent: 0`) hard-wraps without discarding indentation, quoted spaces or trailing whitespace, including inside lists and quotes. Tabs are still expanded for display and terminal selection may insert visual line breaks. In omp, use `/copy` and select the code block for exact source tabs and line endings; code inside a quote is available separately after the containing quote. `lexMarkdown(source, { preserveCodeSource: true })` exposes the same source-preserving fenced-code token text to other consumers.
+
 ## Example
 
 ```tsx

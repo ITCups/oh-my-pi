@@ -4316,6 +4316,12 @@
 				},
 				"errorId": {
 					"type": "integer"
+				},
+				"recoveryElapsedMs": {
+					"type": "integer"
+				},
+				"recoveryRemainingMs": {
+					"type": "integer"
 				}
 			},
 			"required": [

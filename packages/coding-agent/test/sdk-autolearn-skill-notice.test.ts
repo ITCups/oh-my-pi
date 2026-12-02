@@ -1,3 +1,7 @@
+import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { cfgExtensions, cfgSkillsCustomDirectories } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -46,12 +50,16 @@ describe("auto-learn skill notice", () => {
 		setAgentDir(originalAgentDir);
 	});
 
-	const startSession = (sessionManager = SessionManager.inMemory(cwd), toolNames?: string[]) =>
+	const startSession = (
+		sessionManager = SessionManager.inMemory(cwd),
+		toolNames?: string[],
+		settings = Settings.isolated({ "compaction.enabled": false, "autolearn.enabled": true }),
+	) =>
 		kit.start({
 			cwd,
 			agentDir: getAgentDir(),
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "autolearn.enabled": true }),
+			settings,
 			model: getBundledModel("venice", "deepseek-v4-1-flash"),
 			skills: undefined,
 			...(toolNames ? { toolNames } : {}),
@@ -104,6 +112,182 @@ describe("auto-learn skill notice", () => {
 		expect(noticeCount(second)).toBe(1);
 		// Delivered once: the third request replays that notice, it does not add another.
 		expect(noticeCount(third)).toBe(1);
+	});
+
+	it("keeps removed skill metadata out of the prefix until an explicit refresh", async () => {
+		// Regression for the Nov24 captured skill-index removals: automatic discovery
+		// must announce the removal without rewriting an already-sent provider prefix.
+		const names = ["imagegen", "openai-docs", "review-agent", "skill-creator", "skill-installer"];
+		const root = path.join(cwd, ".omp", "skills");
+		for (const name of names) {
+			const directory = path.join(root, name);
+			await fs.promises.mkdir(directory, { recursive: true });
+			await Bun.write(
+				path.join(directory, "SKILL.md"),
+				`---\nname: ${name}\ndescription: Fixture capability\n---\n`,
+			);
+		}
+		const session = await startSession(SessionManager.inMemory(cwd));
+		await session.sendUserMessage("first");
+		const first = turns()[0] as string;
+		for (const name of names) expect(systemPrompt(first)).toContain(name);
+
+		for (const name of names) await fs.promises.rm(path.join(root, name), { recursive: true });
+		await session.reloadSkills();
+		await session.sendUserMessage("second");
+		const second = turns()[1] as string;
+		expect(systemPrompt(second)).toBe(systemPrompt(first));
+		expect(JSON.parse(second).tools).toEqual(JSON.parse(first).tools);
+		const notices = wireMessages(second).filter(message => message.role !== "system");
+		for (const name of names) expect(JSON.stringify(notices)).toContain(name);
+		for (const name of names) expect(session.skills.some(skill => skill.name === name)).toBe(false);
+
+		// Positive control: an explicit inventory refresh intentionally changes
+		// the rendered prefix. The same test distinguishes the two lifecycles.
+		await session.refreshSkills();
+		await session.sendUserMessage("third");
+		const third = turns()[2] as string;
+		expect(systemPrompt(third)).not.toBe(systemPrompt(first));
+		for (const name of names) expect(systemPrompt(third)).not.toContain(name);
+	});
+
+	it("holds a default-role effort suffix out of tool definitions until explicit refresh", async () => {
+		const selector = "venice/deepseek-v4-1-flash";
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"autolearn.enabled": true,
+			"task.perCallModel": "on",
+			modelRoles: { default: selector },
+		});
+		const session = await startSession(SessionManager.inMemory(cwd), undefined, settings);
+		await session.sendUserMessage("first");
+		const first = JSON.parse(turns()[0] as string);
+		const taskDescription = (body: typeof first): string =>
+			body.tools.find((tool: { function: { name: string } }) => tool.function.name === "task").function.description;
+		expect(taskDescription(first)).toContain(selector);
+
+		settings.setModelRole("default", `${selector}:medium`);
+		await session.sendUserMessage("second");
+		const second = JSON.parse(turns()[1] as string);
+		expect(second.tools).toEqual(first.tools);
+		expect(systemPrompt(turns()[1] as string)).toBe(systemPrompt(turns()[0] as string));
+
+		await session.refreshBaseSystemPrompt();
+		await session.sendUserMessage("third");
+		const third = JSON.parse(turns()[2] as string);
+		expect(taskDescription(third)).toContain(`${selector}:medium`);
+		expect(taskDescription(third)).not.toBe(taskDescription(first));
+	});
+
+	it("rebuilds the prefix when the settings watcher removes an installed skill source", async () => {
+		const root = path.join(kit.dir.path(), "installer-skills");
+		const directory = path.join(root, "retired-skill");
+		await fs.promises.mkdir(directory, { recursive: true });
+		await Bun.write(
+			path.join(directory, "SKILL.md"),
+			"---\nname: retired-skill\ndescription: Installed-source fixture\n---\n",
+		);
+		const selector = "venice/deepseek-v4-1-flash";
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"autolearn.enabled": true,
+			"task.perCallModel": "on",
+			"skills.customDirectories": [root],
+			modelRoles: { default: selector },
+		});
+		const session = await startSession(SessionManager.inMemory(cwd), undefined, settings);
+		await session.sendUserMessage("first");
+		const first = turns()[0] as string;
+		expect(systemPrompt(first)).toContain("retired-skill");
+
+		// Role advertisements stay frozen until a separate prompt refresh absorbs them.
+		settings.setModelRole("default", `${selector}:medium`);
+		await session.sendUserMessage("second");
+		expect(JSON.parse(turns()[1] as string).tools).toEqual(JSON.parse(first).tools);
+
+		const refreshed = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribeCommandMetadataChanged(() => refreshed.resolve());
+		try {
+			// Same effective configuration mutation as the Nov24 managed install.
+			// Do not call refreshSkills/refreshBaseSystemPrompt directly.
+			cfgSkillsCustomDirectories.override(settings, []);
+			await refreshed.promise;
+		} finally {
+			unsubscribe();
+		}
+		await session.sendUserMessage("third");
+		const third = turns()[2] as string;
+		expect(session.skills.some(skill => skill.name === "retired-skill")).toBe(false);
+		expect(systemPrompt(third)).not.toContain("retired-skill");
+		expect(systemPrompt(third)).not.toBe(systemPrompt(first));
+		const thirdTask = JSON.parse(third).tools.find(
+			(tool: { function: { name: string } }) => tool.function.name === "task",
+		);
+		expect(thirdTask.function.description).toContain(`${selector}:medium`);
+		expect(JSON.parse(third).tools).not.toEqual(JSON.parse(first).tools);
+	});
+
+	it("refreshes skill summaries when an installer changes configured extension sources", async () => {
+		const directory = path.join(cwd, ".omp", "skills", "investigation-docs");
+		await fs.promises.mkdir(directory, { recursive: true });
+		const file = path.join(directory, "SKILL.md");
+		await Bun.write(file, "---\nname: investigation-docs\ndescription: Previous investigation summary\n---\n");
+		const settings = Settings.isolated({ "compaction.enabled": false, "autolearn.enabled": true });
+		const session = await startSession(SessionManager.inMemory(cwd), undefined, settings);
+		await session.sendUserMessage("first");
+		const first = turns()[0] as string;
+		expect(systemPrompt(first)).toContain("Previous investigation summary");
+
+		// The installer changes extension settings; its discovery refresh also
+		// picks up skill metadata changed on disk, without an owner /reload.
+		await Bun.write(file, "---\nname: investigation-docs\ndescription: Updated investigation summary\n---\n");
+		const extension = path.join(kit.dir.path(), "completion-extension.ts");
+		await Bun.write(extension, "export default function extension() {}\n");
+		const refreshed = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribeCommandMetadataChanged(() => refreshed.resolve());
+		try {
+			cfgExtensions.override(settings, [extension]);
+			await refreshed.promise;
+		} finally {
+			unsubscribe();
+		}
+		await session.sendUserMessage("second");
+		const second = turns()[1] as string;
+		expect(systemPrompt(second)).toContain("Updated investigation summary");
+		expect(systemPrompt(second)).not.toContain("Previous investigation summary");
+		expect(systemPrompt(second)).not.toBe(systemPrompt(first));
+	});
+
+	it("keeps a changed mounted-device summary out of the prefix until explicit refresh", async () => {
+		const session = await startSession(SessionManager.inMemory(cwd));
+		const device: AgentTool = {
+			name: "completion_validate",
+			label: "Completion validation",
+			description: "Inspect validation evidence.",
+			loadMode: "discoverable",
+			parameters: type({}),
+			async execute() {
+				return { content: [{ type: "text", text: "Fixture validation evidence" }] };
+			},
+		};
+		await session.refreshRpcHostTools([device]);
+		await session.refreshBaseSystemPrompt();
+		await session.sendUserMessage("first");
+		const first = turns()[0] as string;
+		expect(systemPrompt(first)).toContain(device.description);
+
+		const updated = { ...device, description: `${device.description} diagnoseDispatch captures failures.` };
+		await session.refreshRpcHostTools([updated]);
+		await session.sendUserMessage("second");
+		const second = turns()[1] as string;
+		expect(systemPrompt(second)).toBe(systemPrompt(first));
+		expect(JSON.parse(second).tools).toEqual(JSON.parse(first).tools);
+
+		await session.refreshBaseSystemPrompt();
+		await session.sendUserMessage("third");
+		const third = turns()[2] as string;
+		expect(systemPrompt(third)).toContain(updated.description);
+		expect(systemPrompt(third)).not.toBe(systemPrompt(first));
 	});
 
 	it("does not announce the skill again after a resume", async () => {

@@ -2574,3 +2574,51 @@ describe("Amazon Bedrock OpenAI routes", () => {
 		]);
 	});
 });
+
+describe("native compaction attempt observations", () => {
+	test("keeps retries distinct and partial counters unknown", async () => {
+		const model = v2Model();
+		const observations: Array<{ id: string; status: string; usage: unknown }> = [];
+		let calls = 0;
+		await requestCompactionV2Streaming(model, "test-key", v2Request(model), undefined, {
+			fetch: async () => {
+				if (++calls === 1) throw new Error("socket connection closed unexpectedly");
+				return sseResponse([
+					{
+						type: "response.output_item.done",
+						output_index: 0,
+						item: { type: "compaction", encrypted_content: "enc" },
+					},
+					{ type: "response.completed", response: { usage: { input_tokens: 99 } } },
+				]);
+			},
+			retryWait: async () => {},
+			onAttempt: (_model, id, usage, status) => observations.push({ id, usage, status }),
+		});
+		expect(observations.map(value => value.status)).toEqual(["failed", "completed"]);
+		expect(new Set(observations.map(value => value.id)).size).toBe(2);
+		expect(observations[1]?.usage).toMatchObject({ inputTokens: 99, outputTokens: undefined });
+	});
+	test("V1 retains partial counters without making them complete usage", async () => {
+		let observed: unknown;
+		const result = await requestOpenAiRemoteCompaction(
+			makeOpenAiModel(),
+			"test-key",
+			INPUT,
+			"instructions",
+			undefined,
+			{
+				fetch: async () =>
+					Response.json({
+						output: [{ type: "compaction_summary", summary: "done" }],
+						usage: { input_tokens: 123 },
+					}),
+				onUsage: usage => {
+					observed = usage;
+				},
+			},
+		);
+		expect(observed).toMatchObject({ inputTokens: 123, outputTokens: undefined, cachedInputTokens: undefined });
+		expect(result.usage).toBeUndefined();
+	});
+});

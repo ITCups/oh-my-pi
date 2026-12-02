@@ -12,6 +12,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import {
 	cfgCompactionAutoContinue,
 	cfgCompactionDropUseless,
@@ -34,6 +35,8 @@ import {
 	cfgRetryMaxDelayMs,
 	cfgRetryMaxRetries,
 	cfgRetryModelFallback,
+	cfgRetryTransportRecoveryWindowMs,
+	cfgRetryUsageAwareFallback,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -41,7 +44,7 @@ import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { activateTodoTool } from "./helpers/agent-session-setup";
-import { flush as flushEventLoop, until } from "./helpers/fake-clock";
+import { drive, flush as flushEventLoop, until } from "./helpers/fake-clock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 /** Parks a prompt inside its awaited `before_agent_start` hook. */
@@ -261,6 +264,35 @@ describe("AgentSession auto-compaction queue resume", () => {
 			modelRegistry,
 			extensionRunner,
 		});
+	});
+
+	it("does not run usage-aware fallback while recovering a connection on the selected model", async () => {
+		cfgRetryTransportRecoveryWindowMs.override(session.settings, 300_000);
+		cfgRetryUsageAwareFallback.override(session.settings, true);
+		cfgRetryEnabled.override(session.settings, true);
+		cfgRetryModelFallback.override(session.settings, false);
+		mockSchedulerWaitWithClock();
+		let retryAnnounced = false;
+		let recoveryPreflights = 0;
+		const selected = session.model;
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryAnnounced = true;
+		});
+		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(async () => {
+			if (retryAnnounced) recoveryPreflights++;
+			return false;
+		});
+		const mock = createMockModel({
+			responses: [
+				{ throw: new Error("EPROTO: The TLS handshake failed. Does the server speak TLS on this port?") },
+				{ content: ["Recovered"] },
+			],
+		});
+		session.agent.streamFn = mock.stream;
+		await drive(session.prompt("Exercise connection recovery"));
+		expect(mock.calls).toHaveLength(2);
+		expect(recoveryPreflights).toBe(0);
+		expect(session.model).toBe(selected);
 	});
 
 	afterEach(async () => {

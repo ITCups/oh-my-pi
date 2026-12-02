@@ -514,8 +514,9 @@ function getSpillConfig(s: Settings | undefined) {
  * Exposed so streaming executors (bash/python/ssh/eval) can opt into
  * middle elision with the same per-user configuration.
  */
-export function resolveOutputSinkHeadBytes(s: Settings | undefined): number {
-	return getSpillConfig(s).headBytes;
+export function resolveOutputSinkOptions(s: Settings | undefined) {
+	const { threshold, headBytes, tailBytes, tailLines } = getSpillConfig(s);
+	return { spillThreshold: threshold, headBytes, tailBytes, tailLines };
 }
 
 /**
@@ -539,12 +540,10 @@ export function resolveArtifactSpillThreshold(s: Settings | undefined): number {
 	return getSpillConfig(s).threshold;
 }
 
-/**
- * Resolve the `enforceInlineByteCap` budget for streaming tools (bash/ssh)
- * from session settings: the user's spill threshold plus notice slack.
- */
+/** Final-defense budget includes the configured preview and notice overhead. */
 export function resolveInlineByteCapBudget(s: Settings | undefined): number {
-	return resolveArtifactSpillThreshold(s) + INLINE_CAP_SLACK_BYTES;
+	const { threshold, headBytes, tailBytes } = getSpillConfig(s);
+	return Math.max(threshold, headBytes + tailBytes) + INLINE_CAP_SLACK_BYTES;
 }
 
 /**

@@ -218,6 +218,8 @@ export class HtmlFormModel {
 			 * the Submit row picks among Submit, them and Cancel, and Enter presses the one picked.
 			 */
 			actions?: readonly HtmlFormAction[];
+			/** Enter on the only field submits immediately (default true); false requires the Submit row. */
+			submitSingleField?: boolean;
 		} = {},
 	) {
 		this.actions = options.actions ?? [];
@@ -238,7 +240,7 @@ export class HtmlFormModel {
 			this.#addVim(vim, { kind: "note" });
 		}
 		const reachable = form.fields.flatMap((_, index) => (this.reachable(index) ? [index] : []));
-		this.sole = reachable.length === 1;
+		this.sole = reachable.length === 1 && options.submitSingleField !== false;
 		// Open where the answer is, so Enter accepts a preselected choice instead of overwriting it.
 		if (reachable.length > 0) this.#enter(reachable[0]!);
 		else this.active.set("submit");

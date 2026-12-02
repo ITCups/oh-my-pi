@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve original fenced-code and blockquote tabs and line endings for source-copy consumers without changing normalized Markdown container parsing.
+
 ### Added
 
 - Added `getForeignConfigReviewedPath` and `getTaskAgentsCachePath` to locate the migration review marker and task-agent cache in their XDG directories ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).

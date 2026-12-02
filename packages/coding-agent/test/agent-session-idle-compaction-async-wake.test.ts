@@ -1,3 +1,4 @@
+import { createTaskFamily, sealTaskFamily } from "@oh-my-pi/pi-coding-agent/task/family-budget";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -50,6 +51,23 @@ describe("AgentSession idle compaction async-job deferral", () => {
 		};
 		return { session, compactSpy, idleCompaction };
 	}
+
+	it.each([false, true])("fences idle automatic compaction after a seal (%s)", async sealed => {
+		const { session, compactSpy, idleCompaction } = setup("OtherAgent");
+		const family = createTaskFamily(session.sessionId);
+		session.taskFamily = family;
+		try {
+			if (sealed) sealTaskFamily(family);
+			await idleCompaction();
+			if (sealed) expect(compactSpy).not.toHaveBeenCalled();
+			else {
+				expect(compactSpy).toHaveBeenCalledTimes(1);
+				expect(() => sealTaskFamily(family)).toThrow("family_not_settled");
+			}
+		} finally {
+			await family.shutdown();
+		}
+	});
 
 	it("does not defer for a running job owned by a different agent", async () => {
 		const { compactSpy, idleCompaction } = setup("OtherAgent");

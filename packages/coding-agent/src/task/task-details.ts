@@ -1,3 +1,14 @@
+/** Pre-dispatch estimate required by guarded native depth-1 delegation. */
+export interface TaskNestedBenefit {
+	comparator: "inline" | "root_delegation";
+	expected_comparator_tokens: number;
+	avoided_comparator_tokens: number;
+	nested_prefill: number;
+	dispatch: number;
+	result_transfer: number;
+	integration: number;
+}
+
 import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
@@ -87,6 +98,7 @@ export interface TaskItem {
 	steps?: string[];
 	/** How open-ended the work is; required by the schema and the child's sole `auto` thinking classification input. */
 	solutionSpace?: string;
+	nestedBenefit?: TaskNestedBenefit;
 	/** Per-spawn thinking effort: lowest/middle/highest level the resolved model supports. Overrides the agent's default selector (e.g. `auto`). */
 	effort?: "lo" | "med" | "hi";
 	/** Caller-provided output schema; its presence overrides the selected agent's schema. */
@@ -118,6 +130,7 @@ export interface TaskParams {
 	steps?: string[];
 	/** How open-ended the work is (flat form); see {@link TaskItem.solutionSpace}. */
 	solutionSpace?: string;
+	nestedBenefit?: TaskNestedBenefit;
 	/** Per-spawn thinking effort (flat form): lowest/middle/highest level the resolved model supports. */
 	effort?: "lo" | "med" | "hi";
 	/** Caller-provided output schema; its presence overrides the selected agent's schema. */

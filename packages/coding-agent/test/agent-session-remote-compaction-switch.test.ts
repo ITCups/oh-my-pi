@@ -1,3 +1,4 @@
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 /**
  * An OpenAI remote compaction stores the compacted history in an opaque, provider-bound payload and only a placeholder
  * summary. A model that cannot replay that payload must read the history behind it instead of the placeholder, from
@@ -99,6 +100,40 @@ describe("switch after an OpenAI remote compaction", () => {
 			}),
 		);
 	}
+
+	it.each([
+		{ turns: 6, fraction: 1, applied: true },
+		{ turns: 160, fraction: 0.15, applied: false },
+	])("gates the target's rebuilt native replay for $turns turns", async ({ turns, fraction, applied }) => {
+		const manager = await seedRemoteCompaction(turns).persistCopy({ sessionDir: harness.cwd });
+		const target: Model = { ...claude, provider: gpt.provider, id: "guarded-replay-target", contextWindow: 64_000 };
+		vi.spyOn(harness.modelRegistry, "getAvailable").mockReturnValue([gpt, target]);
+		const { session, mock } = harness.create({
+			model: gpt,
+			sessionManager: manager,
+			messages: manager.buildSessionContext().messages,
+			mock: { handler: { content: ["ok"] } },
+			agent: { convertToLlm },
+			settings: { "compaction.enabled": false },
+		});
+		const switching = session.sessionSwitching!;
+		const effort = getSupportedEfforts(target)[0];
+		if (!effort) throw new Error("fixture target must support effort");
+		switching.onBoundary(snapshot =>
+			switching
+				.queue({
+					id: "replay",
+					expected: snapshot,
+					target: { provider: target.provider, model: target.id, effort },
+					maxContextFraction: fraction,
+				})
+				.then(() => {}),
+		);
+		await session.prompt("What came before?");
+		expect(session.model?.id).toBe(applied ? target.id : gpt.id);
+		expect(countFacts(requestText(mock.calls[0]?.context))).toBe(applied ? turns : 0);
+		if (applied) expect(requestText(mock.calls[0]?.context)).not.toContain(NATIVE_STATE);
+	});
 
 	it("sends the history behind the compaction to Claude, and the native payload after a switch back", async () => {
 		const { session, mock } = startSession(6, { "compaction.enabled": false });

@@ -626,8 +626,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	watch: (publisher, on) => publisher.watch(on),
 	settleInFlightMessagePersistence: async publisher =>
 		settle(publisher, publisher.session.settleInFlightMessagePersistence()),
-	setThinkingLevel: (publisher, level, persist) => {
-		publisher.session.setThinkingLevel(level, persist);
+	setThinkingLevel: (publisher, level, persist, origin) => {
+		publisher.session.setThinkingLevel(level, persist, origin);
 		publisher.schedule();
 	},
 	popQueuedMessage: (publisher, id) => {

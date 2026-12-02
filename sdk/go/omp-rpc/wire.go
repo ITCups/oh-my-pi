@@ -4317,11 +4317,13 @@ func (v ManualCompactionEndEvent) MarshalJSON() ([]byte, error) {
 }
 
 type AutoRetryStartEvent struct {
-	Attempt      int64  `json:"attempt"`
-	MaxAttempts  int64  `json:"maxAttempts"`
-	DelayMs      int64  `json:"delayMs"`
-	ErrorMessage string `json:"errorMessage"`
-	ErrorID      *int64 `json:"errorId,omitempty"`
+	Attempt             int64  `json:"attempt"`
+	MaxAttempts         int64  `json:"maxAttempts"`
+	DelayMs             int64  `json:"delayMs"`
+	ErrorMessage        string `json:"errorMessage"`
+	ErrorID             *int64 `json:"errorId,omitempty"`
+	RecoveryElapsedMs   *int64 `json:"recoveryElapsedMs,omitempty"`
+	RecoveryRemainingMs *int64 `json:"recoveryRemainingMs,omitempty"`
 }
 
 func (v *AutoRetryStartEvent) UnmarshalJSON(data []byte) error {
@@ -4337,6 +4339,8 @@ func (v *AutoRetryStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("delayMs", &out.DelayMs)
 	d.required("errorMessage", &out.ErrorMessage)
 	d.optional("errorId", &out.ErrorID)
+	d.optional("recoveryElapsedMs", &out.RecoveryElapsedMs)
+	d.optional("recoveryRemainingMs", &out.RecoveryRemainingMs)
 	if d.err != nil {
 		return d.err
 	}

@@ -3307,16 +3307,9 @@ export class AcpAgent implements Agent {
 				getAllTools: () => record.session.getAllToolInfos(),
 				setActiveTools: toolNames => record.session.setActiveToolsByName(toolNames),
 				getCommands: () => getSessionSlashCommands(record.session),
-				setModel: async model => {
-					const apiKey = await record.session.modelRegistry.getApiKey(model);
-					if (!apiKey) {
-						return false;
-					}
-					await record.session.setModel(model);
-					return true;
-				},
+				setModel: model => record.session.setModelFromExtension(model),
 				getThinkingLevel: () => record.session.thinkingLevel,
-				setThinkingLevel: level => record.session.setThinkingLevel(level),
+				setThinkingLevel: level => record.session.setThinkingLevel(level, false, "extension"),
 				getServiceTiers: () => record.session.serviceTierByFamily,
 				setServiceTier: (family, tier) => record.session.setServiceTierFamily(family, tier),
 				getSessionName: () => record.session.sessionManager.getSessionName(),
@@ -3325,8 +3318,10 @@ export class AcpAgent implements Agent {
 				},
 			},
 			{
+				sessionSwitching: record.session.sessionSwitching,
 				getModel: () => record.session.model,
 				isIdle: () => !record.session.isStreaming,
+				hasPendingUserInteraction: () => record.session.hasPendingUserInteraction,
 				abort: () => {
 					void record.session.abort({ reason: USER_INTERRUPT_LABEL });
 				},

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
+import * as nodePath from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
@@ -61,6 +61,7 @@ import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
+import { mutationMetrics } from "./mutation-metrics";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
 import {
@@ -86,7 +87,7 @@ const LINE_BREAK_SCAN_BYTES = 64 * 1024;
 /** Reject an unknown `scheme://` target (issue #6123) instead of creating a literal file by that name. */
 function assertWriteTargetAddressable(target: string, router: InternalUrlRouter): void {
 	const trimmed = target.trim();
-	if (path.win32.isAbsolute(trimmed) || router.canHandle(trimmed)) return;
+	if (nodePath.win32.isAbsolute(trimmed) || router.canHandle(trimmed)) return;
 	const uriLike = trimmed.match(URI_LIKE_WRITE_PATH_RE);
 	if (!uriLike) return;
 	const scheme = uriLike[1]!.toLowerCase();
@@ -476,12 +477,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<WriteToolDetails>> {
 		const { absolutePath, archiveSubPath } = resolved;
-		const parentDir = path.dirname(absolutePath);
+		const parentDir = nodePath.dirname(absolutePath);
 		await fs.mkdir(parentDir, { recursive: true });
 		// Canonicalize so every spelling (symlinks, a not-yet-existing archive) locks the same resource.
 		const finalPath = await fs.realpath(absolutePath).catch(async error => {
 			if (!isEnoent(error)) throw error;
-			return path.join(await fs.realpath(parentDir), path.basename(absolutePath));
+			return nodePath.join(await fs.realpath(parentDir), nodePath.basename(absolutePath));
 		});
 		// A realpath swap can land on a name without an archive extension; rewrite it as a plain tar.
 		const format = archiveFormatFromPath(finalPath) ?? "tar";
@@ -783,30 +784,82 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return fileResult(bridgeWrite.text, cleanBytes, madeExecutable);
 			}
 
-			const { writethrough, deferred } = this.#lspWritethrough();
-			// Linters read a shebang's execute bits (Ruff's EXE001), so they are set once the final
-			// bytes land, before the writethrough collects diagnostics for them.
-			let madeExecutable = false;
-			const result = await writethrough(
+			let expectedMutationContent: string | undefined;
+			const performWrite = async () => {
+				const { writethrough, deferred } = this.#lspWritethrough();
+				// Linters read a shebang's execute bits (Ruff's EXE001), so they are set once the final
+				// bytes land, before the writethrough collects diagnostics for them.
+				let madeExecutable = false;
+				const result = await writethrough(
+					absolutePath,
+					writeContent,
+					signal,
+					undefined,
+					batchRequest,
+					dst => deferred?.begin(dst),
+					async committed => {
+						madeExecutable = await maybeMarkExecutableForShebang(absolutePath, committed);
+					},
+				);
+				if (!deferred || batchRequest?.flush === false) {
+					this.session.bumpFileMutationVersion?.(absolutePath);
+				}
+				const { finalContent } = result;
+				expectedMutationContent = finalContent;
+				const finalBytes = finalContent === writeContent ? writeBytes : Buffer.byteLength(finalContent, "utf8");
+				// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
+				const conventionNote =
+					batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
+				return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
+			};
+			if (process.env.PI_TOOL_MUTATION_METRICS !== "1") return performWrite();
+			// The OS lock creates a sibling lock file; normal writes create missing parents.
+			await fs.mkdir(nodePath.dirname(absolutePath), { recursive: true });
+			return withFileLock(
 				absolutePath,
-				writeContent,
-				signal,
-				undefined,
-				batchRequest,
-				dst => deferred?.begin(dst),
-				async committed => {
-					madeExecutable = await maybeMarkExecutableForShebang(absolutePath, committed);
+				async () => {
+					let preimage: string | undefined;
+					try {
+						const file = Bun.file(absolutePath);
+						if ((await file.stat()).size <= 2 * 1024 * 1024) {
+							const bytes = new Uint8Array(await file.slice(0, 2 * 1024 * 1024 + 1).arrayBuffer());
+							const decoded = decodeUtf8Text(bytes);
+							if (bytes.byteLength <= 2 * 1024 * 1024 && decoded !== null) {
+								// The shared decoder removes a UTF-8 BOM; receipts hash the actual bytes.
+								const text =
+									bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? `\uFEFF${decoded}` : decoded;
+								if (Buffer.from(text, "utf8").equals(bytes)) preimage = text;
+							}
+						}
+					} catch (error) {
+						if (isEnoent(error)) preimage = "";
+					}
+					const result = await performWrite();
+					if (
+						preimage !== undefined &&
+						expectedMutationContent !== undefined &&
+						Buffer.byteLength(expectedMutationContent) <= 2 * 1024 * 1024 &&
+						!preimage.includes("\0") &&
+						!expectedMutationContent.includes("\0")
+					) {
+						const after = await Bun.file(absolutePath)
+							.slice(0, 2 * 1024 * 1024 + 1)
+							.arrayBuffer()
+							.catch(() => undefined);
+						if (
+							after !== undefined &&
+							Buffer.from(expectedMutationContent, "utf8").equals(new Uint8Array(after))
+						) {
+							result.details = {
+								...result.details,
+								observability_mutation: mutationMetrics(preimage, expectedMutationContent, toolCallId),
+							};
+						}
+					}
+					return result;
 				},
+				{ signal },
 			);
-			if (!deferred || batchRequest?.flush === false) {
-				this.session.bumpFileMutationVersion?.(absolutePath);
-			}
-			const { finalContent } = result;
-			const finalBytes = finalContent === writeContent ? writeBytes : Buffer.byteLength(finalContent, "utf8");
-			// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
-			const conventionNote =
-				batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
-			return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
 		});
 	}
 }

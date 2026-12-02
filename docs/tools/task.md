@@ -69,6 +69,16 @@ Batch calls reject a top-level `agent` rather than silently discarding a special
 
 There is no legacy per-call `schema` parameter. Use `outputSchema` and optional `schemaMode`; when absent, structured output falls back to the agent definition's `output` frontmatter and then the inherited parent session schema.
 
+## Root-family admission
+
+`task.familyBudget` is opt-in (default `false`). When enabled, a root session owns one native authority shared across its workers. It admits at most four active child activities across the family, and permits root → child → grandchild only; depth-2 agents are leaves. An occupied family denies immediately rather than waiting while a coordinator holds a slot. Resumed, follow-up, and autonomous child turns also require a slot; the family reservation is separate from the provider request semaphore.
+
+For a depth-1 child to spawn a depth-2 child, supply `nestedBenefit` on the task item, or on JavaScript eval `agent()` / `workpool()` options (`nested_benefit` in Python). The object contains `comparator` (`"inline"` or `"root_delegation"`) and finite, nonnegative token estimates `expected_comparator_tokens`, `avoided_comparator_tokens`, `nested_prefill`, `dispatch`, `result_transfer`, and `integration`. Avoided tokens cannot exceed expected comparator tokens and must strictly exceed the four nested costs plus `max(1000, ceil(0.2 * nested cost))`. Missing, malformed, or insufficient estimates are denied. The workpool option applies to each new pool agent.
+
+Guarded admission requires one exact `provider/model[@upstream][:level]` on the immediate parent's active provider, including after all spawn handlers run. Native dispatch enforces the admitted identity and disables authentication fallback, retry fallback, server-side fallback and prewalk. Saved transcripts do not grant models, so current native grants must authorize their selection. On cold revival the saved identity is rechecked against current native grants; if the grant or exact model is unavailable, revival fails rather than substituting another model. Guarded revival also requires the original live native family lineage; it does not infer authority from a display id or a transcript.
+
+`before_subagent_spawn` exposes `identity` (`attemptId`, `rootSessionId`, `parentSessionId`, `depth`, `reservationId`), `familyBudget` (`maxInflight: 4`, `maxDepth: 2` when enabled), and the original `nestedBenefit`. Root lifecycle notifications `subagent_started`, `subagent_complete`, and `subagent_spawn_terminal` carry the same attempt identity; terminal notifications also carry `status`, optional `reason` and `id`, and the original `nestedBenefit`. A denied reservation has `reservationId: null`. Attempt finalization is idempotent across cancellation, shutdown, and worker loss.
+
 ## Outputs
 
 The tool returns one text block plus `details: TaskToolDetails`.

@@ -2902,6 +2902,12 @@ export class EventController {
 				max: event.maxAttempts,
 				delayMs: event.delayMs,
 				reason: reason || undefined,
+				...(event.recoveryRemainingMs === undefined
+					? {}
+					: {
+							recoveryElapsedMs: event.recoveryElapsedMs ?? 0,
+							recoveryRemainingMs: event.recoveryRemainingMs,
+						}),
 			},
 			interruptKey: this.ctx.maintenanceInterruptKey(),
 		});

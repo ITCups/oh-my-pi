@@ -1,4 +1,6 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { type } from "@oh-my-pi/omptype";
+import { nestedBenefitSchema } from "../task/types";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import {
@@ -75,6 +77,9 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		const context = optionalString(record, "context");
 		const tools = optionalTools(record);
 		const model = normalizeModelSelector(record.model);
+		const nestedBenefit = record.nestedBenefit === undefined ? undefined : nestedBenefitSchema(record.nestedBenefit);
+		if (nestedBenefit instanceof type.errors)
+			throw new ToolError(`workpool nestedBenefit is invalid: ${nestedBenefit.summary}`);
 		const modelProblem = invalidModelSelectorReason(model, "workpool()", {
 			settings: options.session.settings,
 			invocationKind: "eval",
@@ -111,6 +116,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			...(perCallModel !== undefined ? { model: perCallModel } : {}),
 			...(context ? { context } : {}),
 			customTools,
+			nestedBenefit,
 		});
 		options.emitStatus?.({ op: "workpool", action: "create", pool: name, count: pool.limit() });
 		return { name, agent: policy.agentName, limit: pool.limit() };

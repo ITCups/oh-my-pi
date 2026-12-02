@@ -1,4 +1,4 @@
-import type { Agent, AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { Tokenizer, type Agent, type AgentMessage, type AgentContext } from "@oh-my-pi/pi-agent-core";
 import {
 	calculatePromptTokens,
 	findTranscriptUsageAnchor,
@@ -105,6 +105,23 @@ export class SessionStatsTracker {
 
 	get #tokenizer() {
 		return this.#host.agent.tokenizer;
+	}
+
+	/** Estimate the exact prepared request for another model, without reusing a source-model usage anchor. */
+	estimateProjectedContext(model: Model, context: AgentContext): number {
+		const tokenizer = new Tokenizer(model);
+		const source: NonMessageTokenSource = {
+			model,
+			systemPrompt: context.systemPrompt,
+			agent: {
+				state: { tools: context.tools },
+				prunesToolDescriptions: target => this.#host.agent.prunesToolDescriptions(target),
+			},
+		};
+		return (
+			computeNonMessageTokens(source, tokenizer, this.#host.session.settings?.revision) +
+			tokenizer.countMessages(context.messages)
+		);
 	}
 
 	/** Tool-schema tokens the active model carries in its prompt. */

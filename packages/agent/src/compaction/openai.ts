@@ -1,3 +1,4 @@
+import { parsePartialCompactionUsage } from "./compaction-v2-streaming";
 /**
  * Remote compaction utilities.
  *
@@ -942,6 +943,7 @@ export async function requestOpenAiRemoteCompaction(
 		codexCompaction?: CodexCompactionContext;
 		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
 		rewriteOutputs?: boolean;
+		onUsage?: (usage: Partial<ResponsesCompactionUsage> | undefined) => void;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
 	model = await withResolvedHeaders(model, signal);
@@ -1089,6 +1091,7 @@ export async function requestOpenAiRemoteCompaction(
 	}
 
 	const data = (await response.json()) as { output?: unknown[]; usage?: unknown } | undefined;
+	opts?.onUsage?.(parsePartialCompactionUsage({ response: data }));
 	const rawOutput = data?.output ?? [];
 	const replacementHistory = rawOutput.filter(
 		(item): item is Record<string, unknown> =>

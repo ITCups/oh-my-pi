@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Preserve indentation, quoted spaces and trailing whitespace when literal Markdown code wraps in narrow terminals.
+- Preserve source tabs and line endings when copying fenced code and quote bodies, including code inside lists and quotes.
 - Multi-line pastes under tmux with `extended-keys` now keep their line breaks instead of inserting `[106;5u` text and corrupting the screen ([#21159](https://github.com/can1357/oh-my-pi/issues/21159)).
 - A reactive value or effect that was disposed while it was mid-refresh (for example, when a `For`/`Index` list entry is removed) no longer runs its function or refreshes its remaining sources ([#21248](https://github.com/can1357/oh-my-pi/pull/21248) by [@eggpeat](https://github.com/eggpeat))
 - Rex now receives desktop notification text instead of a terminal bell and shows colored curly underlines on typos ([#21313](https://github.com/can1357/oh-my-pi/pull/21313) by [@paulodearaujo](https://github.com/paulodearaujo)).

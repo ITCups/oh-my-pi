@@ -1,5 +1,6 @@
 /** Context maintenance for an active coding-agent session. */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { scheduler } from "node:timers/promises";
 import {
 	type Agent,
@@ -64,6 +65,7 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -504,7 +506,7 @@ function handoffSummaryFromDocument(
  * failure — a turn the pass aborted (or a resume it inherited from an earlier
  * pass) is resumed exactly as after a committed summary.
  */
-class ManualCompactionNoOpError extends Error {
+export class ManualCompactionNoOpError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "ManualCompactionNoOpError";
@@ -519,6 +521,10 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/** Native capture may distinguish an already-admitted switch compaction. */
+	switchSideStreamFn?: StreamFn;
+	onUntrackedInference?: () => Promise<void>;
+	assertInferenceOpen?: () => Promise<void>;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -666,6 +672,11 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
+	readonly #switchCompaction = new AsyncLocalStorage<{
+		onUsage: (model: Model, message: AssistantMessage, attemptId: string) => void;
+		onRemote: NonNullable<SummaryOptions["onRemoteCompactionAttempt"]>;
+		onStart: (model: Model, attemptId: string, effort: string | undefined) => Promise<() => void>;
+	}>();
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
@@ -1359,6 +1370,19 @@ export class SessionMaintenance {
 		}
 	}
 
+	/** Internal: the native loop already owns foreground settlement and continuation. */
+	compactAtInferenceBoundary(
+		instructions: string,
+		signal: AbortSignal,
+		onUsage: (model: Model, message: AssistantMessage, attemptId: string) => void,
+		onRemote: NonNullable<SummaryOptions["onRemoteCompactionAttempt"]>,
+		onStart: (model: Model, attemptId: string, effort: string | undefined) => Promise<() => void>,
+	): Promise<CompactionResult> {
+		return this.#switchCompaction.run({ onUsage, onRemote, onStart }, () =>
+			this.compact(instructions, { suppressContinuation: true }, 0, undefined, undefined, signal),
+		);
+	}
+
 	/**
 	 * Manually compact context. Foreground modes interrupt the current turn;
 	 * background modes prepare against a snapshot and apply at a safe boundary.
@@ -1375,6 +1399,7 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
+		heldBoundarySignal?: AbortSignal,
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
@@ -1443,12 +1468,15 @@ export class SessionMaintenance {
 			return result;
 		};
 		const compactionAbortController = retryController ?? new AbortController();
+		const abortHeld = () => compactionAbortController.abort(heldBoundarySignal?.reason);
+		if (heldBoundarySignal?.aborted) abortHeld();
 		const compactionSignal = options?.signal
 			? AbortSignal.any([compactionAbortController.signal, options.signal])
 			: compactionAbortController.signal;
 		if (compactionSignal.aborted) throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
+		heldBoundarySignal?.addEventListener("abort", abortHeld, { once: true });
 		const manualCompactionCleanup =
-			ownsCompactionController && !background ? Promise.withResolvers<void>() : undefined;
+			ownsCompactionController && !background && !heldBoundarySignal ? Promise.withResolvers<void>() : undefined;
 		if (ownsCompactionController) {
 			this.#compactionAbortController = compactionAbortController;
 		}
@@ -1558,8 +1586,27 @@ export class SessionMaintenance {
 			const effectiveSettings = resolveMethodSettings(compactionSettings, selectedMethod);
 			const requireProviderRemote = selectedMethod === "remote" && !effectiveSettings.remoteEndpoint;
 			const remoteReader = selectedMethod === "remote" ? options?.readerModel : undefined;
-			const compactionCandidates =
-				selectedMethod === "handoff"
+			if (heldBoundarySignal && selectedMethod === "remote" && effectiveSettings.remoteEndpoint) {
+				throw new Error("Held switch compaction cannot use an unverified remote endpoint");
+			}
+			if (
+				heldBoundarySignal &&
+				selectedMethod === "remote" &&
+				activeModel.remoteCompaction?.model &&
+				activeModel.remoteCompaction.model !== activeModel.id
+			) {
+				throw new Error("Held switch compaction cannot substitute a different remote model");
+			}
+			const eligible = (candidate: Model): boolean =>
+				(!requireProviderRemote || canUseLiveProviderNativeCompaction(candidate, activeModel, effectiveSettings)) &&
+				(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader));
+			// A held switch uses exactly the current, already-authorized model; it never
+			// widens to a configured role or a different provider after failure.
+			const compactionCandidates = heldBoundarySignal
+				? eligible(activeModel)
+					? [activeModel]
+					: []
+				: selectedMethod === "handoff"
 					? []
 					: this.#getCompactionModelCandidates(
 							this.#host.modelRegistry.getAvailable(),
@@ -1570,7 +1617,8 @@ export class SessionMaintenance {
 										(!remoteReader || canReplayRemoteCompactionFrom(candidate, remoteReader))
 								: undefined,
 						);
-			if ((requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
+			if ((heldBoundarySignal || requireProviderRemote || remoteReader) && compactionCandidates.length === 0) {
+				if (heldBoundarySignal) throw new Error("Selected native compaction method unavailable");
 				// Reached only after an earlier soft pass failed; its warning already named the cause.
 				if (fallbackMethodIndex === -1) {
 					throw new Error(`remote compaction is unavailable for ${activeModel.id}`);
@@ -1874,6 +1922,7 @@ export class SessionMaintenance {
 			const err = toError(error);
 			if (error instanceof ManualCompactionNoOpError) rejectedAsNoOp = true;
 			if (
+				!heldBoundarySignal &&
 				methodAttempted &&
 				!compactionCommitted &&
 				!compactionSignal.aborted &&
@@ -1904,6 +1953,7 @@ export class SessionMaintenance {
 			options?.onError?.(err);
 			throw error;
 		} finally {
+			heldBoundarySignal?.removeEventListener("abort", abortHeld);
 			if (ownsCompactionController) {
 				if (manualCompactionStarted) {
 					await this.#emitManualCompactionEnd(
@@ -4140,6 +4190,64 @@ export class SessionMaintenance {
 		);
 	}
 
+	/** Attribute each summary invocation without changing its transport or journal owner. */
+	async #completeCompaction(
+		model: Model,
+		context: Context,
+		options: SimpleStreamOptions | undefined,
+		sideStream: boolean,
+	): Promise<AssistantMessage> {
+		const runner = this.#host.extensionRunner;
+		const sessionId = this.#host.sessionId();
+		const nativeAttemptId = crypto.randomUUID();
+		const requestOptions: SimpleStreamOptions = {
+			...options,
+			nativeRequestAttemptId: nativeAttemptId,
+			onProviderLifecycle: runner?.hasHandlers("provider_lifecycle")
+				? (event, requestModel) => runner.emitProviderLifecycle(event, requestModel, sessionId)
+				: options?.onProviderLifecycle,
+		};
+		const observer = sideStream ? this.#switchCompaction.getStore() : undefined;
+		const checkAdmission = observer
+			? await observer.onStart(
+					model,
+					nativeAttemptId,
+					typeof options?.reasoning === "string" ? options.reasoning : undefined,
+				)
+			: undefined;
+		checkAdmission?.();
+		const message = sideStream
+			? await (
+					await (observer ? (this.#host.switchSideStreamFn ?? this.#host.sideStreamFn) : this.#host.sideStreamFn)(
+						model,
+						context,
+						requestOptions,
+					)
+				).result()
+			: await completeSimple(model, context, requestOptions);
+		message.nativeRequestAttemptId = nativeAttemptId;
+		observer?.onUsage(model, message, nativeAttemptId);
+		if (
+			runner?.hasHandlers("compaction_usage") &&
+			message.stopReason !== "error" &&
+			message.stopReason !== "aborted"
+		) {
+			void runner
+				.emit({
+					type: "compaction_usage",
+					sessionId,
+					nativeAttemptId,
+					provider: message.provider,
+					model: message.model,
+					responseId: message.responseId,
+					timestamp: message.timestamp,
+					usage: message.usage,
+				})
+				.catch(() => {});
+		}
+		return message;
+	}
+
 	/**
 	 * Reporter for the spend of one compaction attempt under `method`. Only the
 	 * spend needs journaling: the summary lands on the compaction entry.
@@ -4180,11 +4288,15 @@ export class SessionMaintenance {
 		/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 		onAttempt?: (message: AssistantMessage) => void,
 	): Promise<CompactionResult> {
+		if (this.#switchCompaction.getStore()) await this.#host.assertInferenceOpen?.();
+		else await this.#host.onUntrackedInference?.();
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
-		const compactionJournal = this.#journalCompaction(method);
+		// The held-switch observer owns its usage entry and the exact provenance link.
+		// Ordinary compaction retains the upstream spend journal. Never bill both.
+		const compactionJournal = this.#switchCompaction.getStore() ? undefined : this.#journalCompaction(method);
 		const journal: CompletionJournal | undefined =
 			onAttempt === undefined
 				? compactionJournal
@@ -4209,6 +4321,7 @@ export class SessionMaintenance {
 					{
 						...options,
 						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+						onRemoteCompactionAttempt: this.#switchCompaction.getStore()?.onRemote,
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
@@ -4222,8 +4335,7 @@ export class SessionMaintenance {
 						// summary requests in parallel (chatgpt-codex review on
 						// #3751).
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							const message = await stream.result();
+							const message = await this.#completeCompaction(requestModel, requestContext, requestOptions, true);
 							// One call per provider attempt, so a retried or failed one is billed too.
 							journal?.(message);
 							return message;
@@ -4232,6 +4344,7 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
+				if (this.#switchCompaction.getStore()) throw error;
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
 				if (error instanceof NativeCompactionError) {
@@ -6360,6 +6473,7 @@ export class SessionMaintenance {
 				({ summary, shortSummary, firstKeptEntryId, tokensBefore, details } = snapcompactResult);
 				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
 			} else {
+				await this.#host.onUntrackedInference?.();
 				const liveModel = this.#model;
 				const candidates = this.#getCompactionModelCandidates(
 					availableModels,
@@ -6413,7 +6527,12 @@ export class SessionMaintenance {
 									oneshotRetry: false,
 									// The default transport, wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const message = await completeSimple(requestModel, requestContext, requestOptions);
+										const message = await this.#completeCompaction(
+											requestModel,
+											requestContext,
+											requestOptions,
+											false,
+										);
 										journal?.(message);
 										return message;
 									},

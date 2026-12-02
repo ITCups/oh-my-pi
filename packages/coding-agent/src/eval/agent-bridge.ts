@@ -18,6 +18,8 @@ import {
 } from "../task/structured-subagent";
 import type { AgentProgress, SingleResult, StructuredSubagentSchemaMode } from "../task/task-details";
 import type { NestedRepoPatch } from "../task/task-details";
+import { nestedBenefitSchema } from "../task/types";
+import type { TaskNestedBenefit } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { assertEvalSpawnBudget } from "./budget-bridge";
@@ -37,6 +39,7 @@ const agentArgsSchema = type({
 	"apply?": "boolean",
 	"merge?": "boolean",
 	"tools?": "string[]",
+	"nestedBenefit?": nestedBenefitSchema,
 	"+": "delete",
 });
 
@@ -51,6 +54,7 @@ interface EvalAgentArgs {
 	apply?: boolean;
 	merge?: boolean;
 	tools?: string[];
+	nestedBenefit?: TaskNestedBenefit;
 }
 
 export interface EvalAgentBridgeOptions {
@@ -223,6 +227,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						session: options.session,
 						invocationKind: "eval",
 						assignment: parsed.prompt,
+						nestedBenefit: parsed.nestedBenefit,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
 						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),

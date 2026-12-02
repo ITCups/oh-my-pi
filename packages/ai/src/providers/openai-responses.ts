@@ -1,3 +1,4 @@
+import { LifecycleObserver } from "./lifecycle-observer";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -758,6 +759,16 @@ const streamOpenAIResponsesOnce = (
 	attemptContext: ResponsesAttemptContext,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
+	const lifecycle = options?.onProviderLifecycle
+		? new LifecycleObserver(
+				{
+					onProviderLifecycle: options.onProviderLifecycle,
+					nativeRequestAttemptId: options.nativeRequestAttemptId,
+					signal: options.signal,
+				},
+				model,
+			)
+		: undefined;
 
 	// Start async processing
 	(async () => {
@@ -993,6 +1004,7 @@ const streamOpenAIResponsesOnce = (
 						}
 						const lease = webSocketLease!;
 						return lease.session.events(requestParams, {
+							onDispatch: lifecycle ? () => lifecycle.begin("websocket") : undefined,
 							signal: requestSignal,
 							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
@@ -1004,18 +1016,22 @@ const streamOpenAIResponsesOnce = (
 						headers,
 						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
 					);
+					const requestFetch = wrapFetchForCopilotFallback(
+						wrapFetchForRequestCompression(
+							lifecycle ? lifecycle.fetch(options?.fetch ?? fetch) : (options?.fetch ?? fetch),
+							model,
+						),
+						model.provider === "github-copilot",
+						resolveCopilotRequestIdentity(options?.headers),
+						copilotCacheKey,
+						copilotCacheSnapshot,
+					);
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
 						headers: headersWithTimeout,
 						body: requestParams,
 						signal: requestSignal,
-						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-							model.provider === "github-copilot",
-							resolveCopilotRequestIdentity(options?.headers),
-							copilotCacheKey,
-							copilotCacheSnapshot,
-						),
+						fetch: requestFetch,
 						shouldRetryResponse: (response, bodyText) =>
 							!AIError.isRequestBodyReadTimeout(response.status, bodyText) ||
 							lastSubmittedRequestWasFullReplay !== true,
@@ -1243,6 +1259,14 @@ const streamOpenAIResponsesOnce = (
 				const timedOpenaiStream = useWebSocket ? openaiStream : timeResponsesStream(openaiStream);
 				const observedOpenaiStream = (async function* (): AsyncGenerator<ResponseStreamEvent> {
 					for await (const event of timedOpenaiStream) {
+						lifecycle?.chunk();
+						if (event.type === "response.output_text.delta" && event.delta) lifecycle?.visible("text");
+						if (
+							(event.type === "response.reasoning_summary_text.delta" ||
+								event.type === "response.reasoning_text.delta") &&
+							event.delta
+						)
+							lifecycle?.visible("reasoning");
 						if (isOpenAIResponsesReplayUnsafeEvent(event)) {
 							sawReplayUnsafeOutput = true;
 							if (!forwardAttemptLive) {
@@ -1344,6 +1368,7 @@ const streamOpenAIResponsesOnce = (
 					forwardAttemptEvents();
 					break;
 				} catch (error) {
+					lifecycle?.end(false);
 					const streamFailure = abortTracker.getLocalAbortReason() ?? error;
 					// A socket that died after the server accepted the run may still
 					// finish server-side: adopt the stored result instead of replaying
@@ -1482,11 +1507,17 @@ const streamOpenAIResponsesOnce = (
 					nativeOutputItems.length = 0;
 
 					if (!encryptedReasoningRetry) {
-						await waitForRetry(
-							options?.providerRetryWait,
-							OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS,
-							options?.signal,
-						);
+						lifecycle?.backoff("retry");
+						lifecycle?.backoff("backoff_start");
+						try {
+							await waitForRetry(
+								options?.providerRetryWait,
+								OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS,
+								options?.signal,
+							);
+						} finally {
+							lifecycle?.backoff("backoff_end");
+						}
 					}
 					if (abortTracker.wasCallerAbort()) throw new AIError.AbortError();
 					openaiStream = await openResponsesStreamWithFallbacks();
@@ -1589,6 +1620,7 @@ const streamOpenAIResponsesOnce = (
 		}
 		stampStreamTiming(output, startTime, firstTokenTime);
 		markMissingCopilotUsageFrame(model, output);
+		lifecycle?.end(output.stopReason !== "error" && output.stopReason !== "aborted");
 		if (output.stopReason === "error" || output.stopReason === "aborted") {
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 		} else {

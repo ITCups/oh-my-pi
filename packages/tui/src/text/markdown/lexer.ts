@@ -7,6 +7,7 @@
 import {
 	Lexer,
 	Marked,
+	type MarkedOptions,
 	type Token,
 	type TokenizerAndRendererExtension,
 	type TokenizerThis,
@@ -189,8 +190,8 @@ parser.use({
 parser.use({ tokenizer: { del: () => undefined } });
 
 /** Lex a document. */
-export function lexMarkdown(source: string): TokensList {
-	return parser.lexer(source);
+export function lexMarkdown(source: string, options?: Pick<MarkedOptions, "preserveCodeSource">): TokensList {
+	return parser.lexer(source, options);
 }
 
 /**

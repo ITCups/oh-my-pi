@@ -92,6 +92,10 @@ export interface JudgmentUsage {
 	duration?: number;
 	/** What a native judge was asked and answered; prompted backends report usage only. */
 	judgment?: JudgmentRecord;
+	responseId?: string;
+	requestEvidence?: AssistantMessage["requestEvidence"];
+	messageTimestamp?: number;
+	nativeRequestAttemptId?: string;
 }
 
 export interface JudgeDeps {
@@ -847,6 +851,10 @@ export class ChainJudge implements Judge {
 					stopReason: attempt.stopReason,
 					errorMessage: attempt.errorMessage,
 					duration: attempt.duration,
+					responseId: attempt.responseId,
+					requestEvidence: attempt.requestEvidence,
+					messageTimestamp: attempt.timestamp,
+					nativeRequestAttemptId: attempt.nativeRequestAttemptId,
 					startedAt: attempt.timestamp,
 				}),
 		});

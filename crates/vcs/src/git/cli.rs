@@ -246,7 +246,14 @@ pub(crate) fn detach_from_terminal(cmd: &mut std::process::Command) {
 	std::os::unix::process::CommandExt::setsid(cmd, true);
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn detach_from_terminal(cmd: &mut std::process::Command) {
+	use std::os::windows::process::CommandExt;
+	// Git and hooks use captured streams, never an interactive terminal.
+	cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(any(unix, windows)))]
 #[allow(
 	clippy::needless_pass_by_ref_mut,
 	reason = "no controlling terminal to detach from off unix; the signature matches the unix \

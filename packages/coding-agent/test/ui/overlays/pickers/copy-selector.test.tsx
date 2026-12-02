@@ -6,7 +6,7 @@ import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-v
 import { nativeShell } from "../../../helpers/native-shell";
 import type { TranscriptEntryLike } from "../../../../src/session/transcript/transcript-entry";
 import type { CopyPickSource } from "../../../../src/modes/view-model/overlays/copy-selector";
-import { CopySelector } from "../../../../src/ui/overlays/pickers/copy-selector";
+import { collectBlocks, CopySelector, targetCopy } from "../../../../src/ui/overlays/pickers/copy-selector";
 import { type Driver, pickerSuite } from "./harness";
 
 const usage = {
@@ -32,6 +32,75 @@ const assistant = (content: unknown[]) => ({
 const CODE = "const answer = 42;\nconsole.log(answer);";
 const LINK = "https://github.com/can1357/oh-my-pi/pull/10503";
 const LONG = Array.from({ length: 450 }, (_, i) => `line ${i}`).join("\n");
+
+test("copy blocks retain source bytes rather than their narrow formatted preview", () => {
+	const code = '\n\tif ready:\n\t\tprint("alpha    beta\\\\n`value`")  \n\n';
+	for (const source of [
+		`\`\`\`py\n${code}\n\`\`\``,
+		`- example:\n  \`\`\`py\n${code
+			.split("\n")
+			.map(line => `  ${line}`)
+			.join("\n")}\n  \`\`\``,
+		`> note\n>\n> \`\`\`py\n${code
+			.split("\n")
+			.map(line => `> ${line}`)
+			.join("\n")}\n> \`\`\``,
+	]) {
+		const target = {
+			turnId: "copy",
+			isUserTurn: false,
+			entries: [entry("copy", null, assistant([{ type: "text", text: source }]))],
+		};
+		const blocks = collectBlocks(target);
+		expect(blocks.filter(block => block.kind === "code").map(block => block.content)).toEqual([code]);
+		if (source.startsWith(">")) expect(blocks.map(block => block.kind)).toEqual(["quote", "code"]);
+		expect(targetCopy(target, blocks)).toEqual({ content: source, label: "assistant message" });
+	}
+});
+
+test("copying an open fence preserves the assistant and code terminal newline through containers", () => {
+	for (const source of [
+		"```sh\nprintf ok\n",
+		"- example:\n  ```sh\n  printf ok\n",
+		"> ```sh\n> printf ok\n",
+		"> ```sh\n> printf ok\n>\n",
+	]) {
+		const target = {
+			turnId: "copy",
+			isUserTurn: false,
+			entries: [entry("copy", null, assistant([{ type: "text", text: source }]))],
+		};
+		const blocks = collectBlocks(target);
+		expect(blocks.find(block => block.kind === "code")?.content).toBe(
+			source.endsWith(">\n") ? "printf ok\n\n" : "printf ok\n",
+		);
+		expect(targetCopy(target, blocks)).toEqual({ content: source, label: "assistant message" });
+	}
+});
+
+test("copying fenced source retains CRLF and tabs", () => {
+	const code = "\tfirst\r\n\tsecond  ";
+	const target = {
+		turnId: "copy",
+		isUserTurn: false,
+		entries: [entry("copy", null, assistant([{ type: "text", text: `\`\`\`py\r\n${code}\r\n\`\`\`` }]))],
+	};
+	expect(collectBlocks(target).map(block => block.content)).toEqual([code]);
+});
+
+test("the distinct quote target retains source tabs, CRLF and trailing body whitespace", () => {
+	for (const source of ["> a\tb\r\n> c  ", "- example:\r\n  > a\tb\r\n  > c  "]) {
+		const target = {
+			turnId: "copy",
+			isUserTurn: false,
+			entries: [entry("copy", null, assistant([{ type: "text", text: source }]))],
+		};
+		const blocks = collectBlocks(target);
+		expect(blocks.map(block => ({ kind: block.kind, content: block.content }))).toEqual([
+			{ kind: "quote", content: "a\tb\r\nc  " },
+		]);
+	}
+});
 const BASIC = [
 	entry("u1", null, { role: "user", content: "fix the logging ✨ 日本語", timestamp: 1 }),
 	entry(

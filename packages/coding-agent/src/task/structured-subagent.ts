@@ -1,9 +1,51 @@
+import { cfgTaskFamilyBudget } from "./settings";
 /**
  * Shared policy resolution and execution for task and eval subagents.
  *
  * The two public frontends deliberately retain their presentation concerns, but
  * every decision that affects what a child may run lives here.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import * as fsSync from "node:fs";
+import { parseAgent } from "./agents";
+
+interface CompletionValidatorRole {
+	path: string;
+	sha256: string;
+	selector: string;
+	snapshotCwd?: string;
+	snapshotRoots?: string[];
+}
+const completionRole = new AsyncLocalStorage<CompletionValidatorRole>();
+export function withCompletionValidatorRole<T>(role: CompletionValidatorRole, run: () => T): T {
+	return completionRole.run({ ...role }, run);
+}
+function bindCompletionValidator(agent: AgentDefinition, effectiveAgent: AgentDefinition): AgentDefinition {
+	const expected = completionRole.getStore();
+	if (!expected) return effectiveAgent;
+	if (
+		agent.name !== "completion_validator" ||
+		agent.source !== "user" ||
+		!agent.filePath ||
+		fsSync.realpathSync(agent.filePath) !== fsSync.realpathSync(expected.path)
+	) {
+		throw new Error("Completion validator role provenance/policy refused");
+	}
+	const bytes = fsSync.readFileSync(agent.filePath);
+	if (createHash("sha256").update(bytes).digest("hex") !== expected.sha256) {
+		throw new Error("Completion validator role provenance/policy refused");
+	}
+	const parsed = parseAgent(agent.filePath, bytes.toString("utf8"), "user", "warn");
+	if (
+		JSON.stringify(agent) !== JSON.stringify(parsed) ||
+		agent.blocking !== true ||
+		(agent.spawns !== undefined && (!Array.isArray(agent.spawns) || agent.spawns.length !== 0))
+	) {
+		throw new Error("Completion validator role provenance/policy refused");
+	}
+	return { ...effectiveAgent, spawns: [] };
+}
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
@@ -27,6 +69,7 @@ import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import type { TaskSpawnIdentity } from "../extensibility/extensions/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -43,6 +86,8 @@ import { owningSessionId } from "../tools/session-id";
 import { isIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
+import { currentThreadId } from "../thread/identity";
+import type { TaskNestedBenefit, TaskSpawnStatus } from "./family-budget";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import {
@@ -168,6 +213,10 @@ export interface StructuredSubagentRequest {
 	effort?: TaskEffort;
 	/** Caller's description of how open-ended the work is; steers the child's `auto` thinking classification. */
 	solutionSpace?: string;
+	/** Structured estimate supplied unchanged to native and extension nested admission. */
+	nestedBenefit?: TaskNestedBenefit;
+	/** Native attempt identity allocated once for the actual dispatch. */
+	spawnIdentity?: TaskSpawnIdentity;
 	identity?: StructuredSubagentIdentity;
 	index?: number;
 	parentToolCallId?: string;
@@ -218,6 +267,9 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
+	/** Guarded extension selection must not fall back or prewalk. */
+	exactModel?: boolean;
+	exactParentProvider?: string;
 	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
@@ -532,7 +584,7 @@ export async function resolveEffectiveSubagentPolicy(
 			`Agent "${agentName}" is disabled in settings. Enable it via /agents, or use a different agent type.${enabled.length > 0 ? ` Available: ${enabled.join(", ")}` : ""}`,
 		);
 	}
-	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
+	const effectiveAgent = bindCompletionValidator(agent, planMode ? createPlanModeAgent(agent) : agent);
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
 	const schema = resolveSchema(
 		request,
@@ -648,13 +700,30 @@ async function applySpawnHook(
 	request: StructuredSubagentRequest,
 	policy: EffectiveSubagentPolicy,
 ): Promise<EffectiveSubagentPolicy> {
+	const completion = completionRole.getStore();
+	const completionProvider = completion?.selector.slice(0, completion.selector.indexOf("/"));
+	if (
+		completion &&
+		(policy.modelOverride?.length !== 1 ||
+			policy.modelOverride[0] !== completion.selector ||
+			request.session.getActiveModel?.()?.provider !== completionProvider)
+	) {
+		throw new StructuredSubagentError("preflight", "Completion validator approved route changed before dispatch.");
+	}
+	const guarded = request.session.taskFamily?.budget !== undefined;
+	const parentProvider = guarded ? request.session.getActiveModel?.()?.provider : undefined;
+	if (guarded && !parentProvider)
+		throw new StructuredSubagentError(
+			"preflight",
+			"lineage_unavailable: guarded spawn requires the immediate parent provider",
+		);
 	const emit = request.session.emitBeforeSubagentSpawn;
-	if (!emit) return policy;
+	if (!emit && !guarded && !completion) return policy;
 	const spawnKey =
 		request.identity?.id ??
 		request.identity?.label ??
 		(request.parentToolCallId !== undefined ? `${request.parentToolCallId}:${request.index ?? 0}` : undefined);
-	const spawnResult = await emit(
+	const spawnResult = await emit?.(
 		{
 			type: "before_subagent_spawn",
 			agent: policy.agentName,
@@ -662,6 +731,9 @@ async function applySpawnHook(
 			modelRole: policy.modelRole,
 			patterns: policy.modelOverride ?? [],
 			spawnKey,
+			identity: request.spawnIdentity,
+			familyBudget: request.session.taskFamily?.budget,
+			nestedBenefit: request.nestedBenefit,
 			...(request.parentToolCallId !== undefined
 				? { parentToolCallId: request.parentToolCallId, itemIndex: request.index ?? 0 }
 				: {}),
@@ -671,10 +743,44 @@ async function applySpawnHook(
 	if (spawnResult?.block) {
 		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
 	}
-	if (spawnResult?.model === undefined) return policy;
-	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
-	if (replacement.length === 0) return policy;
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	if (completion) {
+		if (
+			request.session.getActiveModel?.()?.provider !== completionProvider ||
+			(spawnResult?.model !== undefined &&
+				(typeof spawnResult.model !== "string" || spawnResult.model !== completion.selector))
+		) {
+			throw new StructuredSubagentError("preflight", "Completion validator approved route changed during spawn.");
+		}
+		return { ...policy, modelRoute: spawnResult?.note, exactModel: true, exactParentProvider: completionProvider };
+	}
+	if (guarded && request.session.getActiveModel?.()?.provider !== parentProvider) {
+		throw new StructuredSubagentError(
+			"preflight",
+			"lineage_unavailable: parent provider changed during guarded admission",
+		);
+	}
+	if (!guarded && spawnResult?.model === undefined) return policy;
+	const replacement =
+		spawnResult?.model === undefined
+			? (policy.modelOverride ?? [])
+			: resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
+	if (replacement.length === 0 && !guarded) return policy;
+	if (guarded && (replacement.length !== 1 || !/^[^\s/*?:]+\/[^\s*?:]+(?::[a-z0-9_]+)?$/i.test(replacement[0]))) {
+		throw new StructuredSubagentError("preflight", "Guarded spawn requires one exact provider/model selector.");
+	}
+	if (guarded && !replacement[0].startsWith(`${parentProvider}/`)) {
+		throw new StructuredSubagentError(
+			"preflight",
+			"Cross-provider guarded spawn denied for the immediate parent provider.",
+		);
+	}
+	return {
+		...policy,
+		modelOverride: replacement,
+		modelRoute: spawnResult?.note,
+		exactModel: guarded,
+		exactParentProvider: parentProvider,
+	};
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -743,14 +849,22 @@ function buildExecutorOptions(
 	id: string,
 ): ExecutorOptions {
 	const { session } = request;
+	if (policy.exactModel && session.getActiveModel?.()?.provider !== policy.exactParentProvider)
+		throw new StructuredSubagentError(
+			"preflight",
+			"lineage_unavailable: parent provider changed before guarded dispatch",
+		);
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
 	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
-		cwd: session.cwd,
+		cwd: completionRole.getStore()?.snapshotCwd ?? session.cwd,
 		costGate: session.costGate,
-		additionalDirectories: session.additionalDirectories,
+		additionalDirectories: completionRole.getStore()?.snapshotCwd
+			? completionRole.getStore()?.snapshotRoots
+			: session.additionalDirectories,
+		completionSnapshot: !!completionRole.getStore()?.snapshotCwd,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		agent: policy.effectiveAgent,
@@ -766,6 +880,8 @@ function buildExecutorOptions(
 		detached: request.detached,
 		id,
 		taskDepth: session.taskDepth ?? 0,
+		taskFamily: session.taskFamily,
+		spawnIdentity: request.spawnIdentity,
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
@@ -775,7 +891,8 @@ function buildExecutorOptions(
 		compactionThresholdOverride: policy.compactionThresholdOverride,
 		oauthAccountPools: policy.oauthAccountPools,
 		parentActiveModelPattern: policy.parentActiveModelPattern,
-		parentActiveProvider: session.getActiveModel?.()?.provider,
+		parentActiveProvider: policy.exactModel ? policy.exactParentProvider : session.getActiveModel?.()?.provider,
+		exactModel: policy.exactModel,
 		journalTaskLabel: journalCompletion(session.sessionManager, { purpose: "task-label" }),
 		perCallModelGrants: policy.perCallModelGrants,
 		callerSelectedModel:
@@ -997,6 +1114,54 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
+	const family = request.session.taskFamily;
+	const nativeSessionId = request.session.getSessionId?.();
+	if (family && nativeSessionId && family.sessionId !== nativeSessionId) {
+		throw new StructuredSubagentError(
+			"preflight",
+			"lineage_unavailable: native session changed without family reattachment",
+		);
+	}
+	if (!family) {
+		if (cfgTaskFamilyBudget.get(request.session.settings) && (request.session.taskDepth ?? 0) > 0) {
+			throw new StructuredSubagentError(
+				"preflight",
+				"lineage_unavailable: nested spawning requires native root-family authority",
+			);
+		}
+		return runAdmittedStructuredSubagent(request);
+	}
+	const attemptId = crypto.randomUUID();
+	const admission = await family.acquire(attemptId, currentThreadId(), request.agent ?? "task", request.nestedBenefit);
+	const admittedRequest = { ...request, spawnIdentity: admission.identity };
+	let status: TaskSpawnStatus = "failed";
+	let reason: string | undefined;
+	try {
+		if (admission.denial) {
+			status = "denied";
+			throw new StructuredSubagentError("preflight", admission.denial);
+		}
+		request.signal?.throwIfAborted();
+		const execution = await runAdmittedStructuredSubagent(admittedRequest);
+		status = execution.result.aborted
+			? "aborted"
+			: execution.result.exitCode !== 0 || execution.result.error
+				? "failed"
+				: "completed";
+		reason = execution.result.stderr;
+		await family.complete(attemptId, execution.result.id, status);
+		return execution;
+	} catch (error) {
+		if (request.signal?.aborted) status = "cancelled";
+		else if (error instanceof StructuredSubagentError && error.kind === "preflight") status = "denied";
+		reason = error instanceof Error ? error.message : String(error);
+		throw error;
+	} finally {
+		await family.finish(attemptId, status, reason);
+	}
+}
+
+async function runAdmittedStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	let changesApplied: boolean | null = null;
@@ -1021,6 +1186,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		});
 		await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		if (completionRole.getStore()?.snapshotCwd && policy.isIsolated) {
+			throw new Error("Completion snapshot cannot use isolation, merge, or apply");
+		}
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};

@@ -1,3 +1,4 @@
+import type { MutationMetrics } from "../mutation-metrics";
 import type { CoordinationDetails } from "./wait";
 import { type ProcWriteDetails } from "./proc-render";
 import { type CfgWriteDetails } from "./cfg-render";
@@ -6,6 +7,8 @@ import type { OutputMeta } from "../output-meta-format";
 
 /** Details returned by the write tool for transcript rendering. */
 export interface WriteToolDetails {
+	/** Opt-in verified plain-text write receipt; never contains content or paths. */
+	observability_mutation?: MutationMetrics;
 	diagnostics?: FileDiagnosticsResult;
 	meta?: OutputMeta;
 	/** Set when the file was auto-chmod'd because content begins with a `#!` shebang. */

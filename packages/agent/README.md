@@ -474,3 +474,18 @@ recorded as `"skipped"` even though they never start a span.
 ## License
 
 MIT
+
+## Bounded local experiments
+
+`runBoundedExperiment` from `@oh-my-pi/pi-agent-core/bounded-experiment` runs a
+tool-free native Agent against an explicit credential-free `http://127.0.0.1`
+or `http://[::1]` OpenAI-compatible endpoint. Supply exact `model`, `prompt`,
+`maxInputBytes`, `maxOutputBytes`, `maxOutputTokens`, and `timeoutMs` limits.
+Byte limits cannot exceed 65,536, output tokens 16,384, or timeout 60,000 ms.
+One HTTP send is reserved before dispatch; redirects, hidden retries, model
+switching, tools, fallback routes, and credential/config discovery are refused.
+Missing or inconsistent provider-reported usage remains `null`, never estimated.
+
+Normal Agent invocations retain `nativeRequestAttemptId` on partial, final,
+aborted and setup-failure assistant messages. This local UUID identifies one
+native invocation, not an HTTP send, provider response, or billing receipt.

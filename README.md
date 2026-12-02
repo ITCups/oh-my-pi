@@ -36,6 +36,12 @@ The most capable agent surface that ships. Continuously tuned by real-world use 
 > while we evaluate how open contributions go. Depending on the results, the
 > vouch system may return.
 
+### ITCups persistent native hosts
+
+The opt-in local-control API preserves one owning interactive session per process. Native hosts refuse busy, missing, moved-away or unverifiable histories rather than silently forking them. Dialog answers and attachment admission are bound to the exact machine, session and host generation; native SDK transitions revoke stale views. Unattended-idle shutdown requires continuous authoritative evidence and a current epoch-bound stop request. Missing evidence is not idle. Ordinary CLI/SDK ownership behavior is unchanged, and importing this API starts no host or service.
+Scoped owner-action confirmations remain native-local: only an explicit Submit can approve the exact action. Remote replies, selected defaults, cancellation and timeout confer no authority.
+
+
 ## Install
 
 **macOS · Linux**

@@ -650,6 +650,49 @@ const response = await complete(model, context, {
 });
 ```
 
+### Durable request evidence
+
+Completed OpenAI Codex HTTP/SSE and WebSocket messages can include
+`AssistantMessage.requestEvidence` (`ProviderRequestEvidence`). The plain JSON
+property survives normal message serialization:
+
+```typescript
+const message = await complete(model, context);
+const evidence = message.requestEvidence;
+if (
+	evidence?.schemaVersion === 1 &&
+	evidence.source === "final_transport_request" &&
+	evidence.provider === message.provider &&
+	evidence.model === message.model &&
+	evidence.responseId === message.responseId
+) {
+	console.log(evidence.transport, evidence.attemptId, evidence.reasoningEffort);
+}
+```
+
+The evidence contains `schemaVersion: 1`, `source: "final_transport_request"`,
+a native UUID `attemptId`, `transport: "http" | "websocket"`, `provider`, the
+final wire `model`, optional `reasoningEffort`, and the exact response-body
+`responseId`. Controls are captured from final JSON serialization after
+`onPayload` rewriting, not from the selected reasoning setting. Every physical
+send, including HTTP/compression retries and WebSocket retries or SSE fallback,
+has its own attempt identity.
+
+Missing effort means unknown; never infer a provider default. Missing evidence
+also means unknown: unsupported providers, mismatched final wire models,
+inconsistent or absent response-body IDs, failed/canceled attempts, and attaching
+to an already-running response without its original dispatch evidence do not
+produce it. WebSocket ownership history remembers at most 1024 bounded response
+IDs per connection; once exhausted, evidence stays unknown on that connection
+rather than evicting an old ID and mistaking it for a new response. Reused
+response IDs, including IDs discarded from a prior turn's queued frames, never
+receive another send's evidence. HTTP request/header IDs are
+not response-body IDs. Evidence contains
+only bounded primitive metadata, never prompts, headers, credentials, or raw
+bodies. It proves what was dispatched, not whether the provider honored those
+controls or how it routed or reasoned internally.
+
+
 ## APIs, Models, and Providers
 
 The library implements 4 API interfaces, each with its own streaming function and options:
@@ -1192,3 +1235,22 @@ usage polling do not imply that reason.
 ## License
 
 MIT
+
+## Local provider observations
+
+`StreamOptions.onProviderAttempt` observes Codex physical HTTP/WebSocket sends,
+including retries, compression rejection resends and SSE fallback. Each event
+contains a `providerAttemptId`, optional caller-supplied `nativeRequestAttemptId`
+as `nativeAttemptId`, phase, response ID when known, and retry-parent diagnostics.
+Start events optionally include a detached request payload: this is sensitive
+content, unlike durable `requestEvidence`. Receive-only WebSocket attachment does
+not fabricate a dispatch. Observer errors do not fail inference.
+
+`StreamOptions.onProviderLifecycle` observes metadata-only OpenAI Completions,
+Responses, and Codex timing: dispatch, headers, first response/text/reasoning,
+bounded chunk/gap aggregates, retry/backoff, and terminal outcome. Events include
+wall-clock seconds and monotonic milliseconds. Observation never waits for the
+consumer; at most 32 callbacks are outstanding plus one retained terminal event.
+Dropped observations and callback failures are reported through `dropped_count`.
+Neither request nor response content is included. These local hooks and native
+invocation identities are not forwarded through the pi-native gateway allowlist.

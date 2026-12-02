@@ -79,7 +79,7 @@ export function assistantText(msg: AgentMessage): string | undefined {
 export interface CodeBlock {
 	/** Info string after the opening fence (language id), trimmed. */
 	lang: string;
-	/** Block body with the trailing newline stripped. */
+	/** Block body, minus only the separator newline before an actual closing fence. */
 	code: string;
 }
 
@@ -94,8 +94,8 @@ export interface LinkTarget {
 type TokenWithChildren = Token & { tokens?: Token[]; items?: Token[] };
 
 /**
- * Fenced code blocks of assistant markdown in document order (inside list
- * items too, never inside quotes), tokenized as the renderer does.
+ * Fenced code blocks of assistant markdown in document order, including
+ * list items and quotes, tokenized as the renderer does.
  */
 function extractCodeBlocks(text: string): CodeBlock[] {
 	const blocks: CodeBlock[] = [];
@@ -106,9 +106,10 @@ function extractCodeBlocks(text: string): CodeBlock[] {
 				if (code.codeBlockStyle !== "indented") blocks.push({ lang: (code.lang ?? "").trim(), code: code.text });
 			} else if (token.type === "list") walk((token as Tokens.List).items);
 			else if (token.type === "list_item") walk((token as Tokens.ListItem).tokens);
+			else if (token.type === "blockquote") walk((token as Tokens.Blockquote).tokens);
 		}
 	};
-	walk(lexMarkdown(text));
+	walk(lexMarkdown(text, { preserveCodeSource: true }));
 	return blocks;
 }
 

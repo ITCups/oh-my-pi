@@ -13,9 +13,13 @@ import type {
 	ExtensionUIContext,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
+import { consumeOwnerInteraction } from "../../../src/extensibility/extensions/owner-action";
+import type { CompletionOwnerAction } from "../../../src/extensibility/extensions/types";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import type { NativeDialogBroker } from "../../../src/local-control/dialogs";
+import { installNativeDialogs, releaseNativeDialogs } from "../../../src/local-control/runtime-api";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -236,6 +240,127 @@ describe("ExtensionUiController ask dialog", () => {
 		await flushMicrotasks();
 		expect(prompt.closed).toBe(true);
 		expect(h.ctx.shell.focused()).toBe(ask);
+	});
+});
+
+describe("persistent native host dialogs", () => {
+	let broker: NativeDialogBroker | undefined;
+	let originalRoot: string | undefined;
+
+	beforeEach(() => {
+		originalRoot = process.env.ATLAS_HOST_ROOT;
+		delete process.env.ATLAS_HOST_ROOT;
+	});
+
+	afterEach(() => {
+		if (broker) releaseNativeDialogs(broker);
+		broker = undefined;
+		if (originalRoot === undefined) delete process.env.ATLAS_HOST_ROOT;
+		else process.env.ATLAS_HOST_ROOT = originalRoot;
+	});
+
+	function nativeHarness() {
+		const harness = makeHarness();
+		broker = installNativeDialogs({
+			machine: "ui-test",
+			sessionId: harness.ctx.sessionManager.getSessionId(),
+			generation: crypto.randomUUID(),
+		});
+		return harness;
+	}
+
+	it("accepts a generation-bound remote ask and closes the mounted local question", async () => {
+		const h = nativeHarness();
+		const pending = h.controller.showAskDialog(confirmQuestion);
+		expect(h.screen()).toContain("Continue?");
+		const dialog = broker!.snapshot()[0]!;
+		expect(
+			broker!.resolve({ ...dialog.binding, generation: "stale" }, dialog.id, {
+				kind: "submit",
+				results: [{ id: "confirm", selectedOptions: ["No"] }],
+			}).status,
+		).toBe("rejected");
+		expect(
+			broker!.resolve(dialog.binding, dialog.id, {
+				kind: "submit",
+				results: [{ id: "confirm", selectedOptions: ["No"] }],
+			}).status,
+		).toBe("accepted");
+		expect(await pending).toEqual({
+			kind: "submit",
+			results: [
+				{ id: "confirm", question: "Continue?", options: ["Yes", "No"], multi: false, selectedOptions: ["No"] },
+			],
+		});
+		expect(h.askSlot()).toBe(false);
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("keeps local question notes and retires remote answers after native submission", async () => {
+		const h = nativeHarness();
+		const pending = h.controller.showAskDialog(confirmQuestion);
+		const dialog = broker!.snapshot()[0]!;
+		h.press("n");
+		await flushMicrotasks();
+		h.term.type("keep this local note");
+		h.press("enter");
+		await flushMicrotasks();
+		h.press("enter");
+		const answer = await pending;
+		expect(answer).toMatchObject({
+			kind: "submit",
+			results: [{ note: "keep this local note", noteOption: "Yes" }],
+		});
+		expect(broker!.resolve(dialog.binding, dialog.id, { kind: "chat" }).status).toBe("rejected");
+	});
+
+	it("routes native confirmation and text input without leaving their local overlays open", async () => {
+		const h = nativeHarness();
+		const confirmation = h.controller.showHookConfirm("Approve?", "Write the file");
+		let dialog = broker!.snapshot()[0]!;
+		expect(broker!.resolve(dialog.binding, dialog.id, true).status).toBe("accepted");
+		expect(await confirmation).toBe(true);
+		const input = h.controller.showHookInput("Owner label");
+		dialog = broker!.snapshot()[0]!;
+		expect(broker!.resolve(dialog.binding, dialog.id, "chosen remotely").status).toBe("accepted");
+		expect(await input).toBe("chosen remotely");
+		expect(h.ctx.hookSelector).toBeUndefined();
+		expect(h.ctx.hookInput).toBeUndefined();
+	});
+
+	it("requires an explicit local Submit for owner evidence and refuses a selected approval on abort", async () => {
+		const h = nativeHarness();
+		const action: CompletionOwnerAction = {
+			kind: "correction",
+			scopeId: "native-owner-ui",
+			originalTaskId: "owner-task",
+			before: "Previous task requirements",
+			after: "Corrected task requirements",
+			explanation: "Approve only this exact requirement correction.",
+		};
+		let settled = false;
+		const pending = h.controller.showOwnerActionDialog(action);
+		void pending.then(() => {
+			settled = true;
+		});
+		expect(h.screen()).toContain(action.explanation);
+		expect(broker!.snapshot()).toEqual([]);
+		h.press("down", "enter");
+		await flushMicrotasks();
+		expect(settled).toBe(false);
+		h.press("enter");
+		const evidence = await pending;
+		expect(consumeOwnerInteraction(evidence, action)).toBe(true);
+		expect(consumeOwnerInteraction(evidence, action)).toBe(false);
+		expect(h.askSlot()).toBe(false);
+
+		const abort = new AbortController();
+		const cancelled = h.controller.showOwnerActionDialog(action, abort.signal);
+		h.press("down", "enter");
+		abort.abort();
+		expect(await cancelled).toBeUndefined();
+		expect(h.askSlot()).toBe(false);
+		expect(broker!.snapshot()).toEqual([]);
 	});
 });
 

@@ -22,10 +22,14 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	CodexCompactionRequestContext,
+	FetchImpl,
+	ProviderAttempt,
+	ProviderSessionState,
 	Context,
 	Model,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
+import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -45,6 +49,7 @@ import {
 	createStalledErrorResponse,
 	createStatefulCodexSse,
 	DEFAULT_USAGE,
+	decodeCodexRequestBody,
 	encodeWebSocketMessage,
 	installCodexTestHooks,
 	installScriptedWebSocket,
@@ -3091,5 +3096,595 @@ describe("openai-codex streaming", () => {
 			fullContextRequests: 2,
 			deltaRequests: 0,
 		});
+	});
+});
+
+describe("Codex durable request evidence", () => {
+	function persisted(message: unknown): Record<string, unknown> {
+		return requireRecord(JSON.parse(JSON.stringify(message)), "persisted assistant message");
+	}
+
+	function expectEvidence(message: unknown, transport: "http" | "websocket", responseId: string, effort?: string) {
+		const durable = persisted(message);
+		const evidence = requireRecord(durable.requestEvidence, "requestEvidence");
+		expect(durable.responseId).toBe(responseId);
+		expect(evidence).toEqual({
+			schemaVersion: 1,
+			source: "final_transport_request",
+			attemptId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i),
+			transport,
+			provider: durable.provider,
+			model: durable.model,
+			responseId,
+			...(effort === undefined ? {} : { reasoningEffort: effort }),
+		});
+		return evidence;
+	}
+
+	function response(responseId: string): Response {
+		return new Response(createStatefulCodexSse("Bound output", responseId), {
+			headers: { "content-type": "text/event-stream", "x-request-id": "not-a-response-body-id" },
+		});
+	}
+
+	it("persists the final serialized HTTP replacement, not selected effort or pre-serialization properties", async () => {
+		const model = createCodexTestModel();
+		let sent: Record<string, unknown> | undefined;
+		const attempts: ProviderAttempt[] = [];
+		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			onProviderAttempt: event => {
+				attempts.push(event);
+			},
+			apiKey: createCodexTestToken(),
+			preferWebsockets: false,
+			reasoning: Effort.High,
+			onPayload: () => ({
+				model: model.id,
+				reasoning: { effort: "high" },
+				toJSON: () => ({ model: model.id, stream: true, reasoning: { effort: "low" }, input: [] }),
+			}),
+			fetch: (async (_input, init) => {
+				sent = JSON.parse(decodeCodexRequestBody(init?.body));
+				return response("resp_final_http");
+			}) as FetchImpl,
+		}).result();
+		expect(sent?.reasoning).toEqual({ effort: "low" });
+		expectEvidence(result, "http", "resp_final_http", "low");
+		expect(attempts.find(event => event.phase === "start")?.payload).toEqual(sent);
+	});
+
+	it("keeps omitted final effort unknown and rejects a final wire model mismatch", async () => {
+		const model = createCodexTestModel();
+		const unknown = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			preferWebsockets: false,
+			reasoning: Effort.High,
+			onPayload: () => ({ model: model.id, stream: true, input: [] }),
+			fetch: (async () => response("resp_unknown_effort")) as FetchImpl,
+		}).result();
+		expectEvidence(unknown, "http", "resp_unknown_effort");
+		const mismatch = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			preferWebsockets: false,
+			onPayload: () => ({ model: "another-wire-model", stream: true, reasoning: { effort: "high" }, input: [] }),
+			fetch: (async () => response("resp_wrong_model")) as FetchImpl,
+		}).result();
+		expect(persisted(mismatch).requestEvidence).toBeUndefined();
+	});
+
+	it("does not bind inconsistent response body IDs or synthesize identity from HTTP headers", async () => {
+		for (const body of [
+			createCompletedCodexSse("No body id"),
+			'data: {"type":"response.created","response":{"id":"resp_original"}}\n\n' +
+				createStatefulCodexSse("Wrong terminal", "resp_other"),
+		]) {
+			const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				preferWebsockets: false,
+				fetch: (async () => new Response(body, { headers: { "x-request-id": "resp_header" } })) as FetchImpl,
+			}).result();
+			expect(persisted(result).requestEvidence).toBeUndefined();
+		}
+	});
+
+	it("binds concurrent HTTP responses to their own rewritten payload despite reverse completion", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const model = createCodexTestModel();
+		const first = streamOpenAICodexResponses(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			preferWebsockets: false,
+			onPayload: payload => ({ ...requireRecord(payload, "payload"), reasoning: { effort: "low" } }),
+			fetch: (async () => {
+				firstStarted.resolve();
+				await releaseFirst.promise;
+				return response("resp_first_http");
+			}) as FetchImpl,
+		}).result();
+		await firstStarted.promise;
+		const second = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			preferWebsockets: false,
+			onPayload: payload => ({ ...requireRecord(payload, "payload"), reasoning: { effort: "high" } }),
+			fetch: (async () => response("resp_second_http")) as FetchImpl,
+		}).result();
+		releaseFirst.resolve();
+		const firstEvidence = expectEvidence(await first, "http", "resp_first_http", "low");
+		const secondEvidence = expectEvidence(second, "http", "resp_second_http", "high");
+		expect(firstEvidence.attemptId).not.toBe(secondEvidence.attemptId);
+	});
+
+	it("uses a fresh physical HTTP retry attempt rather than failed-send evidence", async () => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const generated: string[] = [];
+		vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
+			const id =
+				`00000000-0000-4000-8000-${String(generated.length + 1).padStart(12, "0")}` as `${string}-${string}-${string}-${string}-${string}`;
+			generated.push(id);
+			return id;
+		});
+		const sends: string[] = [];
+		const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			preferWebsockets: false,
+			codexSseMaxAttempts: 2,
+			onPayload: payload => ({ ...requireRecord(payload, "payload"), reasoning: { effort: "medium" } }),
+			fetch: (async () => {
+				sends.push(generated.at(-1) ?? "");
+				return sends.length === 1 ? new Response("busy", { status: 503 }) : response("resp_retry_http");
+			}) as FetchImpl,
+		}).result();
+		expect(sends).toHaveLength(2);
+		expect(sends[0]).not.toBe(sends[1]);
+		expect(expectEvidence(result, "http", "resp_retry_http", "medium").attemptId).toBe(sends[1]);
+	});
+
+	it("persists WebSocket serialized replacement evidence and isolates a concurrent SSE fallback", async () => {
+		const sent = Promise.withResolvers<void>();
+		const sockets: EvidenceSocket[] = [];
+		const attempts: ProviderAttempt[] = [];
+		class EvidenceSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				sockets.push(this);
+				this.scheduleOpen();
+			}
+			override send(data: string): void {
+				expect(JSON.parse(data).reasoning).toEqual({ effort: "low" });
+				this.sendJson({ type: "response.created", response: { id: "resp_owner_ws" } });
+				sent.resolve();
+			}
+		}
+		global.WebSocket = EvidenceSocket as unknown as typeof WebSocket;
+		const model = createCodexTestModel();
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = { apiKey: createCodexTestToken(), sessionId: "evidence-overlap", providerSessionState };
+		const first = streamOpenAICodexResponses(model, createCodexTestContext(), {
+			...options,
+			onProviderAttempt: event => {
+				attempts.push(event);
+			},
+			onPayload: payload => ({
+				...requireRecord(payload, "payload"),
+				reasoning: { effort: "high" },
+				toJSON: () => ({ type: "response.create", model: model.id, reasoning: { effort: "low" }, input: [] }),
+			}),
+		}).result();
+		await sent.promise;
+		const second = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			...options,
+			onPayload: payload => ({ ...requireRecord(payload, "payload"), reasoning: { effort: "high" } }),
+			fetch: (async () => response("resp_busy_fallback")) as FetchImpl,
+		}).result();
+		sockets[0]?.emitCodexResponse({ messageId: "msg_owner", responseId: "resp_owner_ws", text: "Owner" });
+		const wsEvidence = expectEvidence(await first, "websocket", "resp_owner_ws", "low");
+		const httpEvidence = expectEvidence(second, "http", "resp_busy_fallback", "high");
+		expect(wsEvidence.attemptId).not.toBe(httpEvidence.attemptId);
+		expect(attempts.find(event => event.phase === "start")?.payload).toEqual({
+			type: "response.create",
+			model: model.id,
+			reasoning: { effort: "low" },
+			input: [],
+		});
+	});
+
+	it("replaces abandoned WebSocket evidence on transport fallback", async () => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		let sends = 0;
+		class FailingEvidenceSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+			override send(): void {
+				sends += 1;
+				this.sendJson({ type: "response.created", response: { id: `resp_abandoned_${sends}` } });
+				// Match the existing buffered-close SSE replay path: a bare onerror
+				// is not eligible for recovery under the current provider policy.
+				this.sendJson({
+					type: "response.output_item.added",
+					item: { type: "message", id: "msg_abandoned", role: "assistant", status: "in_progress", content: [] },
+				});
+				this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
+				this.sendJson({ type: "response.output_text.delta", delta: "Abandoned output" });
+				this.readyState = MockWebSocket.CLOSED;
+				this.emit("close", { code: 1006 } as unknown as Event);
+			}
+		}
+		global.WebSocket = FailingEvidenceSocket as unknown as typeof WebSocket;
+		const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			sessionId: "evidence-fallback",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			onPayload: payload => ({
+				...requireRecord(payload, "payload"),
+				reasoning: { effort: requireRecord(payload, "payload").type === "response.create" ? "low" : "high" },
+			}),
+			fetch: (async () => response("resp_transport_fallback")) as FetchImpl,
+		}).result();
+		expect(sends).toBeGreaterThan(0);
+		expectEvidence(result, "http", "resp_transport_fallback", "high");
+	});
+
+	it("does not publish canceled dispatch evidence or donate it to the next session turn", async () => {
+		const controller = new AbortController();
+		class CanceledEvidenceSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+			override send(): void {
+				this.sendJson({ type: "response.created", response: { id: "resp_canceled" } });
+				queueMicrotask(() => controller.abort(new Error("owner canceled")));
+			}
+		}
+		global.WebSocket = CanceledEvidenceSocket as unknown as typeof WebSocket;
+		const model = createCodexTestModel();
+		const options = {
+			apiKey: createCodexTestToken(),
+			sessionId: "evidence-cancel",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		};
+		const canceled = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			...options,
+			signal: controller.signal,
+		}).result();
+		expect(canceled.stopReason).toBe("aborted");
+		expect(persisted(canceled).requestEvidence).toBeUndefined();
+		const next = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			...options,
+			preferWebsockets: false,
+			onPayload: payload => ({ ...requireRecord(payload, "payload"), reasoning: { effort: "medium" } }),
+			fetch: (async () => response("resp_after_cancel")) as FetchImpl,
+		}).result();
+		expectEvidence(next, "http", "resp_after_cancel", "medium");
+	});
+
+	it("binds a successful WebSocket reconnect to its new physical send", async () => {
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		let sends = 0;
+		class RetriedEvidenceSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+			override send(): void {
+				sends += 1;
+				if (sends === 1) {
+					this.sendJson({ type: "response.created", response: { id: "resp_retry_abandoned" } });
+					this.emit("close", { code: 1006 } as unknown as Event);
+				} else {
+					this.emitCodexResponse({ messageId: "msg_reconnected", responseId: "resp_reconnected", text: "Retry" });
+				}
+			}
+		}
+		global.WebSocket = RetriedEvidenceSocket as unknown as typeof WebSocket;
+		const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			sessionId: "evidence-reconnect",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			onPayload: payload => ({
+				...requireRecord(payload, "payload"),
+				reasoning: { effort: sends === 0 ? "low" : "high" },
+			}),
+			fetch: (async () => {
+				throw new Error("unexpected SSE fallback");
+			}) as FetchImpl,
+		}).result();
+		expect(sends).toBe(2);
+		expectEvidence(result, "websocket", "resp_reconnected", "high");
+	});
+
+	it("does not carry response identity or effort across an expired response replay", async () => {
+		let sends = 0;
+		class StaleEvidenceSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+			override send(): void {
+				sends += 1;
+				if (sends === 1) {
+					this.sendJson({ type: "response.created", response: { id: "resp_expired_attempt" } });
+					this.sendJson({
+						type: "error",
+						code: "previous_response_not_found",
+						message: "Previous response not found.",
+					});
+				} else {
+					this.emitCodexResponse({ messageId: "msg_replayed", responseId: "resp_replayed", text: "Replay" });
+				}
+			}
+		}
+		global.WebSocket = StaleEvidenceSocket as unknown as typeof WebSocket;
+		const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			sessionId: "evidence-stale",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			onPayload: payload => ({
+				...requireRecord(payload, "payload"),
+				reasoning: { effort: sends === 0 ? "low" : "medium" },
+			}),
+			fetch: (async () => {
+				throw new Error("unexpected SSE fallback");
+			}) as FetchImpl,
+		}).result();
+		expect(sends).toBe(2);
+		expectEvidence(result, "websocket", "resp_replayed", "medium");
+	});
+
+	it("assigns a fresh attempt to compression-rejection resend below the HTTP retry wrapper", async () => {
+		resetRequestCompressionForTesting();
+		try {
+			await withEnv({ PI_REQUEST_COMPRESSION: undefined }, async () => {
+				const generated: string[] = [];
+				vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
+					const id =
+						`00000000-0000-4000-8000-${String(generated.length + 1).padStart(12, "0")}` as `${string}-${string}-${string}-${string}-${string}`;
+					generated.push(id);
+					return id;
+				});
+				const sends: { attemptId: string; encoding: string | null }[] = [];
+				const model = createCodexTestModel("https://chatgpt.com/backend-api");
+				const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+					apiKey: createCodexTestToken(),
+					preferWebsockets: false,
+					codexSseMaxAttempts: 1,
+					onPayload: () => ({
+						model: model.id,
+						stream: true,
+						input: [],
+						reasoning: { effort: "low" },
+						instructions: "Compression fixture. ".repeat(100),
+					}),
+					fetch: (async (_input, init) => {
+						sends.push({
+							attemptId: generated.at(-1) ?? "",
+							encoding: new Headers(init?.headers).get("content-encoding"),
+						});
+						return sends.length === 1
+							? new Response("unsupported content encoding", { status: 415 })
+							: response("resp_compression_resend");
+					}) as FetchImpl,
+				}).result();
+				expect(sends.map(send => send.encoding)).toEqual(["zstd", null]);
+				expect(sends[0]?.attemptId).not.toBe(sends[1]?.attemptId);
+				expect(expectEvidence(result, "http", "resp_compression_resend", "low").attemptId).toBe(
+					sends[1]?.attemptId,
+				);
+			});
+		} finally {
+			resetRequestCompressionForTesting();
+		}
+	});
+
+	it("does not infer root wire effort from a mutated reasoning object serialized later as an input alias", async () => {
+		const model = createCodexTestModel();
+		let sent: Record<string, unknown> | undefined;
+		const attempts: ProviderAttempt[] = [];
+		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			onProviderAttempt: event => {
+				attempts.push(event);
+			},
+			apiKey: createCodexTestToken(),
+			preferWebsockets: false,
+			onPayload: () => ({
+				model: model.id,
+				toJSON() {
+					const reasoning: { effort?: string } = {};
+					return {
+						model: model.id,
+						reasoning,
+						get input() {
+							reasoning.effort = "high";
+							return [reasoning];
+						},
+						stream: true,
+					};
+				},
+			}),
+			fetch: (async (_input, init) => {
+				sent = JSON.parse(decodeCodexRequestBody(init?.body));
+				return response("resp_aliased_reasoning");
+			}) as FetchImpl,
+		}).result();
+		expect(sent?.reasoning).toEqual({});
+		expect(sent?.input).toEqual([{ effort: "high" }]);
+		expectEvidence(result, "http", "resp_aliased_reasoning");
+		expect(attempts.find(event => event.phase === "start")?.payload).toEqual(sent);
+	});
+
+	it("does not bind a delayed response from two turns ago to the current WebSocket send", async () => {
+		let sends = 0;
+		class DelayedPriorEvidenceSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+			override send(): void {
+				sends += 1;
+				if (sends === 3) {
+					// This is A, not the immediately preceding B remembered by the
+					// existing output guard. Do not change that guard's output policy.
+					this.sendJson({
+						type: "response.completed",
+						response: { id: "resp_old_A", status: "completed", usage: DEFAULT_USAGE },
+					});
+					return;
+				}
+				const responseId = sends === 1 ? "resp_old_A" : "resp_previous_B";
+				this.emitCodexResponse({ messageId: `msg_${sends}`, responseId, text: `Turn ${sends}` });
+			}
+		}
+		global.WebSocket = DelayedPriorEvidenceSocket as unknown as typeof WebSocket;
+		const model = createCodexTestModel();
+		const options = {
+			apiKey: createCodexTestToken(),
+			sessionId: "evidence-delayed-old-response",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			onPayload: (payload: unknown) => ({
+				...requireRecord(payload, "payload"),
+				reasoning: { effort: sends === 0 ? "low" : sends === 1 ? "medium" : "high" },
+			}),
+			fetch: (async () => {
+				throw new Error("unexpected SSE fallback");
+			}) as FetchImpl,
+		};
+		const first = await streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+		const second = await streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+		expectEvidence(first, "websocket", "resp_old_A", "low");
+		expectEvidence(second, "websocket", "resp_previous_B", "medium");
+		const third = await streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+		expect(sends).toBe(3);
+		expect(third.responseId).toBe("resp_old_A");
+		expect(persisted(third).requestEvidence).toBeUndefined();
+	});
+
+	it("keeps WebSocket evidence unknown after bounded ownership history fills instead of evicting older IDs", async () => {
+		let sends = 0;
+		class BoundedEvidenceSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+			override send(): void {
+				sends += 1;
+				this.emitCodexResponse({
+					messageId: `msg_bounded_${sends}`,
+					responseId: sends === 1026 ? "resp_bounded_1" : `resp_bounded_${sends}`,
+					text: "Bounded ownership",
+				});
+			}
+		}
+		global.WebSocket = BoundedEvidenceSocket as unknown as typeof WebSocket;
+		const model = createCodexTestModel();
+		const context = createCodexTestContext();
+		const options = {
+			apiKey: createCodexTestToken(),
+			sessionId: "evidence-bounded-history",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			onPayload: (payload: unknown) => ({ ...requireRecord(payload, "payload"), reasoning: { effort: "low" } }),
+			fetch: (async () => {
+				throw new Error("unexpected SSE fallback");
+			}) as FetchImpl,
+		};
+		for (let turn = 1; turn <= 1024; turn += 1) {
+			const message = await streamOpenAICodexResponses(model, context, options).result();
+			if (turn === 1024) expectEvidence(message, "websocket", "resp_bounded_1024", "low");
+		}
+		const overflow = await streamOpenAICodexResponses(model, context, options).result();
+		expect(overflow.responseId).toBe("resp_bounded_1025");
+		expect(persisted(overflow).requestEvidence).toBeUndefined();
+		const reused = await streamOpenAICodexResponses(model, context, options).result();
+		expect(reused.responseId).toBe("resp_bounded_1");
+		expect(persisted(reused).requestEvidence).toBeUndefined();
+	});
+
+	it("does not bind a previously drained stale response ID to a later WebSocket send", async () => {
+		let sends = 0;
+		class DrainedEvidenceSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+			override send(): void {
+				sends += 1;
+				if (sends === 1) {
+					this.emitCodexResponse({ messageId: "msg_drain_A", responseId: "resp_drain_A", text: "First" });
+					// This remains queued after A's terminal. B drains it before
+					// dispatch, but that cannot make the same ID new to B's send.
+					this.sendJson({
+						type: "response.completed",
+						response: { id: "resp_drained_stale", status: "completed", usage: DEFAULT_USAGE },
+					});
+					return;
+				}
+				this.sendJson({
+					type: "response.completed",
+					response: { id: "resp_drained_stale", status: "completed", usage: DEFAULT_USAGE },
+				});
+			}
+		}
+		global.WebSocket = DrainedEvidenceSocket as unknown as typeof WebSocket;
+		const model = createCodexTestModel();
+		const options = {
+			apiKey: createCodexTestToken(),
+			sessionId: "evidence-drained-stale-response",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			onPayload: (payload: unknown) => ({
+				...requireRecord(payload, "payload"),
+				reasoning: { effort: sends === 0 ? "low" : "high" },
+			}),
+			fetch: (async () => {
+				throw new Error("unexpected SSE fallback");
+			}) as FetchImpl,
+		};
+		const first = await streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+		expectEvidence(first, "websocket", "resp_drain_A", "low");
+		const second = await streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+		expect(sends).toBe(2);
+		expect(second.responseId).toBe("resp_drained_stale");
+		expect(persisted(second).requestEvidence).toBeUndefined();
+	});
+});
+
+describe("Codex physical dispatch admission", () => {
+	it("does not report a WebSocket send when the socket closes during outbound notification", async () => {
+		// Exercise the real reconnect/fallback budget without waiting through its backoff sleeps.
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const sockets: ClosingSocket[] = [];
+		let sends = 0;
+		class ClosingSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				sockets.push(this);
+				this.scheduleOpen();
+			}
+			override send(): void {
+				sends++;
+			}
+		}
+		global.WebSocket = ClosingSocket as unknown as typeof WebSocket;
+		const attempts: ProviderAttempt[] = [];
+		const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			sessionId: "close-before-physical-send",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+			onProviderAttempt: event => {
+				attempts.push(event);
+			},
+			onSseEvent: event => {
+				if (event.event === "response.create") sockets.at(-1)?.close();
+			},
+			fetch: async () =>
+				new Response(createStatefulCodexSse("SSE recovery", "response-after-close"), {
+					headers: { "content-type": "text/event-stream" },
+				}),
+		}).result();
+		expect(sockets.length).toBeGreaterThan(0);
+		expect(sends).toBe(0);
+		expect(result.stopReason).toBe("stop");
+		expect(attempts.length).toBeGreaterThan(0);
+		expect(attempts.every(event => event.diagnostics.transport === "sse")).toBe(true);
 	});
 });
