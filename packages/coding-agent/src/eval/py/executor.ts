@@ -30,6 +30,7 @@ import {
 	normalizeKernelSessionCwd,
 	requireRemainingKernelTimeoutMs,
 } from "../kernel-session-registry";
+import { scopeEvalSessionKey } from "../session-id";
 import type { PythonShadowPlan, PythonShadowSnapshot } from "./kernel";
 import {
 	checkPythonKernelAvailability,
@@ -80,6 +81,8 @@ export interface PythonExecutorOptions {
 	signal?: AbortSignal;
 	/** Session identifier for kernel reuse */
 	sessionId?: string;
+	/** Captured native owner, independent of the evaluator's caller-supplied reuse label. */
+	nativeSessionId?: string;
 	/** Logical owner identifier for retained kernel cleanup */
 	kernelOwnerId?: string;
 	/** Kernel mode (session reuse vs per-call) */
@@ -262,6 +265,7 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 	requireRemainingTimeoutMs(options.deadlineMs);
 	return await PythonKernel.start({
 		cwd,
+		sessionId: options.nativeSessionId,
 		env: buildManagedKernelEnv(options),
 		signal: options.signal,
 		deadlineMs: options.deadlineMs,
@@ -440,9 +444,10 @@ async function executePerCall(code: string, cwd: string, options: PythonExecutor
 const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutorOptions, PythonResult, PythonSession>({
 	languageLabel: "Python",
 	cancelledErrorClass: PythonExecutionCancelledError,
-	buildSessionKey: (sessionId, cwd, interpreter) => {
+	buildSessionKey: (sessionId, cwd, interpreter, options) => {
 		const normalizedCwd = normalizeKernelSessionCwd(cwd);
-		return `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, interpreter)}`;
+		const key = `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, interpreter)}`;
+		return scopeEvalSessionKey(key, options.nativeSessionId ?? options.toolSession?.getSessionId?.());
 	},
 	createSession: session => ({ ...session, generation: 0, stateSessions: new Set() }),
 	startKernel,
@@ -504,6 +509,7 @@ async function invokePythonToolRequest(
 		sessionId: options.sessionId,
 		interpreter: options.interpreter,
 		kernelOwnerId: options.kernelOwnerId,
+		toolSession: options.toolSession,
 	});
 	if (!kernel) throw new EvalKernelNotRunningError("Python");
 
@@ -584,6 +590,7 @@ export async function disposeKernelSessionsByOwner(ownerId: string): Promise<voi
 export async function shadowPlanPythonIfPresent(options: {
 	cwd: string;
 	sessionId: string;
+	nativeSessionId?: string;
 	kernelOwnerId?: string;
 	code: string;
 	timeoutMs?: number;
@@ -592,6 +599,7 @@ export async function shadowPlanPythonIfPresent(options: {
 	const session = sessionRegistry.getPresentSession(cwd, {
 		sessionId: options.sessionId,
 		kernelOwnerId: options.kernelOwnerId,
+		nativeSessionId: options.nativeSessionId,
 	});
 	if (!session?.kernel.isAlive()) return null;
 	return await session.kernel.shadowPlan(options.code, options.timeoutMs);
@@ -601,6 +609,7 @@ export async function shadowPlanPythonIfPresent(options: {
 export async function snapshotPythonNamespaceIfPresent(options: {
 	cwd: string;
 	sessionId: string;
+	nativeSessionId?: string;
 	kernelOwnerId?: string;
 	timeoutMs?: number;
 }): Promise<Pick<PythonShadowSnapshot, "revision" | "digest"> | null> {
@@ -608,6 +617,7 @@ export async function snapshotPythonNamespaceIfPresent(options: {
 	const session = sessionRegistry.getPresentSession(cwd, {
 		sessionId: options.sessionId,
 		kernelOwnerId: options.kernelOwnerId,
+		nativeSessionId: options.nativeSessionId,
 	});
 	if (!session?.kernel.isAlive()) return null;
 	return await session.kernel.snapshotUserNamespace(options.timeoutMs);
@@ -627,6 +637,7 @@ export async function executePython(code: string, options?: PythonExecutorOption
 	const executionOptions: PythonExecutorOptions = {
 		...options,
 		cwd,
+		nativeSessionId: options?.toolSession?.getSessionId?.() ?? options?.nativeSessionId,
 		deadlineMs,
 	};
 

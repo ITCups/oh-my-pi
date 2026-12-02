@@ -11,6 +11,7 @@
 import * as path from "node:path";
 import { $env, $flag, isBunTestRuntime, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
+import { observeSessionProcess } from "../../utils/session-processes";
 import {
 	BaseKernel,
 	getRemainingTimeMs,
@@ -354,6 +355,7 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 				hostHasInheritableConsole: hostHasInheritableConsole(),
 			}),
 		});
+		observeSessionProcess(options.sessionId, proc.pid, "python_eval");
 
 		kernel.setProcess(proc);
 

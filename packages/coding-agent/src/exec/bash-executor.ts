@@ -31,6 +31,7 @@ import { quotePosixArgv } from "../utils/shell-quote";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { loadDirenvEnv } from "./direnv";
+import { watchSessionProcesses } from "../utils/session-processes";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 
 import {
@@ -56,6 +57,8 @@ export interface BashExecutorOptions {
 	signal?: AbortSignal;
 	/** Session key suffix to isolate shell sessions per agent */
 	sessionKey?: string;
+	/** Authoritative native session id; shell reuse keys may carry evaluator/job namespaces. */
+	processOwnerSessionId?: string;
 	/** Additional environment variables to inject */
 	env?: Record<string, string>;
 	/** Run through the configured user shell instead of the embedded shell parsing directly. */
@@ -406,7 +409,8 @@ const SHELL_SESSION_LABEL = /^[A-Za-z][A-Za-z0-9_-]*$/;
  * contains one (a cwd-derived `/work/repo:main`) still releases its shells.
  */
 function isShellSessionOwnedBy(key: string, agentSessionKey: string): boolean {
-	const sessionField = key.split("\n", 1)[0];
+	const [sessionField, ownerField] = key.split("\n", 2);
+	if (ownerField === `native-owner:${agentSessionKey}`) return true;
 	if (sessionField === agentSessionKey) return true;
 	const separator = sessionField.indexOf(":");
 	if (separator === -1) return false;
@@ -801,7 +805,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		snapshotPath: snapshotPath ?? undefined,
 		minimizer,
 	};
-	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
+	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer, options?.processOwnerSessionId);
 	const persistentSessionBroken = brokenShellSessions.has(sessionKey);
 	if (persistentSessionBroken) {
 		shellSessions.delete(sessionKey);
@@ -881,6 +885,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		return finalTrace ? { trace: finalTrace } : {};
 	};
 
+	let stopProcessWatch: (() => void) | undefined;
 	try {
 		const runPromise = executionShell.run(
 			{
@@ -900,6 +905,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			},
 		);
 		options?.onStart?.(() => executionShell.pids());
+		stopProcessWatch = watchSessionProcesses(options?.processOwnerSessionId, () => executionShell.pids());
 
 		const winner = await Promise.race<
 			{ kind: "result"; result: ShellRunResult } | { kind: "timeout" } | { kind: "abort" }
@@ -1021,6 +1027,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		resetSession = true;
 		throw err;
 	} finally {
+		stopProcessWatch?.();
 		settleTrace();
 		await sink.dispose();
 		if (timeoutTimer) {
@@ -1067,12 +1074,13 @@ function buildSessionKey(
 	env: Record<string, string>,
 	agentSessionKey?: string,
 	minimizer?: MinimizerOptions,
+	nativeOwner?: string,
 ): string {
 	const entries = Object.entries(env);
 	entries.sort(([a], [b]) => a.localeCompare(b));
 	const envSerialized = entries.map(([key, value]) => `${key}=${value}`).join("\n");
 	const minimizerSerialized = minimizer ? JSON.stringify(minimizer) : "";
-	return [agentSessionKey ?? "", shell, prefix ?? "", snapshotPath ?? "", envSerialized, minimizerSerialized].join(
+	return [agentSessionKey ?? "", `native-owner:${nativeOwner ?? ""}`, shell, prefix ?? "", snapshotPath ?? "", envSerialized, minimizerSerialized].join(
 		"\n",
 	);
 }

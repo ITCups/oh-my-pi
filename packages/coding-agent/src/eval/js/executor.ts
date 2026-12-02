@@ -101,6 +101,7 @@ function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean):
 }
 
 export async function executeJs(code: string, options: JsExecutorOptions): Promise<JsResult> {
+	const nativeSessionId = options.session.getSessionId?.() ?? undefined;
 	const display = new DisplayOutputCollector();
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({
@@ -158,6 +159,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 		await executeInVmContext({
 			sessionKey: options.sessionId,
 			sessionId: options.sessionId,
+			nativeSessionId,
 			ownerId: options.kernelOwnerId,
 			cwd,
 			session: options.session,

@@ -8,6 +8,7 @@
  * - Interact with the user via UI primitives
  */
 
+import type { SessionProcessRoot } from "../../utils/session-processes";
 import {
 	type ExtensionUiComponent,
 	type ExtensionUiComponentFactory,
@@ -837,6 +838,8 @@ export interface ExtensionContext {
 	getContextUsage(): ContextUsage | undefined;
 	/** Get a read-only snapshot of async jobs owned by this session. */
 	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
+	/** Native launch roots belonging to this session; no command lines or shared-host PID. */
+	getProcessRoots?(): SessionProcessRoot[];
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
 	/** Whether UI is available (false in print/RPC mode) */

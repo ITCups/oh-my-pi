@@ -63,6 +63,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		timeout: timeout === undefined ? 0 : timeout * 1000,
 		signal,
 		sessionKey: `eval:${sessionId ?? ""}`,
+		processOwnerSessionId: sessionId,
 		isSessionCurrent: () => (session.getSessionId?.() ?? undefined) === sessionId,
 		minimize: false,
 		gitGuard: cfgBashGitGuard.get(session.settings),

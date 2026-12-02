@@ -161,6 +161,7 @@ export class EvalRunner {
 	getSessionId(): string {
 		return defaultEvalSessionId({
 			cwd: this.#host.sessionManager.getCwd(),
+			getSessionId: () => this.#host.sessionManager.getSessionId(),
 			getSessionFile: () => this.#host.sessionManager.getSessionFile() ?? null,
 		});
 	}

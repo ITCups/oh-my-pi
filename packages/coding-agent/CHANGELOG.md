@@ -4,6 +4,8 @@
 
 ### Added
 
+- Let extensions inspect session-owned Bash and Python/JavaScript eval process launch roots without attributing the shared host or sibling workers to a subagent.
+
 - Add action-bound completion correction/resume confirmation through the native question form with authenticated reload-safe audit evidence; reject unattended defaults, forged answers, stale branches and approvals revoked by Stop.
 - Add native completion v2 snapshot dispatch with original-session authorization, snapshot cwd/root execution, pre/post integrity and cancellation checks, native snapshot identity binding, and post-commit todo callbacks for independent task-scope sealing.
 - Add opt-in same-model connection recovery windows with visible remaining time, cancellation, and terminal TLS certificate errors.
@@ -12,6 +14,7 @@
 
 ### Fixed
 
+- Keep in-memory subagents' Bash and eval state isolated when they share a working directory or explicit reuse label, while preserving reuse within the same native session.
 - Bound stop-hook blocks and todo reminders across hidden turns; let infrastructure pauses and owner Stop yield without completing unfinished todos, rearm only on admitted owner input, and acknowledge completion settlement only after every stop guard permits it.
 - Preserve configured streaming head/tail and line limits without losing recoverable artifacts.
 

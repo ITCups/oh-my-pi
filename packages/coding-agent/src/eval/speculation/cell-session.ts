@@ -206,6 +206,7 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 					sessionKey: namespaceJavaScriptSessionId(this.#options.sessionId),
 					cwd: this.#options.cwd,
 					sessionId: namespaceJavaScriptSessionId(this.#options.sessionId),
+					nativeSessionId: this.#options.session.getSessionId?.() ?? undefined,
 				});
 				if (!snapshot) return false;
 				return snapshot.revision === token.revision && shadowSnapshotDigest(snapshot) === token.digest;
@@ -215,6 +216,7 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 					cwd: this.#options.cwd,
 					sessionId: namespacePythonSessionId(this.#options.sessionId),
 					kernelOwnerId: this.#options.kernelOwnerId,
+					nativeSessionId: this.#options.session.getSessionId?.() ?? undefined,
 				});
 				if (!snapshot) return false;
 				return snapshot.revision === token.revision && snapshot.digest === token.digest;
@@ -326,6 +328,7 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 				sessionKey: namespaceJavaScriptSessionId(this.#options.sessionId),
 				cwd: this.#options.cwd,
 				sessionId: namespaceJavaScriptSessionId(this.#options.sessionId),
+				nativeSessionId: this.#options.session.getSessionId?.() ?? undefined,
 				code,
 			});
 			if (projected) {
@@ -338,6 +341,7 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 				cwd: this.#options.cwd,
 				sessionId: namespacePythonSessionId(this.#options.sessionId),
 				kernelOwnerId: this.#options.kernelOwnerId,
+				nativeSessionId: this.#options.session.getSessionId?.() ?? undefined,
 				code,
 			});
 			if (projected) {
