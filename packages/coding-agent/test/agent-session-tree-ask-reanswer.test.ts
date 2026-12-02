@@ -218,6 +218,7 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 	it("summarizes the abandoned branch, including the replaced answer, on a re-answer completion", async () => {
 		const capturedEntryIds: string[][] = [];
 		const extensionRunner = {
+			invalidateOwnerActions: vi.fn(),
 			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_tree"),
 			emit: vi.fn(async (event: { type: string; preparation?: { entriesToSummarize: Array<{ id: string }> } }) => {
 				if (event.type !== "session_before_tree" || !event.preparation) return undefined;

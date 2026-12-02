@@ -35,6 +35,7 @@ const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
 
 export interface EvalShellBridgeOptions {
 	session: ToolSession;
+	nativeSessionId?: string;
 	signal?: AbortSignal;
 	/** Enclosing eval call, for the tool commands the command runs. */
 	parentToolCallId?: string;
@@ -65,7 +66,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
 	const { session, signal } = options;
-	const sessionId = session.getSessionId?.() ?? undefined;
+	const sessionId = "nativeSessionId" in options ? options.nativeSessionId : session.getSessionId?.();
 	const chunks: string[] = [];
 	let length = 0;
 	let truncated = false;
@@ -115,6 +116,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		timeout: timeout === undefined ? 0 : timeout * 1000,
 		signal,
 		sessionKey: `eval:${sessionId ?? ""}`,
+		processOwnerSessionId: sessionId,
 		isSessionCurrent: () => (session.getSessionId?.() ?? undefined) === sessionId,
 		minimize: false,
 		gitGuard: cfgBashGitGuard.get(session.settings),

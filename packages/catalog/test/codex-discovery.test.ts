@@ -11,7 +11,7 @@ import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type OpenAICodexAccount, openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import { type Model, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
-import { resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveModelOverride, resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { card, modelSpec, withTempDir } from "./helpers/tcatalog2";
 
 type CodexSpec = ModelSpec<"openai-codex-responses">;
@@ -465,17 +465,35 @@ describe("Codex model discovery", () => {
 	it.each(["gpt-5.6-luna", "gpt-6.1-terra"])(
 		"keeps exact plain %s resolution through worker-only discovery",
 		async modelId => {
-			const result = await resolveCodex(stubFetch(() => Response.json({ models: [{ slug: `${modelId}-wm` }] })));
-			const ids = result.models.map(model => model.id);
-			expect(ids).toContain(modelId);
-			expect(ids).toContain(`${modelId}-wm`);
-			expect(resolveProviderModelReference("openai-codex", modelId, result.models)).toMatchObject({
-				id: modelId,
-				provider: "openai-codex",
+			await withTempDir(async dir => {
+				const options = {
+					...openaiCodexModelManagerOptions({
+						resolveAccounts: async () => [{ accessToken: "test-token" }],
+						fetch: stubFetch(() => Response.json({ models: [{ slug: `${modelId}-wm` }] })),
+					}),
+					cacheDbPath: path.join(dir, "models.db"),
+				};
+				const result = await resolveProviderModels(options, "online");
+				const ids = result.models.map(model => model.id);
+				expect(ids).toContain(modelId);
+				expect(ids).toContain(`${modelId}-wm`);
+				expect(resolveProviderModelReference("openai-codex", modelId, result.models)).toMatchObject({
+					id: modelId,
+					provider: "openai-codex",
+				});
+				expect(resolveProviderModelReference("openai-codex", `${modelId}-wm`, result.models)?.id).toBe(
+					`${modelId}-wm`,
+				);
+				const exact = resolveModelOverride(
+					[`openai-codex/${modelId}:medium`],
+					{ getAvailable: () => result.models },
+					undefined,
+					{ exactOnly: true },
+				);
+				expect(exact.model?.id).toBe(modelId);
+				const cached = await resolveProviderModels(options, "offline");
+				expect(resolveProviderModelReference("openai-codex", modelId, cached.models)?.id).toBe(modelId);
 			});
-			expect(resolveProviderModelReference("openai-codex", `${modelId}-wm`, result.models)?.id).toBe(
-				`${modelId}-wm`,
-			);
 		},
 	);
 

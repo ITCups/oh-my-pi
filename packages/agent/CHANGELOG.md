@@ -4,6 +4,7 @@
 
 ### Added
 
+- Preserve native stream invocation identities through callbacks, retries and persisted assistant results.
 - Retain native invocation UUIDs through streaming and failures; add restricted loopback experiments and structural tool-invocation receipts.
 - Expose held inference-boundary selection and awaited native request admission with selection invalidation.
 - Observe individual native compaction attempts and preserve partial provider counters.

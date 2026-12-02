@@ -60,6 +60,8 @@ export class EvalRunner {
 	): Promise<PythonResult> {
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
+		const nativeSessionId = this.#host.sessionManager.getSessionId();
+		const sessionId = namespacePythonSessionId(this.getSessionId());
 		this.assertExecutionAllowed();
 		const abortController = new AbortController();
 		const execution = (async (): Promise<PythonResult> => {
@@ -79,7 +81,8 @@ export class EvalRunner {
 			}
 			const result = await executePythonCommand(code, {
 				cwd,
-				sessionId: namespacePythonSessionId(this.getSessionId()),
+				sessionId,
+				nativeSessionId,
 				kernelOwnerId: this.#kernelOwnerId,
 				kernelMode: cfgPythonKernelMode.get(this.#host.settings),
 				interpreter: cfgPythonInterpreter.get(this.#host.settings)?.trim() || undefined,
@@ -165,6 +168,7 @@ export class EvalRunner {
 	getSessionId(): string {
 		return defaultEvalSessionId({
 			cwd: this.#host.sessionManager.getCwd(),
+			getSessionId: () => this.#host.sessionManager.getSessionId(),
 			getSessionFile: () => this.#host.sessionManager.getSessionFile() ?? null,
 		});
 	}

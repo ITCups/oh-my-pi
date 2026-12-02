@@ -14,6 +14,7 @@ import { callSessionTool, type JsStatusEvent } from "../js/tool-bridge";
 
 export interface PyToolBridgeEntry {
 	toolSession: ToolSession;
+	nativeSessionId?: string;
 	/**
 	 * Turn-cancel handed to the tool implementation. Raw and never deferred, so
 	 * delegated work — above all the subagents `agent()` spawns — stops at once.
@@ -88,6 +89,7 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 	}
 	const call = callSessionTool(name, args, {
 		session: entry.toolSession,
+		nativeSessionId: entry.nativeSessionId,
 		parentToolCallId: entry.parentToolCallId,
 		signal: entry.signal,
 		cellTimeoutMs: entry.cellTimeoutMs,

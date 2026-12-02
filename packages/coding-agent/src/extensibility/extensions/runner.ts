@@ -1,3 +1,4 @@
+import { sessionProcessRoots } from "../../utils/session-processes";
 import { assertCompletionSnapshot } from "../../task/completion-snapshot";
 import { cfgTaskBatch, cfgTaskMaxEffort, cfgTaskSteps, perCallModelEnabled } from "../../task/settings";
 import { withCompletionValidatorRole } from "../../task/structured-subagent";
@@ -1269,6 +1270,7 @@ export class ExtensionRunner {
 		uiContext?: ExtensionHostUIContext,
 		mode: ExtensionMode = "print",
 	): void {
+		this.invalidateOwnerActions();
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
@@ -2406,6 +2408,7 @@ export class ExtensionRunner {
 			getContextUsage: () => this.#getContextUsageFn(),
 			sessionSwitching: this.sessionSwitching,
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
+			getProcessRoots: () => sessionProcessRoots(this.sessionManager.getSessionId()),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
 			hasUI: this.hasUI(),

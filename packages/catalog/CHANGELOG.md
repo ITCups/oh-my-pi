@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Register the known plain GPT-6.1 Terra Codex SKU so worker-only discovery can materialize its exact plain route under the existing bundled-counterpart safety gate; preserve explicit worker routes and unknown worker-only models.
 - Preserve discovery of the plain OpenAI Codex Terra worker model alongside suffixed variants.
 - ai& models are named by their upstream model name instead of their description; the description shows in model details
 - Command Code's Tencent Hy4 Flash no longer fails with `400 unsupported_model`; requests now go to the chat completions endpoint it is served on ([#21374](https://github.com/can1357/oh-my-pi/issues/21374))

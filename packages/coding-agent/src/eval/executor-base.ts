@@ -93,6 +93,7 @@ export interface KernelExecutorBaseOptions {
 	/** Journal the cell's file changes that are otherwise reported only when it ends (its Python's own I/O). */
 	syncFileChanges?: () => Promise<void>;
 	toolSession?: ToolSession;
+	nativeSessionId?: string;
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
 	allocateArtifact?: ArtifactAllocator;
@@ -626,6 +627,7 @@ export async function executeWithKernelBase<
 		options?.toolSession && options?.bridgeSessionId
 			? registerPyToolBridge(options.bridgeSessionId, runId, {
 					toolSession: options.toolSession,
+					nativeSessionId: options.nativeSessionId,
 					parentToolCallId: options.parentToolCallId,
 					signal: options.signal,
 					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,

@@ -1,4 +1,6 @@
 import * as fs from "node:fs";
+import { scopeEvalSessionKey } from "../session-id";
+import { observeSessionProcess } from "../../utils/session-processes";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as WorkerThreads from "node:worker_threads";
@@ -79,6 +81,8 @@ export interface VmRunState {
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
 export interface JsEvalWorkerHandle {
 	mode: "process" | "worker";
+	/** Real subprocess PID; absent for the in-process Worker fallback. */
+	pid?: number;
 	send(msg: WorkerInbound): void;
 	onMessage(handler: (msg: WorkerOutbound) => void): () => void;
 	onError(handler: (error: Error) => void): () => void;
@@ -101,6 +105,7 @@ interface PendingRun {
 	runId: string;
 	runState: VmRunState;
 	toolSession: ToolSession;
+	nativeSessionId?: string;
 	/** The cell's `timeout` in ms, handed to prelude calls as their default budget. */
 	cellTimeoutMs?: number;
 	resolve(value: { value: unknown }): void;
@@ -189,6 +194,7 @@ export function setJsEvalWorkerFactoriesForTests(factories: Partial<JsEvalWorker
 export async function executeInVmContext(options: {
 	sessionKey: string;
 	sessionId: string;
+	nativeSessionId?: string;
 	/** Logical owner identifier; scopes retained-worker cleanup via {@link disposeVmContextsByOwner}. */
 	ownerId?: string;
 	cwd: string;
@@ -206,7 +212,8 @@ export async function executeInVmContext(options: {
 	touchLog?: RunTouchLog;
 	runState: VmRunState;
 }): Promise<{ value: unknown }> {
-	const { sessionKey } = options;
+	const nativeSessionId = "nativeSessionId" in options ? options.nativeSessionId : options.session.getSessionId?.();
+	const sessionKey = scopeEvalSessionKey(options.sessionKey, nativeSessionId);
 	const resetting = settleSessionReset(
 		resettingSessions,
 		sessionKey,
@@ -225,11 +232,12 @@ export async function executeInVmContext(options: {
 		options.session,
 		options.timeoutMs,
 		options.ownerId,
+		nativeSessionId,
 	);
 	if (!options.reset && lostSessions.delete(sessionKey)) {
 		options.runState.onText?.(`${formatKernelRestartNotice("JS worker")}\n`);
 	}
-	const result = await runOnce(session, options);
+	const result = await runOnce(session, { ...options, nativeSessionId });
 	if (session.state === "alive" && path.isAbsolute(options.filename)) {
 		updateEvalState(options.session, {
 			language: "js",
@@ -251,7 +259,7 @@ export async function invokeJsTool(
 		signal?: AbortSignal;
 	},
 ): Promise<EvalToolInvokeResult | { ok: true; tools: EvalToolDescriptor[]; missing: string[] }> {
-	const session = sessions.get(options.sessionKey);
+	const session = sessions.get(scopeEvalSessionKey(options.sessionKey, options.session.getSessionId?.()));
 	if (!session || session.state !== "alive") throw new EvalKernelNotRunningError("JavaScript");
 
 	const runId = `tool-${crypto.randomUUID()}`;
@@ -261,6 +269,7 @@ export async function invokeJsTool(
 		runId,
 		runState: { signal: options.signal, parentToolCallId: options.parentToolCallId },
 		toolSession: options.session,
+		nativeSessionId: options.session.getSessionId?.(),
 		resolve,
 		reject,
 		toolCalls: new Map(),
@@ -302,9 +311,9 @@ export async function invokeJsTool(
 	return { ok: true, ...parseEvalToolDescriptors(envelope, "js") };
 }
 
-/** Whether `sessionKey` has a retained, live JS worker. */
-export function hasLiveVmContext(sessionKey: string): boolean {
-	return sessions.get(sessionKey)?.state === "alive";
+/** Whether this native session has a retained, live JS worker for `sessionKey`. */
+export function hasLiveVmContext(sessionKey: string, nativeSessionId?: string): boolean {
+	return sessions.get(scopeEvalSessionKey(sessionKey, nativeSessionId))?.state === "alive";
 }
 
 export async function resetVmContext(sessionKey: string): Promise<void> {
@@ -472,6 +481,7 @@ async function runOnce(
 		sessionId: string;
 		cwd: string;
 		session: ToolSession;
+		nativeSessionId?: string;
 		localRoots?: Record<string, string>;
 		packageRoot?: string;
 		packageEnvironment?: string;
@@ -488,6 +498,7 @@ async function runOnce(
 		runId,
 		runState: options.runState,
 		toolSession: options.session,
+		nativeSessionId: options.nativeSessionId,
 		cellTimeoutMs: options.timeoutMs ?? 0,
 		resolve,
 		reject,
@@ -557,6 +568,7 @@ async function acquireSession(
 	toolSession: ToolSession,
 	timeoutMs?: number,
 	ownerId?: string,
+	nativeSessionId?: string,
 ): Promise<JsSession> {
 	const existing = sessions.get(sessionKey);
 	if (existing && existing.state === "alive") {
@@ -581,7 +593,8 @@ async function acquireSession(
 	const startup = (async (): Promise<JsSession> => {
 		// Attach the message listener before sending init. Both Bun Worker messages
 		// and subprocess IPC can arrive immediately after the evaluator loads.
-		const worker = spawnJsWorker(toolSession.getSessionId?.() ?? undefined);
+		const worker = spawnJsWorker(nativeSessionId);
+		if (worker.pid) observeSessionProcess(nativeSessionId, worker.pid, "javascript_eval");
 		const session: JsSession = {
 			sessionKey,
 			sessionId: snapshot.sessionId,
@@ -766,6 +779,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 	try {
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.toolSession,
+			nativeSessionId: pending.nativeSessionId,
 			parentToolCallId: pending.runState.parentToolCallId,
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
@@ -969,6 +983,7 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 	);
 	return {
 		mode: "process",
+		pid: spawned.proc.pid,
 		send: message => base.send(message),
 		onMessage: handler => base.onMessage(handler),
 		onError: handler => base.onError(handler),

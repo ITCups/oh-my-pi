@@ -13,6 +13,7 @@ import type { Subprocess } from "bun";
 import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
+import { observeSessionProcess } from "../../utils/session-processes";
 import {
 	BaseKernel,
 	getRemainingTimeMs,
@@ -442,6 +443,7 @@ export class PythonKernel extends BaseKernel {
 			interruptEvent?.close();
 			throw err;
 		}
+		observeSessionProcess(options.sessionId, proc.pid, "python_eval");
 
 		kernel.setProcess(proc);
 		const board = registerOnBoard({

@@ -4,6 +4,11 @@
 
 ### Added
 
+- Let extensions inspect session-owned Bash and Python/JavaScript eval process launch roots without attributing the shared host or sibling workers to a subagent.
+- Add action-bound completion correction/resume confirmation through the native question form with authenticated reload-safe audit evidence; reject unattended defaults, forged answers, stale branches and approvals revoked by Stop.
+- Add native completion v2 snapshot dispatch with original-session authorization, snapshot cwd/root execution, pre/post integrity and cancellation checks, native snapshot identity binding, and post-commit todo callbacks for independent task-scope sealing.
+- Add opt-in same-model connection recovery windows with visible remaining time, cancellation, and terminal TLS certificate errors.
+- Expose the opt-in native dialog broker for explicit local Atlas hosts.
 - Expose provider-attempt, provider-lifecycle and compaction-usage extension events; retain native response evidence on auxiliary usage journals and opt-in verified write mutation receipts.
 - Add guarded same-provider session switching, durable selection/usage provenance, and extension SDK controls.
 - Add opt-in root-family depth/concurrency admission and exact fail-closed delegated model dispatch and revival.
@@ -24,6 +29,11 @@
 
 ### Fixed
 
+- Keep in-memory subagents' Bash and eval state isolated when they share a working directory or explicit reuse label, while preserving reuse within the same native session.
+- Keep eval kernels, delayed eval shell calls and background service launches bound to the session that started them, including session switches during asynchronous preparation and user Python without a tool bridge.
+- Bound stop-hook blocks and todo reminders across hidden turns; let infrastructure pauses and owner Stop yield without completing unfinished todos, rearm only on admitted owner input, and acknowledge completion settlement only after every stop guard permits it.
+- Preserve configured streaming head/tail and line limits without losing recoverable artifacts.
+- Keep Bash session-transition regression fixtures compatible with extension owner-action invalidation and completion-validation callbacks.
 - Preserve creation of missing parent directories with write metrics enabled, and omit mutation receipts for non-lossless UTF-8 preimages while retaining BOM-inclusive byte hashes.
 - Keep owner pauses effective until an owner turn is admitted, and bound stop-guard and todo reminder continuations.
 - Freeze SDK skill/device prompt metadata until an explicit refresh while preserving late skill notices.

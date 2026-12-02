@@ -342,12 +342,15 @@ export async function startService(
 	params: ServiceStart,
 	signal?: AbortSignal,
 	readyInterrupt?: AbortSignal,
+	options?: { owner: string | null | undefined },
 ): Promise<{
 	daemon: UnitSnapshot;
 	readyTimedOut: boolean;
 	readyInterrupted: boolean;
 	notifyArmed: boolean;
 }> {
+	// Capture before preparation yields; callers may have captured before their own awaits.
+	const owner = options === undefined ? serviceOwner(session) : options.owner;
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!SERVICE_NAME.test(params.name)) throw new ToolError(SERVICE_NAME_RULE);
 	const ready = params.ready;
@@ -401,7 +404,7 @@ export async function startService(
 			label: params.name,
 			proc,
 			policy,
-			owner: serviceOwner(session) ?? undefined,
+			owner: owner ?? undefined,
 			replace: true,
 			awaitReady: readyInterrupt === undefined,
 			lease: !persist,

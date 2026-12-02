@@ -105,6 +105,7 @@ export async function evaluateLoopCondition(
 			timeout: options.timeoutMs,
 			signal: options.signal,
 			sessionKey: `${LOOP_CONDITION_SESSION_KEY}:${options.sessionId}`,
+			processOwnerSessionId: options.sessionId,
 			isSessionCurrent: options.isSessionCurrent,
 			env: sessionShellEnv({ id: options.sessionId, file: options.sessionFile }),
 		});

@@ -249,15 +249,16 @@ describe("AgentSession python cleanup", () => {
 		},
 	);
 
-	it("waits for active SDK session Python work before releasing a shared retained kernel", async () => {
+	it("waits for active SDK session Python work before releasing its retained kernel", async () => {
 		const kernel = new FakeKernel();
+		const siblingKernel = new FakeKernel();
 		const { gate, started } = kernel.block("print('first')");
 		let blockedSettled = false;
 		gate.promise.then(
 			() => (blockedSettled = true),
 			() => (blockedSettled = true),
 		);
-		const startSpy = mockKernelStart(kernel);
+		const startSpy = mockKernelStart(kernel, siblingKernel);
 		const firstSession = await createSession();
 		const secondSession = await createSession();
 		expect(startSpy).toHaveBeenCalledTimes(0);
@@ -280,11 +281,13 @@ describe("AgentSession python cleanup", () => {
 		await Promise.all([firstExecution, secondExecution, disposeFirst]);
 		await secondSession.executePython("print('third')");
 
-		expect(startSpy).toHaveBeenCalledTimes(1);
-		expect(kernel.shutdownCalls).toBe(0);
-		expect(kernel.executeCalls).toEqual(["print('first')", "print('second')", "print('third')"]);
-		await secondSession.dispose();
+		expect(startSpy).toHaveBeenCalledTimes(2);
 		expect(kernel.shutdownCalls).toBe(1);
+		expect(kernel.executeCalls).toEqual(["print('first')"]);
+		expect(siblingKernel.shutdownCalls).toBe(0);
+		expect(siblingKernel.executeCalls).toEqual(["print('second')", "print('third')"]);
+		await secondSession.dispose();
+		expect(siblingKernel.shutdownCalls).toBe(1);
 	});
 
 	it("aborts tracked eval execution during session dispose after warmup completes", async () => {
@@ -319,37 +322,28 @@ describe("AgentSession python cleanup", () => {
 
 	it("detaches retained kernel ownership even when dispose times out waiting for Python work", async () => {
 		const kernel = new FakeKernel();
-		const { gate, started } = kernel.block("print('blocked')", { abortable: false });
-		const startSpy = mockKernelStart(kernel);
+		const siblingKernel = new FakeKernel();
+		const { started } = kernel.block("print('blocked')", { abortable: false });
+		const startSpy = mockKernelStart(siblingKernel, kernel);
 		const expectDisposeTimeout = skipSleeps();
 		const firstSession = await createSession();
 		const secondSession = await createSession();
 
 		await secondSession.executePython("print('owner-b warmup')");
-		let firstSettled = false;
 		const firstExecution = firstSession.executePython("print('blocked')");
-		void firstExecution.finally(() => (firstSettled = true));
 		await started;
 		await firstSession.dispose();
 
 		expectDisposeTimeout();
-		expect(firstSettled).toBe(false);
-		expect(kernel.shutdownCalls).toBe(0);
-
-		gate.resolve(OK_EXECUTION);
-		// The dispose abort was requested while the execution was still running; the executor
-		// reports such runs as cancelled even when the kernel races to completion. Detachment is
-		// proven below: the kernel survives, is not restarted, and keeps serving the other session.
+		expect(kernel.shutdownCalls).toBe(1);
 		await expect(firstExecution).resolves.toMatchObject({ cancelled: true, stdinRequested: false });
 		await secondSession.executePython("print('owner-b after detach')");
-		expect(startSpy).toHaveBeenCalledTimes(1);
-		expect(kernel.executeCalls).toEqual([
-			"print('owner-b warmup')",
-			"print('blocked')",
-			"print('owner-b after detach')",
-		]);
+		expect(startSpy).toHaveBeenCalledTimes(2);
+		expect(kernel.executeCalls).toEqual(["print('blocked')"]);
+		expect(siblingKernel.executeCalls).toEqual(["print('owner-b warmup')", "print('owner-b after detach')"]);
+		expect(siblingKernel.shutdownCalls).toBe(0);
 		await secondSession.dispose();
-		expect(kernel.shutdownCalls).toBe(1);
+		expect(siblingKernel.shutdownCalls).toBe(1);
 	}, 10000);
 
 	it.each<[string, (session: AgentSession) => Promise<unknown>]>([

@@ -32,6 +32,7 @@ import {
 	normalizeKernelSessionCwd,
 	requireRemainingKernelTimeoutMs,
 } from "../kernel-session-registry";
+import { scopeEvalSessionKey } from "../session-id";
 import {
 	checkPythonKernelAvailability,
 	type KernelExecuteOptions,
@@ -85,6 +86,8 @@ export interface PythonExecutorOptions {
 	signal?: AbortSignal;
 	/** Session identifier for kernel reuse */
 	sessionId?: string;
+	/** Captured native owner, independent of the evaluator's caller-supplied reuse label. */
+	nativeSessionId?: string;
 	/** Logical owner identifier for retained kernel cleanup */
 	kernelOwnerId?: string;
 	/** Kernel mode (session reuse vs per-call) */
@@ -252,11 +255,11 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 	requireRemainingTimeoutMs(options.deadlineMs);
 	return await PythonKernel.start({
 		cwd,
+		sessionId: options.nativeSessionId,
 		env: buildManagedKernelEnv(options),
 		signal: options.signal,
 		deadlineMs: options.deadlineMs,
 		interpreter: options.interpreter,
-		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
 	});
 }
 
@@ -431,9 +434,13 @@ async function executePerCall(code: string, cwd: string, options: PythonExecutor
 const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutorOptions, PythonResult, PythonSession>({
 	languageLabel: "Python",
 	cancelledErrorClass: PythonExecutionCancelledError,
-	buildSessionKey: (sessionId, cwd, interpreter) => {
+	buildSessionKey: (sessionId, cwd, interpreter, options) => {
 		const normalizedCwd = normalizeKernelSessionCwd(cwd);
-		return `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, interpreter)}`;
+		const key = `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, interpreter)}`;
+		return scopeEvalSessionKey(
+			key,
+			"nativeSessionId" in options ? options.nativeSessionId : options.toolSession?.getSessionId?.(),
+		);
 	},
 	createSession: session => ({ ...session, generation: 0, stateSessions: new Set() }),
 	startKernel,
@@ -490,11 +497,14 @@ async function invokePythonToolRequest(
 	options: PythonToolInvokeOptions,
 ): Promise<PythonToolRequestOutcome> {
 	const cwd = normalizeKernelSessionCwd(options.cwd);
+	const nativeSessionId = options.toolSession.getSessionId?.();
 	const kernel = sessionRegistry.peekLiveKernel(cwd, {
 		cwd,
 		sessionId: options.sessionId,
 		interpreter: options.interpreter,
 		kernelOwnerId: options.kernelOwnerId,
+		toolSession: options.toolSession,
+		nativeSessionId,
 	});
 	if (!kernel) throw new EvalKernelNotRunningError("Python");
 
@@ -504,6 +514,7 @@ async function invokePythonToolRequest(
 		interpreter: options.interpreter,
 		kernelOwnerId: options.kernelOwnerId,
 		toolSession: options.toolSession,
+		nativeSessionId,
 		signal: options.signal,
 	};
 	await ensureToolBridge(bridgeOptions);
@@ -511,6 +522,7 @@ async function invokePythonToolRequest(
 	const runId = Snowflake.next();
 	const unregister = registerPyToolBridge(options.sessionId, runId, {
 		toolSession: options.toolSession,
+		nativeSessionId,
 		parentToolCallId: options.parentToolCallId,
 		signal: options.signal,
 		emitStatus: undefined,
@@ -575,6 +587,8 @@ export async function executePythonWithKernel(
 }
 
 export async function executePython(code: string, options?: PythonExecutorOptions): Promise<PythonResult> {
+	const nativeSessionId =
+		options && "nativeSessionId" in options ? options.nativeSessionId : options?.toolSession?.getSessionId?.();
 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
 	const deadlineMs = getExecutionDeadlineMs(options);
 	// What the cell's Python writes is recorded as the agent's edits.
@@ -582,6 +596,7 @@ export async function executePython(code: string, options?: PythonExecutorOption
 	const executionOptions: PythonExecutorOptions = {
 		...options,
 		cwd,
+		nativeSessionId,
 		deadlineMs,
 		touchSock: touchLog?.sock,
 		touchScope: touchLog?.scope,

@@ -4,10 +4,12 @@
 
 ### Added
 
+- Report distinct Codex transport-attempt identities and retry relationships without changing token counters.
 - Retain exact Codex final-dispatch evidence on durable responses; expose physical provider-attempt and bounded metadata-only lifecycle observers without blocking inference.
 
 ### Fixed
 
+- Retry transient Bun TLS handshake failures without retrying certificate verification errors hidden by connection wrappers.
 - Observe Codex attempts from final serialized payloads at the physical send boundary, without inventing dispatches for sockets that close before sending.
 
 - Tool-call arguments on OpenAI-compatible chat completions hosts show as they stream, so tool cards fill in and speculative subagent launch can start early ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926))

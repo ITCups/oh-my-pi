@@ -67,6 +67,8 @@ export function createRunExperimentTool(
 		parameters: runExperimentSchema,
 		defaultInactive: true,
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			const nativeSessionId = ctx.sessionManager.getSessionId();
+			const nativeSessionFile = ctx.sessionManager.getSessionFile();
 			const active = await openActiveSession(ctx.cwd);
 			if (!active) return { content: [{ type: "text", text: NO_ACTIVE_SESSION_ERROR }] };
 			const { storage, session } = active;
@@ -120,9 +122,10 @@ export function createRunExperimentTool(
 				execution = await executeProcess({
 					command: await resolveHarnessExecLine(),
 					cwd: ctx.cwd,
+					nativeSessionId,
 					env: sessionShellEnv({
-						id: ctx.sessionManager.getSessionId(),
-						file: ctx.sessionManager.getSessionFile(),
+						id: nativeSessionId,
+						file: nativeSessionFile,
 					}),
 					logPath: benchmarkLogPath,
 					timeoutMs,
@@ -253,6 +256,7 @@ async function resolveHarnessExecLine(): Promise<string> {
 async function executeProcess(opts: {
 	command: string;
 	cwd: string;
+	nativeSessionId: string;
 	/** Session identity for the command ({@link sessionShellEnv}). */
 	env: Record<string, string>;
 	logPath: string;
@@ -299,6 +303,7 @@ async function executeProcess(opts: {
 			cwd: opts.cwd,
 			env: opts.env,
 			sessionKey: `autoresearch:${opts.cwd}`,
+			processOwnerSessionId: opts.nativeSessionId,
 			timeout: opts.timeoutMs > 0 ? opts.timeoutMs : 2_147_000_000,
 			signal: opts.signal,
 			chunkThrottleMs: 0,

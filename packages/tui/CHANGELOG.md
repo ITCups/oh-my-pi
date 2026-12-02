@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Honor independent streaming preview windows and line limits, report tail-only clipping, and retain complete boundary lines.
 - Preserve indentation, quoted spaces and trailing whitespace when literal Markdown code wraps in narrow terminals.
 - Preserve source tabs and line endings when copying fenced code and quote bodies, including code inside lists and quotes.
 - Multi-line pastes under tmux with `extended-keys` now keep their line breaks instead of inserting `[106;5u` text and corrupting the screen ([#21159](https://github.com/can1357/oh-my-pi/issues/21159)).

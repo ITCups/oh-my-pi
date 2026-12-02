@@ -911,6 +911,7 @@ Common event types:
 - `tool_execution_start`, `tool_execution_update`, `tool_stream_update`, `tool_execution_end`
 - `auto_compaction_start`, `auto_compaction_end`, `manual_compaction_start`, `manual_compaction_end`
 - `auto_retry_start`, `auto_retry_end`
+  Connection-window retries include optional `recoveryElapsedMs` and `recoveryRemainingMs`; `maxAttempts: 0` means elapsed-time bounded recovery, not unlimited retries. The original `errorMessage`, attempt and wait remain available.
 - `cache_warming_start`, `cache_warming_end`
 - `retry_fallback_applied`, `retry_fallback_succeeded`
 - `model_changed`, `thinking_level_changed`, `config_warnings_changed`

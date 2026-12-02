@@ -62,6 +62,8 @@ hook-introduced schema errors, denied approvals, and runtime failures are not ag
 control the retained preview after spilling. Below the spill threshold output stays complete.
 Configured windows larger than the threshold are not spilled a second time by the final inline cap.
 
+Extensions can inspect `ctx.getProcessRoots?.()` for bounded, session-owned Bash and Python/JavaScript eval launch references. Reuse stays isolated by native session identity, including in-memory siblings sharing a directory or explicit reuse label. The snapshot contains PID/birth/parent metadata, never command lines or environment; short-lived commands may be missed and missing OS identity remains unknown. See [Extensions](../../docs/extensions.md).
+
 ## Completion validation and recovery
 
 `--capabilities` advertises the native completion contracts. Explicit validation is

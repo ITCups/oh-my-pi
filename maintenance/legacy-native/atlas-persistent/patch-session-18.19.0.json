@@ -1,0 +1,58 @@
+{
+  "version": "18.19.0",
+  "path": "src/session/agent-session.ts",
+  "originalSha256": "999ef82818accb29ab0fc3d4c188cb11b9c0ca0a36fb43266cdfa22d319abe41",
+  "patchedSha256": "85c3abe41c06e349074521db9230a7a2223a2e4c816c48568fe203e4f8eae25f",
+  "edits": [
+    {
+      "startByte": 462,
+      "old": "import { AsyncLocalStorage } from \"node:async_hooks\";",
+      "replacement": "import { fenceNativeSessionTransition, assertNativePromptAdmission } from \"../local-control/runtime-api\";\nimport { AsyncLocalStorage } from \"node:async_hooks\";"
+    },
+    {
+      "startByte": 67643,
+      "old": "\t#beginInFlight(): number {\n\t\tthis.#promptInFlightCount++;",
+      "replacement": "\t#beginInFlight(): number {\n\t\tassertNativePromptAdmission(this);\n\t\tthis.#promptInFlightCount++;"
+    },
+    {
+      "startByte": 69559,
+      "old": "\tasync waitForUser<T>(dialog: () => Promise<T>): Promise<T> {\n\t\tif (this.#userWaitCount++ === 0) {",
+      "replacement": "\tasync waitForUser<T>(dialog: () => Promise<T>): Promise<T> {\n\t\tassertNativePromptAdmission(this);\n\t\tif (this.#userWaitCount++ === 0) {"
+    },
+    {
+      "startByte": 164311,
+      "old": "\tgetAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {",
+      "replacement": "\t/** Private source-copy host evidence: absence of an authoritative job manager is unknown. */\n\tnativeIdleEvidence(): \"idle\" | \"busy\" | \"unknown\" {\n\t\tconst manager = this.#asyncJobManager;\n\t\tif (!manager || this.#agentKind !== \"main\" || this.#isDisposed) return \"unknown\";\n\t\tif (this.isStreaming || this.#promptInFlightCount || this.#admittedSubmissionCount ||\n\t\t\tthis.#userWaitCount || this.#abortInProgress || this.#forcedQueuedMessageDeliveryCount ||\n\t\t\tthis.isSessionTransitioning || this.#pendingNextTurnMessages.length ||\n\t\t\tthis.agent.hasQueuedMessages() || this.#irc.hasPending() || this.isBashRunning ||\n\t\t\tthis.hasPendingBashMessages || this.hasPendingAsyncWork() ||\n\t\t\tmanager.getRunningJobs().length || manager.hasPendingDeliveries()) return \"busy\";\n\t\tfor (const ref of AgentRegistry.global().list()) {\n\t\t\tif (ref.id !== this.#agentId && ![\"idle\", \"parked\", \"aborted\"].includes(ref.status)) return \"busy\";\n\t\t}\n\t\treturn \"idle\";\n\t}\n\n\tgetAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {"
+    },
+    {
+      "startByte": 172336,
+      "old": "\tasync #admitSubmission<T>(work: () => Promise<T>): Promise<T> {\n\t\tthis.#admittedSubmissionCount++;",
+      "replacement": "\tasync #admitSubmission<T>(work: () => Promise<T>): Promise<T> {\n\t\tassertNativePromptAdmission(this);\n\t\tthis.#admittedSubmissionCount++;"
+    },
+    {
+      "startByte": 288057,
+      "old": "\t\tconst disposedWhenRequested = this.#isDisposed;\n\t\tconst run = (async () => {",
+      "replacement": "\t\tconst disposedWhenRequested = this.#isDisposed;\n\t\tlet releaseNativeFence: (() => void) | undefined;\n\t\tconst run = (async () => {"
+    },
+    {
+      "startByte": 288145,
+      "old": "\t\t\t\tawait previous;\n\t\t\t\tif (this.#isDisposed && !disposedWhenRequested)",
+      "replacement": "\t\t\t\tawait previous;\n\t\t\t\tif (fromOutside) releaseNativeFence = fenceNativeSessionTransition(this);\n\t\t\t\tif (this.#isDisposed && !disposedWhenRequested)"
+    },
+    {
+      "startByte": 288444,
+      "old": "void this.#releaseSessionTransitionTurn(turn, done, fromOutside);",
+      "replacement": "void this.#releaseSessionTransitionTurn(turn, done, fromOutside, releaseNativeFence);"
+    },
+    {
+      "startByte": 289047,
+      "old": "\t\tfromOutside: boolean,\n\t): Promise<void> {\n\t\twhile (turn.nested.size > 0) await Promise.allSettled([...turn.nested]);",
+      "replacement": "\t\tfromOutside: boolean,\n\t\treleaseNativeFence?: () => void,\n\t): Promise<void> {\n\t\twhile (turn.nested.size > 0) await Promise.allSettled([...turn.nested]);\n\t\treleaseNativeFence?.();"
+    },
+    {
+      "startByte": 585924,
+      "old": "\texecuteBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {\n\t\treturn this.#bash.executeBash(command, onChunk, options);",
+      "replacement": "\texecuteBash(command: string, onChunk?: (chunk: string) => void, options?: BashExecuteOptions): Promise<BashResult> {\n\t\tassertNativePromptAdmission(this);\n\t\treturn this.#bash.executeBash(command, onChunk, options);"
+    }
+  ]
+}

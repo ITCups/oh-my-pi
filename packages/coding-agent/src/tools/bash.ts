@@ -68,6 +68,7 @@ import { DEFAULT_MAX_BYTES, enforceInlineByteCap, saveOutputArtifact } from "./s
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
+import { observeSessionProcess } from "../utils/session-processes";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
@@ -1296,6 +1297,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// The same shell options as the session's calls, so the copy is of that session's shell.
 				sessionKey: `${sessionKey}:async:service-env:${crypto.randomUUID()}`,
 				seedSessionKey: sessionKey,
+				processOwnerSessionId: sessionId,
 				minimize: !nativeShapingOff(this.session),
 				gitGuard: cfgBashGitGuard.get(this.session.settings),
 				ovnfs: ovnfsCommand(this.session.settings),
@@ -1790,6 +1792,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						// but never holds the session's shell nor changes it.
 						sessionKey: options.foreground ? options.sessionId : `${options.sessionId ?? ""}:async:${jobId}`,
 						seedSessionKey: options.foreground ? undefined : (options.sessionId ?? ""),
+						processOwnerSessionId: options.sessionId,
 						isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === options.sessionId,
 						timeout: options.timeoutMs ?? 0,
 						deadline,
@@ -1982,6 +1985,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// change while the call waits must not move it into the new session's
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
+		const serviceOwner = sessionId ?? this.session.getAgentId?.();
 		const sessionEnv = this.#sessionEnv(toolCallId);
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
@@ -2164,10 +2168,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				},
 				signal,
 				ready === undefined ? undefined : ctx?.toolCall?.steeringSignal,
+				{ owner: serviceOwner },
 			);
 			const daemon = service.daemon;
 			const pid = daemon.pids[0];
 			const notifyLine = service.notifyArmed ? notifyNotice : undefined;
+			for (const processPid of daemon.pids) observeSessionProcess(sessionId, processPid, "bash");
 			if (service.readyInterrupted) {
 				// A queued message arrived mid-wait: return so it injects promptly.
 				// The daemon keeps starting the service, inspectable via proc://.
@@ -2718,6 +2724,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					cwd: commandCwd,
 					env: sessionEnv,
 					sessionKey: sessionId,
+					processOwnerSessionId: sessionId,
 					minimize: !nativeShapingOff(this.session),
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
 					timeout: timeoutMs ?? 0,

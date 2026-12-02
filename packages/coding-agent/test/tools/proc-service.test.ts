@@ -10,6 +10,7 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import { SessionManager } from "../../src/session/session-manager";
 import * as daemonClient from "../../src/daemon/client";
 import type { DaemonClient, DaemonOp, UnitRef } from "../../src/daemon/protocol";
+import { startService } from "../../src/launch/services";
 import { BashTool } from "../../src/tools/bash";
 import { WriteTool } from "../../src/tools/write";
 import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
@@ -565,6 +566,42 @@ describe("proc:// background jobs", () => {
 });
 
 describe("bash services via proc://", () => {
+	it.each(["bash", "direct"] as const)("keeps the original native owner during %s preparation", async caller => {
+		let owner = "native-session-A";
+		const session = toolSession();
+		session.getSessionId = () => owner;
+		session.getAgentId = () => "Main";
+		const owners: Array<string | undefined> = [];
+		const client = stubClient(async operation => {
+			if (operation.op === "open") {
+				owners.push(operation.owner);
+				return {
+					unit: serviceUnit("owner-switch", { owner: operation.owner }),
+					lease: "lease-1",
+					created: true,
+				};
+			}
+			if (operation.op === "logs")
+				return { text: "", terminalOutput: "", cursor: 0, unit: serviceUnit("owner-switch", { owner: owners[0] }) };
+			throw new Error(`Unexpected daemon op ${operation.op}`);
+		});
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const params = { command: "true", name: "owner-switch" };
+			const pending =
+				caller === "bash"
+					? new BashTool(session).execute("owner-switch", params)
+					: startService(session, params);
+			// Both calls suspend on filesystem preparation before contacting the daemon.
+			// Switch synchronously, so no timer or scheduler race controls the interleaving.
+			owner = "native-session-B";
+			await pending;
+			expect(owners).toEqual(["native-session-A"]);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("still rejects validation and launch failures when a steer is queued", async () => {
 		const steering = new AbortController();
 		const client = stubClient(async operation => {

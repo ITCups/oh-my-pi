@@ -8,6 +8,7 @@
  * - Interact with the user via UI primitives
  */
 
+import type { SessionProcessRoot } from "../../utils/session-processes";
 import type { SessionSwitchingAPI } from "../../session/session-switching";
 export * from "../../session/session-switching";
 import type { TaskNestedBenefit } from "../../task/task-details";
@@ -934,6 +935,8 @@ export interface ExtensionContext {
 	mode: ExtensionMode;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
+	/** Native launch roots belonging to this session; no command lines or shared-host PID. */
+	getProcessRoots?(): SessionProcessRoot[];
 	/** Get a read-only snapshot of async jobs owned by this session. */
 	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
 	/**
