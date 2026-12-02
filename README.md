@@ -628,6 +628,11 @@ Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-ext
 
 ## Development
 
+Agent-assisted changes follow [AGENTS.md](AGENTS.md) and its `.agents/` companions.
+Use a dedicated task worktree under `.worktrees/<topic>`; after verification,
+merge the completed work into `main` and remove only that clean, merged task
+worktree. Preserve active runtime sources and other sessions' worktrees.
+
 ### Getting started from source
 
 Fresh clones need both workspace dependencies and the local Rust/N-API addon before the source CLI can start.

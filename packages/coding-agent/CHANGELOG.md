@@ -18,6 +18,10 @@
 - What the programs the agent runs write is now recorded as the agent's edits, so `/commit` and `commit.draft()` preselect it instead of listing it as Unrecorded: on Linux any program (`sed`, `rustfmt`, `cargo fix`, …), elsewhere Python, Node and Bun, under bash, `sh()` and in eval cells
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 
+### Changed
+
+- Document task-worktree development, verified integration into main and safe cleanup in template-aligned project guidance.
+
 ### Fixed
 
 - Preserve creation of missing parent directories with write metrics enabled, and omit mutation receipts for non-lossless UTF-8 preimages while retaining BOM-inclusive byte hashes.
