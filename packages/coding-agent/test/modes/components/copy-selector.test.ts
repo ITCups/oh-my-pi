@@ -216,6 +216,61 @@ describe("CopySelectorComponent", () => {
 		]);
 	});
 
+	it("copies source code bytes rather than the narrow formatted preview", () => {
+		const code = '\n\tif ready:\n\t\tprint("alpha    beta    gamma\\\\n`value`")  \n\n';
+		const entries = makeEntries(`Example:\n\`\`\`python\n${code}\n\`\`\``);
+		const picks: Array<{ content: string; label: string }> = [];
+		const selector = makeSelector(picks, () => {}, undefined, entries);
+		selector.render(32);
+		selector.handleInput(RIGHT);
+		selector.render(32);
+		selector.handleInput(ENTER);
+		selector.dispose();
+
+		expect(picks).toEqual([{ content: code, label: "python code" }]);
+	});
+
+	it("keeps a quote pick and copies its nested code source separately", () => {
+		const code = '\tprint("quoted    code\\\\n`value`")  ';
+		const entries = makeEntries(`> note\n>\n> \`\`\`py\n> ${code}\n> \`\`\``);
+		const picks: Array<{ content: string; label: string }> = [];
+		const selector = makeSelector(picks, () => {}, undefined, entries);
+		selector.render(32);
+		selector.handleInput(RIGHT);
+		selector.handleInput(ENTER);
+		selector.handleInput("\x1b[B");
+		selector.handleInput(ENTER);
+		selector.dispose();
+
+		expect(picks).toEqual([
+			{ content: 'note\n\n```py\n    print("quoted    code\\\\n`value`")  \n```', label: "quote" },
+			{ content: code, label: "py code" },
+		]);
+	});
+
+	it("copies an open assistant fence without trimming its source's terminal newline", () => {
+		const cases = [
+			{ source: "```sh\nprintf ok\n", quoted: false },
+			{ source: "- example:\n  ```sh\n  printf ok\n", quoted: false },
+			{ source: "> ```sh\n> printf ok\n", quoted: true },
+		];
+		for (const { source, quoted } of cases) {
+			const picks: Array<{ content: string; label: string }> = [];
+			const selector = makeSelector(picks, () => {}, undefined, makeEntries(source));
+			selector.render(32);
+			selector.handleInput(ENTER);
+			selector.handleInput(RIGHT);
+			if (quoted) selector.handleInput("\x1b[B");
+			selector.handleInput(ENTER);
+			selector.dispose();
+
+			expect(picks).toEqual([
+				{ content: source, label: "assistant message" },
+				{ content: "printf ok\n", label: "sh code" },
+			]);
+		}
+	});
+
 	it("folds lazily created grouped reads into the assistant turn so Enter copies the yield", () => {
 		const picks: Array<{ content: string; label: string }> = [];
 		const selector = makeSelector(picks, () => {}, undefined, makeGroupedReadEntries());

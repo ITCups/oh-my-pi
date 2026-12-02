@@ -196,7 +196,11 @@ export function truncateToWidth(
 	);
 }
 
-export function wrapTextWithAnsi(text: string, width: number): string[] {
+/** Literal code must hard-wrap without discarding whitespace at visual row boundaries. */
+export function wrapTextWithAnsi(text: string, width: number, preserveWhitespace = false): string[] {
+	if (preserveWhitespace) {
+		return Bun.wrapAnsi(text, Math.max(1, width), { hard: true, wordWrap: false, trim: false }).split("\n");
+	}
 	return nativeWrapTextWithAnsi(text, width, DEFAULT_TAB_WIDTH);
 }
 

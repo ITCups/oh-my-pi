@@ -359,6 +359,10 @@ const md = new Markdown(
 md.setText("Updated markdown");
 ```
 
+Use `codeBlockIndent: 0` (the final constructor argument) for literal code body rows without decorative margins or list/quote prefixes. These rows hard-wrap without trimming source whitespace; prose keeps its normal word wrapping. Rendering still expands tabs for display and inserts visual row breaks. For executable code with exact tabs, indentation, and line breaks, use `/copy`, descend into the code block with Right, and press Enter to copy its source rather than selecting terminal rows.
+
+Code inside a blockquote is available as its own `/copy` target after the containing quote, including when nested in a list. Copying that code target retains source tabs and line endings rather than the quote's display-normalized text.
+
 **Features:**
 
 - Headings, bold, italic, code blocks, lists, links, blockquotes

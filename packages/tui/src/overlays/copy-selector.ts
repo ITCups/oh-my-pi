@@ -1037,7 +1037,7 @@ function assistantVisibleText(message: Extract<SessionMessageEntry["message"], {
 	for (const content of message.content) {
 		if (content.type === "text") text += content.text;
 	}
-	return text.trim();
+	return text;
 }
 
 /** Joined text content of a tool result. */
@@ -1131,7 +1131,7 @@ export function targetCopy(target: OutlineTarget, blocks: readonly CopyBlock[]):
 			return { content: rawUserText(message), label: "user message" };
 		case "assistant": {
 			const text = assistantVisibleText(message);
-			if (text) return { content: text, label: "assistant message" };
+			if (text.trim()) return { content: text, label: "assistant message" };
 			break;
 		}
 		case "toolResult": {

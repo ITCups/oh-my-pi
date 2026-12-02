@@ -1163,6 +1163,49 @@ more text`,
 			}
 		});
 
+		it("preserves whitespace inside literal code when narrow rows wrap", () => {
+			const source = '  result = "alpha    beta    gamma"  ';
+			const fence = `\`\`\`py\n${source}\n\`\`\``;
+			const documents = [
+				fence,
+				`- example:\n\n${fence.split("\n").map(line => `  ${line}`).join("\n")}`,
+				fence.split("\n").map(line => `> ${line}`).join("\n"),
+			];
+			const codeTheme = {
+				...defaultMarkdownTheme,
+				highlightCode: (code: string) => code.split("\n").map(line => chalk.green(line)),
+			};
+
+			for (const text of documents) {
+				const markdown = new Markdown(text, 1, 0, codeTheme, undefined, 0);
+				const rows = markdown.render(12).map(line => stripVTControlCharacters(line));
+				const opener = rows.findIndex(line => line.includes("```"));
+				const closer = rows.findIndex((line, index) => index > opener && line.includes("```"));
+				const body = rows.slice(opener + 1, closer);
+
+				// Visual row boundaries must not erase spaces in string literals or indentation.
+				expect(body.join("")).toBe(source);
+				expect(body.every(line => visibleWidth(line) <= 10)).toBe(true);
+			}
+		});
+
+		it("keeps wide and combined graphemes intact when literal code hard-wraps", () => {
+			const source = '  漢字e\u0301👩‍💻 "alpha    beta"  ';
+			const markdown = new Markdown(`\`\`\`\n${source}\n\`\`\``, 1, 0, defaultMarkdownTheme, undefined, 0);
+			const rows = markdown.render(8).map(line => stripVTControlCharacters(line)).slice(1, -1);
+			const boundaries = new Set([0]);
+			for (const part of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(source)) {
+				boundaries.add(part.index + part.segment.length);
+			}
+			let end = 0;
+			for (const row of rows) {
+				end += row.length;
+				expect(boundaries.has(end)).toBe(true);
+				expect(visibleWidth(row)).toBeLessThanOrEqual(6);
+			}
+			expect(rows.join("")).toBe(source);
+		});
+
 		it("keeps ordinary prose NUL bytes as ordinary padded text", () => {
 			const markdown = new Markdown("before\0after", 1, 0, defaultMarkdownTheme);
 
@@ -1777,6 +1820,29 @@ bar`,
 					terminalState.hyperlinks = true;
 				}
 			}
+		});
+
+		it("balances OSC 8 on zero-indent code rows without linking neighboring whitespace or text", () => {
+			const url = "https://example.com/long/path";
+			const source = `  before ${url} after  `;
+			const markdown = new Markdown(`\`\`\`\n${source}\n\`\`\``, 1, 0, defaultMarkdownTheme, undefined, 0);
+			const rows = markdown.render(12).slice(1, -1);
+			const start = source.indexOf(url);
+			let offset = 0;
+			let reconstructed = "";
+			for (const row of rows) {
+				const { visible, targets } = inspectHyperlinks(row);
+				reconstructed += visible;
+				expect(visibleWidth(row)).toBeLessThanOrEqual(10);
+				for (const target of targets) {
+					expect(target).toBe(offset >= start && offset < start + url.length ? url : null);
+					offset++;
+				}
+				const opens = row.split(`\x1b]8;;${url}\x07`).length - 1;
+				const closes = row.split("\x1b]8;;\x07").length - 1;
+				expect(closes).toBe(opens);
+			}
+			expect(reconstructed).toBe(source);
 		});
 
 		it("leaves an unbalanced closing bracket after a code-block URL out of the link", () => {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve original fenced-code tabs and line endings, including terminal newlines in still-open fences, for source-copy consumers without changing normalized Markdown container parsing.
+
 ## [18.19.0] - 2026-11-12
 
 ### Added
