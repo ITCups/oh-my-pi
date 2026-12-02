@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add `scripts/windows-native-build.py` for unattended Windows source builds on a private, unselected desktop, containing Cargo/compiler descendant windows and retaining build output and exit status. Select native rustup proxies and the repository toolchain instead of older MSYS compilers.
+
 ## [18.19.0] - 2026-11-12
 
 ### Added
