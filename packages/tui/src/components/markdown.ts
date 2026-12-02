@@ -3,6 +3,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import {
 	Lexer,
 	Marked,
+	type MarkedOptions,
 	type Token,
 	type TokenizerAndRendererExtension,
 	type TokenizerThis,
@@ -1614,8 +1615,8 @@ function stableBlockBoundary(
  * strikethrough). Callers that split a document along its blocks (table
  * charts) lex through this so they see the blocks Markdown renders.
  */
-export function lexDocument(text: string): TokensList {
-	return markdownParser.lexer(text);
+export function lexDocument(text: string, options?: Pick<MarkedOptions, "preserveCodeSource">): TokensList {
+	return markdownParser.lexer(text, options);
 }
 
 /**
@@ -3768,7 +3769,7 @@ export class Markdown implements Component {
 				if (token.type === "list" || TERMINAL.isImageLine(renderedRow.text) || isOsc66Line(renderedRow.text)) {
 					wrappedLines.push(renderedRow);
 				} else {
-					const wrappedRows = wrapTextWithAnsi(renderedRow.text, contentWidth);
+					const wrappedRows = wrapTextWithAnsi(renderedRow.text, contentWidth, renderedRow.literalCode);
 					if (wrappedRows.length === 1 && wrappedRows[0] === renderedRow.text) {
 						wrappedLines.push(renderedRow);
 					} else {
@@ -4387,7 +4388,7 @@ export class Markdown implements Component {
 		const lines: RenderedLine[] = [];
 		for (const quoteLine of renderedLines) {
 			if (quoteLine.literalCode) {
-				const wrappedLiteralRows = wrapTextWithAnsi(quoteLine.text, quoteContentWidth);
+				const wrappedLiteralRows = wrapTextWithAnsi(quoteLine.text, quoteContentWidth, true);
 				if (wrappedLiteralRows.length === 0) {
 					lines.push(renderedLine("", true));
 				} else {
@@ -4654,7 +4655,7 @@ export class Markdown implements Component {
 		const rows: RenderedLine[][] | undefined = signature === undefined ? undefined : [];
 		const pushWrapped = (line: RenderedLine, firstPrefix: string, continuationPrefix: string): void => {
 			if (line.literalCode) {
-				const wrappedLiteralRows = wrapTextWithAnsi(line.text, Math.max(1, width));
+				const wrappedLiteralRows = wrapTextWithAnsi(line.text, Math.max(1, width), true);
 				if (wrappedLiteralRows.length === 0) {
 					lines.push(renderedLine("", true));
 				} else {

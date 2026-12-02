@@ -23,6 +23,10 @@ Shared utilities for [omp](https://github.com/can1357/oh-my-pi) packages. Zero c
 
 Import from the root barrel or per-module subpaths (`@oh-my-pi/pi-utils/<module>`).
 
+The `marked` subpath provides the shared Markdown lexer. `Lexer.lex(source, { preserveCodeSource: true })` retains original tabs and line endings in fenced-code token text while using the normal normalized grammar for block boundaries and container indentation. The default remains normalized for rendering compatibility. Structural prefixes are removed from code nested in lists/quotes; a tab partly consumed by such a prefix leaves only its remaining spaces.
+
+In source-preserving mode, a still-open fence retains its body's terminal newline. Only an actually closed fence removes the single separator line ending immediately before its closer.
+
 ## Install
 
 ```sh

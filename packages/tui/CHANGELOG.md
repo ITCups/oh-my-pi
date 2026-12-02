@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Preserve spaces in quoted arguments and indentation when literal Markdown code wraps in narrow terminals, including code nested in lists and quotes.
+- Preserve source tabs and line endings, including terminal newlines in still-open fences, when copying code; offer code inside blockquotes separately from the containing quote.
 - Honor independent streaming preview windows and line limits, report tail-only clipping, and retain complete boundary lines.
 
 ## [18.19.0] - 2026-11-12

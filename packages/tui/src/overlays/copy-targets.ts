@@ -7,7 +7,7 @@ import { extractMarkdownLinks, lexDocument } from "../index";
 export interface CodeBlock {
 	/** Info string after the opening fence (language id), trimmed. */
 	lang: string;
-	/** Block body with the trailing newline stripped. */
+	/** Block body, minus only the separator newline before an actual closing fence. */
 	code: string;
 }
 
@@ -33,8 +33,8 @@ export interface LastCommand {
  * blockquotes — in document order. Tokenization is the renderer's own
  * ({@link lexDocument}), so fences nested in list items, fence closing rules,
  * list boundaries and lazy quote continuations agree with the screen. Code
- * inside a quote stays part of the quote; indented (non-fenced) code blocks
- * are not offered.
+ * inside a quote is offered separately after its containing quote; indented
+ * (non-fenced) code blocks are not offered.
  */
 export function extractBlocks(text: string): MessageBlock[] {
 	const blocks: MessageBlock[] = [];
@@ -48,6 +48,7 @@ export function extractBlocks(text: string): MessageBlock[] {
 				}
 			} else if (token.type === "blockquote") {
 				blocks.push({ kind: "quote", text: (token as Tokens.Blockquote).text.replace(/\n+$/, "") });
+				walk((token as Tokens.Blockquote).tokens);
 			} else if (token.type === "list") {
 				walk((token as Tokens.List).items);
 			} else if (token.type === "list_item") {
@@ -55,7 +56,7 @@ export function extractBlocks(text: string): MessageBlock[] {
 			}
 		}
 	};
-	walk(lexDocument(text));
+	walk(lexDocument(text, { preserveCodeSource: true }));
 	return blocks;
 }
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
+	extractBlocks,
 	extractCodeBlocks,
 	extractLastCommand,
 	extractLastLink,
@@ -33,10 +34,52 @@ describe("extractCodeBlocks", () => {
 		expect(extractCodeBlocks(text)).toEqual([{ lang: "fish", code: "rg -il x ~/dir\n  nested" }]);
 	});
 
+	it("copies code source bytes without render wrapping, tab expansion, or whitespace trimming", () => {
+		const code = '\n\tif ready:\n\t\tprint("alpha    beta    gamma")  \n\n';
+		expect(extractCodeBlocks(`\`\`\`python\n${code}\n\`\`\``)).toEqual([{ lang: "python", code }]);
+	});
+
+	it("offers quote-contained code separately without removing the quote target", () => {
+		const code = '\tprint("alpha    beta\\\\n`value`")  ';
+		const source = `> note\n>\n> \`\`\`py\n> ${code}\n> \`\`\``;
+		const blocks = extractBlocks(source);
+		expect(blocks.map(block => block.kind)).toEqual(["quote", "code"]);
+		expect(blocks[0]).toEqual({
+			kind: "quote",
+			text: 'note\n\n```py\n    print("alpha    beta\\\\n`value`")  \n```',
+		});
+		expect(blocks[1]).toEqual({ kind: "code", lang: "py", code });
+	});
+
+	it("preserves code tabs through list and quote container dedentation", () => {
+		const code = '\tif ready:\n\t\tprint("value")  ';
+		const source = `- example:\n\n  > \`\`\`py\n${code.split("\n").map(line => `  > ${line}`).join("\n")}\n  > \`\`\``;
+		expect(extractCodeBlocks(source)).toEqual([{ lang: "py", code }]);
+	});
+
+	it("retains source CRLF line breaks inside a fenced block", () => {
+		const code = "\tfirst\r\n\tsecond  ";
+		expect(extractCodeBlocks(`\`\`\`py\r\n${code}\r\n\`\`\``)).toEqual([{ lang: "py", code }]);
+	});
+
+	it("retains terminal body newlines while a fence is still open, including containers", () => {
+		const cases = [
+			["```sh\nprintf ok\n", "printf ok\n"],
+			["- example:\n  ```sh\n  printf ok\n", "printf ok\n"],
+			["> ```sh\n> printf ok\n", "printf ok\n"],
+			["> ```sh\n> printf ok\n>\n", "printf ok\n\n"],
+			["```sh\nprintf ok\n```", "printf ok"],
+			["```sh\nprintf ok\n\n```", "printf ok\n"],
+		];
+		for (const [source, code] of cases) {
+			expect(extractCodeBlocks(source)).toEqual([{ lang: "sh", code }]);
+		}
+	});
+
 	it("ends an unclosed list-item fence with its list, keeping later quotes and fences", () => {
 		const text = "- item\n  ```sh\n  echo hi\n\n> important\n\n```\nreal\n```";
 		expect(extractCodeBlocks(text)).toEqual([
-			{ lang: "sh", code: "echo hi" },
+			{ lang: "sh", code: "echo hi\n" },
 			{ lang: "", code: "real" },
 		]);
 		expect(extractQuoteBlocks(text)).toEqual([{ text: "important" }]);
