@@ -439,23 +439,41 @@ GROUP BY session_id`)
 	}
 }
 
-/** Fill preliminary picker rows from indexed transcript headers, without decoding lossy bucket names. */
-export function fillIndexedSessionCwds(rows: readonly { path: string; id: string; cwd: string }[]): void {
+/** Enrich picker rows from existing metadata only; never sync or open transcript histories here. */
+export function fillIndexedSessionMetadata(
+	rows: readonly { path: string; id: string; cwd: string; size: number; activity?: Date | null }[],
+): void {
 	if (!rows.length || !fs.existsSync(getTranscriptIndexDbPath())) return;
 	const db = openTranscriptIndex();
 	if (!db) return;
 	try {
 		const byPath = new Map(rows.map(row => [row.path, row]));
 		const paths = JSON.stringify(Array.from(byPath.keys()));
-		const statement = db.query<{ path: string; session_id: string; cwd: string }, [string]>(
-			"SELECT path, session_id, cwd FROM files WHERE path IN (SELECT value FROM json_each(?1)) AND typeof(cwd) = 'text'",
+		const statement = db.query<
+			{ path: string; session_id: string; cwd: string; indexed: number; activity: number | null },
+			[string]
+		>(
+			`SELECT files.path, files.session_id, files.cwd, files.indexed, MAX(messages.at) AS activity
+			 FROM files LEFT JOIN messages ON messages.file = files.id AND messages.role = 'assistant'
+			 WHERE files.path IN (SELECT value FROM json_each(?1)) AND typeof(files.cwd) = 'text'
+			 GROUP BY files.id`,
 		);
 		for (const match of statement.iterate(paths)) {
 			const row = byPath.get(match.path);
-			if (row?.id === match.session_id) row.cwd = match.cwd;
+			if (row?.id !== match.session_id) continue;
+			row.cwd ||= match.cwd;
+			// Old indexes do not record owner/synthetic provenance. Only fresh indexed assistant work is positive evidence.
+			if (
+				match.indexed === row.size &&
+				match.activity !== null &&
+				match.activity > 0 &&
+				match.activity > (row.activity?.getTime() ?? 0)
+			) {
+				row.activity = new Date(match.activity);
+			}
 		}
 	} catch (error) {
-		logger.debug("Indexed session folder lookup failed", { error: String(error) });
+		logger.debug("Indexed session metadata lookup failed", { error: String(error) });
 	}
 }
 

@@ -51,7 +51,7 @@ test.skipIf(!linux)(
 				}
 				throw new Error(`Disposable terminal did not attach: ${output}`);
 			}
-			async function admit(tty: string, takeover = false, requestedBinding = binding) {
+			async function admit(tty: string, takeover = false, requestedBinding = binding, originalRequestId?: string) {
 				const requestId = randomUUID();
 				const reserved = await fetch("http://localhost/reserve", {
 					unix: path.join(root, "attachment.sock"),
@@ -64,7 +64,13 @@ test.skipIf(!linux)(
 					unix: path.join(root, "attachment.sock"),
 					method: "POST",
 					headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-					body: JSON.stringify({ binding: requestedBinding, requestId, tty, takeover }),
+					body: JSON.stringify({
+						binding: requestedBinding,
+						requestId,
+						tty,
+						takeover,
+						...(originalRequestId ? { originalRequestId } : {}),
+					}),
 				});
 			}
 			const one = await view();
@@ -78,6 +84,16 @@ test.skipIf(!linux)(
 			expect(rows()).toHaveLength(2);
 			expect(rows().find(row => row[0] === one.tty)?.[2]).toContain("read-only");
 			expect(broker.snapshot().filter(view => view.writable)).toHaveLength(1);
+			const originalOne = broker.snapshot().find(view => view.tty === one.tty)!.requestId;
+			const originalTwo = broker.snapshot().find(view => view.tty === two.tty)!.requestId;
+			expect((await admit(one.tty, true, binding, originalTwo)).status).toBe(409);
+			expect(broker.snapshot().find(view => view.writable)?.tty).toBe(two.tty);
+			expect((await admit(one.tty, false, binding, originalOne)).status).toBe(409);
+			expect(await (await admit(one.tty, true, binding, originalOne)).json()).toMatchObject({ writable: true });
+			expect(broker.snapshot().find(view => view.writable)?.tty).toBe(one.tty);
+			expect(rows().find(row => row[0] === two.tty)?.[2]).toContain("read-only");
+			expect(broker.snapshot().filter(view => view.writable)).toHaveLength(1);
+			expect((await admit(one.tty, true, binding, originalOne)).status).toBe(409);
 			broker.suspend();
 			binding = { ...binding, generation: randomUUID() };
 			broker.release();

@@ -6,6 +6,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
 import { $ } from "bun";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { useTempAgentDir } from "../helpers/session-dirs-3";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 import { makeAssistantMessage } from "../session-manager/helpers";
@@ -67,21 +68,21 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 		return { id: session.getSessionId(), worktree };
 	}
 
-	it("lists a worktree session from its checkout and vice versa, unless scoped to the directory", async () => {
+	it("starts in the exact checkout and keeps sibling worktrees reachable through explicit broader scope", async () => {
 		const moved = await sessionMovedByWt("wt/live");
 		const stayed = (await answeredSession(repo)).getSessionId();
 		const nested = (await answeredSession(path.join(repo, "pkg"))).getSessionId();
 
 		const rootIds = [moved.id, stayed].sort();
-		expect(await pickerIds(repo)).toEqual(rootIds);
-		expect(await pickerIds(moved.worktree)).toEqual(rootIds);
+		expect(await pickerIds(repo, "repo")).toEqual(rootIds);
+		expect(await pickerIds(moved.worktree, "repo")).toEqual(rootIds);
 		expect(await pickerIds(path.join(repo, "pkg"))).toEqual([nested]);
-		expect(await pickerIds(repo, "directory")).toEqual([stayed]);
-		expect(await pickerIds(moved.worktree, "directory")).toEqual([moved.id]);
-		const all = await (await SessionManager.listAllForPicker()).complete;
+		expect(await pickerIds(repo)).toEqual([stayed]);
+		expect(await pickerIds(moved.worktree)).toEqual([moved.id]);
+		const all = await (await SessionManager.listAllForPicker(undefined, getSessionsDir())).complete;
 		expect(all.map(s => s.id).sort()).toEqual([moved.id, stayed, nested].sort());
 		// A live worktree is not removed: its session resumes in place.
-		const listed = (await picker(repo)).find(s => s.id === moved.id)!;
+		const listed = (await picker(repo, "repo")).find(s => s.id === moved.id)!;
 		expect(await SessionManager.isStrandedIn(listed, repo)).toBe(false);
 	});
 
@@ -110,7 +111,9 @@ describe.skipIf(process.platform === "win32")("resume picker across git worktree
 		},
 	])("keeps $name on resume", async ({ arrange }) => {
 		const { id, recorded, target, keepsPath } = await arrange();
-		const listed = (await picker(target)).find(s => s.id === id)!;
+		const listed = (await (await SessionManager.listAllForPicker(undefined, getSessionsDir())).complete).find(
+			s => s.id === id,
+		)!;
 		expect(listed.cwd).toBe(recorded);
 		expect(await SessionManager.isStrandedIn(listed, target)).toBe(true);
 

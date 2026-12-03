@@ -161,20 +161,24 @@ export function recordSessionTitles(titles: ReadonlyMap<string, string>): void {
 /**
  * Every indexed title by session id, in one query: the resume picker
  * pre-populates its rows from it before any session file is read. Empty when
- * the index is unavailable or unreadable.
+ * the index is unavailable or unreadable. An explicit path opens read-only,
+ * without creating, migrating or recovering another profile's database.
  */
-export function listSessionTitles(): Map<string, string> {
+export function listSessionTitles(dbPath?: string): Map<string, string> {
 	const titles = new Map<string, string>();
-	const index = openSessionIndex();
-	if (!index) return titles;
+	let readOnlyDb: Database | undefined;
 	try {
+		const db = dbPath ? (readOnlyDb = new Database(dbPath, { readonly: true })) : openSessionIndex()?.db;
+		if (!db) return titles;
 		// A damaged page can decode foreign bytes into these columns; never hand them to callers.
-		using statement = index.db.prepare<{ session_id: string; title: string }, []>(
+		using statement = db.prepare<{ session_id: string; title: string }, []>(
 			"SELECT session_id, title FROM session_titles WHERE typeof(session_id) = 'text' AND typeof(title) = 'text'",
 		);
 		for (const row of statement.iterate()) titles.set(row.session_id, row.title);
 	} catch (error) {
 		logger.debug("Session title index read failed", { error: String(error) });
+	} finally {
+		readOnlyDb?.close();
 	}
 	return titles;
 }

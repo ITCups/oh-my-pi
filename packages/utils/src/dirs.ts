@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
-import { isEnoent, isEnotdir } from "./fs-error";
+import { isEacces, isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
@@ -1126,6 +1126,40 @@ export function getPredictStateDir(agentDir: string | undefined, method: string)
 /** Get the sessions directory (~/.omp/agent/sessions). */
 export function getSessionsDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "sessions", "data");
+}
+
+/** Standard local profile stores, without activating profiles, reading credentials or changing the environment. */
+export async function getLocalSessionStores(): Promise<{ profile: string; sessionsRoot: string }[]> {
+	const profiles = new Set<string | undefined>([undefined, activeProfile]);
+	for (const directory of new Set([
+		path.join(getBaseConfigRoot(), "profiles"),
+		dirs.baseRootSubdir("profiles", "data"),
+	])) {
+		let entries: fs.Dirent[];
+		try {
+			entries = await fs.promises.readdir(directory, { withFileTypes: true });
+		} catch (error) {
+			if (!isEnoent(error) && !isEnotdir(error) && !isEacces(error)) throw error;
+			continue;
+		}
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			try {
+				const profile = normalizeProfileName(entry.name);
+				if (profile) profiles.add(profile);
+			} catch {
+				// Unrelated directories are not profile names.
+			}
+		}
+	}
+	const stores = new Map<string, { profile: string; sessionsRoot: string }>();
+	stores.set(getSessionsDir(), { profile: activeProfile ?? "default", sessionsRoot: getSessionsDir() });
+	for (const profile of profiles) {
+		const resolver = new DirResolver({ profile });
+		const sessionsRoot = resolver.agentSubdir(undefined, "sessions", "data");
+		if (!stores.has(sessionsRoot)) stores.set(sessionsRoot, { profile: profile ?? "default", sessionsRoot });
+	}
+	return Array.from(stores.values());
 }
 
 /** Get the content-addressed blob store directory (~/.omp/agent/blobs). */

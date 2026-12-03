@@ -192,7 +192,9 @@ export function fenceNativeSessionTransition(session: unknown): (() => void) | u
 }
 
 export function nativeAttachmentState() {
-	return attachments ? { supported: true, views: attachments.snapshot() } : { supported: false, views: [] };
+	if (!attachments) return { supported: false, takeoverView: false, views: [] };
+	const views = attachments.snapshot();
+	return { supported: true, takeoverView: attachments.takeoverViewSupported, views };
 }
 
 /** Minimal public AgentSession boundary, supplied by the owning TUI controller. */

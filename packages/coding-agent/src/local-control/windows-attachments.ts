@@ -14,7 +14,7 @@ function binding(value: unknown): value is HostBinding {
 		typeof value.generation === "string"
 	);
 }
-function state(value: unknown): { attendance: number; activity: number; views: View[] } {
+function state(value: unknown): { attendance: number; activity: number; views: View[]; takeoverView: boolean } {
 	if (
 		!record(value) ||
 		!Number.isSafeInteger(value.attendance) ||
@@ -41,7 +41,12 @@ function state(value: unknown): { attendance: number; activity: number; views: V
 			binding: { ...view.binding },
 		};
 	});
-	return { attendance: Number(value.attendance), activity: Number(value.activity), views };
+	return {
+		attendance: Number(value.attendance),
+		activity: Number(value.activity),
+		views,
+		takeoverView: value.takeoverView === true,
+	};
 }
 
 /** Same synchronous SDK fence as Linux: failed IPC forbids identity mutation. */
@@ -51,6 +56,10 @@ export class WindowsAttachments {
 	readonly #holds: string[] = [];
 	#previousActivity = -1;
 	#stopping = false;
+	#takeoverViewSupported = false;
+	get takeoverViewSupported(): boolean {
+		return this.#takeoverViewSupported;
+	}
 	constructor(
 		root: string,
 		binding: () => HostBinding | undefined,
@@ -68,7 +77,9 @@ export class WindowsAttachments {
 		this.#stopping = false;
 	}
 	#observe() {
+		this.#takeoverViewSupported = false;
 		const snapshot = state(this.#api.fence(this.#access, "state"));
+		this.#takeoverViewSupported = snapshot.takeoverView;
 		if (snapshot.activity !== this.#previousActivity) {
 			this.#previousActivity = snapshot.activity;
 			this.activity();

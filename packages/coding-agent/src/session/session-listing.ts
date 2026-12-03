@@ -4,8 +4,8 @@ import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
-import type { SessionListing } from "../modes/view-model/overlays/session-selector";
-import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { compareSessionRecency, type SessionListing } from "../modes/view-model/overlays/session-selector";
+import { getActiveProfile, getHistoryDbPath, getLocalSessionStores, getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -16,9 +16,10 @@ import { parseSessionOrigin, type SessionOrigin } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
+import { isUserWrittenPrompt } from "./messages";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { overlapsWindow, type TimeWindow } from "./time-window";
-import { fillIndexedSessionCwds } from "./transcript-index";
+import { fillIndexedSessionMetadata } from "./transcript-index";
 
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
@@ -50,6 +51,11 @@ export interface SessionInfo {
 	continuationOf?: string;
 	created: Date;
 	modified: Date;
+	/** Last meaningful conversation activity; null when bounded/indexed evidence is unavailable. */
+	activity?: Date | null;
+	/** Profile whose authorized store supplied this row. */
+	profile?: string;
+	metadataOnly?: boolean;
 	messageCount: number;
 	/** Persisted assistant turns; zero means the agent never replied (0-turn session). */
 	assistantTurns?: number;
@@ -377,23 +383,6 @@ function skillInvocationLine(line: string): string | undefined {
 	}
 }
 
-function extractFirstDisplayMessageFromPrefix(content: string): string | undefined {
-	let fallback: string | undefined;
-	let index = content.indexOf('"role"');
-
-	while (index !== -1) {
-		const role = extractStringProperty(content, "role", index);
-		const text = extractStringProperty(content, "content", index) ?? extractStringProperty(content, "text", index);
-		if (text) {
-			if (role === "user") return text;
-			if (!fallback && (role === "developer" || role === "assistant")) fallback = text;
-		}
-		index = content.indexOf('"role"', index + 6);
-	}
-
-	return fallback;
-}
-
 interface SessionListHeader {
 	type: "session";
 	id: string;
@@ -501,6 +490,8 @@ async function scanSessionFile(
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
+	metadataProfile?: string,
+	indexedTitles?: ReadonlyMap<string, string>,
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	try {
@@ -510,12 +501,14 @@ async function scanSessionFile(
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
-	// `withStatus` changes what a scan reads (tail window) and returns, so the
-	// two variants are cached under distinct keys.
-	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
+	// Keep metadata-only cross-profile rows separate from preview-bearing scans.
+	const metadataOnly = metadataProfile !== undefined;
+	const cacheKey = `${metadataOnly ? `p:${metadataProfile}` : withStatus ? "s" : "h"}\0${file}`;
 	const cached = validScanEntry(cache, cacheKey, stat);
 	if (cached) {
-		return cached.info ? { ...cached.info } : undefined;
+		return cached.info
+			? { ...cached.info, title: cached.info.title ?? indexedTitles?.get(cached.info.id) }
+			: undefined;
 	}
 	try {
 		const [content, suffix] = await storage.readTextSlices(
@@ -532,26 +525,22 @@ async function scanSessionFile(
 			cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
 			return undefined;
 		}
+		const knownTitle = header.title ?? indexedTitles?.get(header.id);
 
 		let parsedMessageCount = 0;
 		let assistantTurns = 0;
 		let firstMessage = "";
 		const allMessages: string[] = [];
-		let shortSummary: string | undefined;
 
-		for (let i = 1; i < entries.length; i++) {
+		for (let i = 1; !metadataOnly && i < entries.length; i++) {
 			const entry = entries[i] as {
 				type?: string;
 				message?: Message;
-				shortSummary?: string;
 				customType?: string;
 				attribution?: string;
 				details?: unknown;
 			};
 
-			if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
-				shortSummary = entry.shortSummary;
-			}
 			const invocation = firstMessage ? undefined : skillInvocation(entry);
 			if (invocation) {
 				firstMessage = invocation;
@@ -568,7 +557,7 @@ async function scanSessionFile(
 					if (messageText) {
 						allMessages.push(messageText);
 
-						if (!firstMessage && entry.message.role === "user") {
+						if (!firstMessage && entry.message.role === "user" && isUserWrittenPrompt(entry.message)) {
 							firstMessage = messageText;
 						}
 					}
@@ -576,13 +565,15 @@ async function scanSessionFile(
 			}
 		}
 
-		assistantTurns = Math.max(assistantTurns, countAssistantMarkers(content), countAssistantMarkers(suffix));
+		if (!metadataOnly) {
+			assistantTurns = Math.max(assistantTurns, countAssistantMarkers(content), countAssistantMarkers(suffix));
+		}
 		// Records between the bounded windows go unseen: a first prompt behind a
 		// large leading entry (memory recall, attachment) or a reply (after a
 		// `/skill:` invocation), and an assistant record that fits in neither
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
-		let needPrompt = !firstMessage;
-		let needTurn = assistantTurns === 0;
+		let needPrompt = !metadataOnly && !firstMessage && !knownTitle;
+		let needTurn = !metadataOnly && assistantTurns === 0 && !knownTitle;
 		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
 			const recover = (line: string): boolean => {
 				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
@@ -597,7 +588,7 @@ async function scanSessionFile(
 				if (message?.role === "assistant" && needTurn) {
 					assistantTurns = 1;
 					needTurn = false;
-				} else if (message?.role === "user" && needPrompt) {
+				} else if (message?.role === "user" && isUserWrittenPrompt(message) && needPrompt) {
 					// Cap at what a prompt read from the prefix could hold.
 					const prompt = textContent(message.content, " ");
 					// A substring can retain the whole backing string in the scan cache.
@@ -631,22 +622,24 @@ async function scanSessionFile(
 				}
 			}
 		}
-		firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
-		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(content));
+		const messageCount = metadataOnly ? 0 : Math.max(parsedMessageCount, countMessageMarkers(content));
 		const info: SessionInfo = {
 			path: file,
 			id: header.id,
 			cwd: header.cwd ?? "",
 			origin: header.origin,
-			title: header.title ?? shortSummary,
+			title: knownTitle,
 			parentSessionPath: header.parentSession,
 			continuationOf: header.continuationOf,
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
+			activity: conversationActivity(suffix || content),
+			profile: metadataProfile ?? getActiveProfile() ?? "default",
+			metadataOnly: metadataOnly || undefined,
 			messageCount,
-			assistantTurns,
+			assistantTurns: metadataOnly ? undefined : assistantTurns,
 			size,
-			firstMessage: firstMessage || "(no messages)",
+			firstMessage: metadataOnly ? "" : firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
 			status: withStatus ? deriveSessionStatus(suffix) : undefined,
 		};
@@ -908,19 +901,45 @@ export async function listIndexedSessions(sessionDir: string): Promise<SessionIn
 	return indexedSessions(await statNewestFirst(titled), titles).sort(compareNewestFirst);
 }
 
-/** {@link listSessionsForPicker} across every project directory under `sessionsRoot`. */
+/** Local-machine picker scope, including readable standard profiles; explicit roots stay root-scoped. */
 export async function listAllSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
-	sessionsRoot: string = getSessionsDir(),
+	sessionsRoot?: string,
+	trustedStores?: readonly { profile: string; sessionsRoot: string }[],
 ): Promise<PickerListing> {
-	let files: string[];
-	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
-	} catch {
-		return settledListing([]);
-	}
-	return pickerListing(files, storage, pinnedIds, true);
+	const currentRoot = getSessionsDir();
+	const stores =
+		trustedStores ??
+		(sessionsRoot ? [{ profile: getActiveProfile() ?? "default", sessionsRoot }] : await getLocalSessionStores());
+	const listings = await Promise.all(
+		stores.map(async store => {
+			let files: string[];
+			try {
+				files = await scanBucketFiles(store.sessionsRoot, "*.jsonl");
+			} catch (error) {
+				if (!isEnoent(error) && !isEnotdir(error) && !isEacces(error)) throw error;
+				return settledListing([]);
+			}
+			const metadataProfile = store.sessionsRoot !== (sessionsRoot ?? currentRoot) ? store.profile : undefined;
+			return pickerListing(
+				files,
+				storage,
+				pinnedIds,
+				true,
+				metadataProfile,
+				metadataProfile === undefined
+					? undefined
+					: listSessionTitles(getHistoryDbPath(path.dirname(store.sessionsRoot))),
+			);
+		}),
+	);
+	return {
+		sessions: listings.flatMap(listing => listing.sessions).sort(compareSessionRecency),
+		complete: Promise.all(listings.map(listing => listing.complete)).then(groups =>
+			groups.flat().sort(compareSessionRecency),
+		),
+	};
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
@@ -937,27 +956,37 @@ async function pickerListing(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	dedupeAliases = false,
+	metadataProfile?: string,
+	metadataTitles?: ReadonlyMap<string, string>,
 ): Promise<PickerListing> {
-	const useIndex = storage instanceof FileSessionStorage;
-	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
+	const useIndex = storage instanceof FileSessionStorage && metadataProfile === undefined;
+	const titles = useIndex ? listSessionTitles() : (metadataTitles ?? new Map<string, string>());
 	const cache = getSessionScanCache(storage);
 	const visible: SessionInfo[] = [];
 	const missing: StatedSessionFile[] = [];
 	for (const entry of await statNewestFirst(files, storage, dedupeAliases)) {
-		const cached = validScanEntry(cache, `s\0${entry.file}`, entry.stat);
+		const cached = validScanEntry(
+			cache,
+			`${metadataProfile === undefined ? "s" : `p:${metadataProfile}`}\0${entry.file}`,
+			entry.stat,
+		);
 		if (!cached) missing.push(entry);
-		else if (cached.info && visibleInPicker(cached.info, pinnedIds)) visible.push({ ...cached.info });
+		else if (cached.info) {
+			const row = { ...cached.info, title: cached.info.title ?? titles.get(cached.info.id) };
+			if (visibleInPicker(row, pinnedIds)) visible.push(row);
+		}
 	}
 
 	const finish = (): SessionInfo[] => {
-		visible.sort(compareNewestFirst);
+		if (useIndex) fillIndexedSessionMetadata(visible);
+		visible.sort(compareSessionRecency);
 		if (useIndex) indexScannedTitles(visible, titles);
 		return visible;
 	};
 	const scan = async (start: number, end: number): Promise<void> => {
 		const rows = await mapSessionFiles(
 			missing,
-			({ file, stat }) => scanSessionFile(file, storage, true, stat),
+			({ file, stat }) => scanSessionFile(file, storage, true, stat, metadataProfile, titles),
 			start,
 			end,
 		);
@@ -965,9 +994,9 @@ async function pickerListing(
 			if (row && visibleInPicker(row, pinnedIds)) visible.push(row);
 		}
 	};
-	let indexed = indexedSessions(missing, titles);
+	let indexed = useIndex ? indexedSessions(missing, titles) : [];
+	if (useIndex) fillIndexedSessionMetadata(indexed);
 	if (dedupeAliases) {
-		fillIndexedSessionCwds(indexed);
 		// All projects needs a real grouping key. For files the index hasn't reached,
 		// publish their rows as soon as their headers have been read instead of guessing
 		// where the hyphens in e.g. `--work-design-system--` used to be slashes.
@@ -983,7 +1012,7 @@ async function pickerListing(
 	}
 	if (start === missing.length) return settledListing(finish());
 	for (const row of visible) indexed.push(row);
-	return { sessions: indexed.sort(compareNewestFirst), complete: scan(start, missing.length).then(finish) };
+	return { sessions: indexed.sort(compareSessionRecency), complete: scan(start, missing.length).then(finish) };
 }
 
 /**
@@ -1010,6 +1039,8 @@ function indexedSessions(files: readonly StatedSessionFile[], titles: ReadonlyMa
 			title,
 			created: sessionCreatedFromSessionPath(file) ?? stat.mtime,
 			modified: stat.mtime,
+			activity: null,
+			profile: getActiveProfile() ?? "default",
 			messageCount: 0,
 			size: stat.size,
 			firstMessage: "",
@@ -1106,6 +1137,32 @@ export function movesConversation(entry: { type?: unknown; customType?: unknown;
 				? entry.message.customType
 				: undefined;
 	return customType !== EVAL_STATE_CONTEXT_TYPE;
+}
+
+/** Reuse the conversation-entry policy without an unbounded history scan or a filesystem-time fallback. */
+function conversationActivity(content: string): Date | null {
+	let latest = Number.NEGATIVE_INFINITY;
+	for (const entry of parseJsonlLenient<{
+		type?: unknown;
+		customType?: unknown;
+		message?: Message;
+		attribution?: unknown;
+		timestamp?: unknown;
+	}>(content)) {
+		if (!movesConversation(entry)) continue;
+		if (entry.type === "custom_message" && entry.attribution !== "user") continue;
+		if (entry.type === "message") {
+			const message = entry.message;
+			if (message?.role === "user") {
+				if (!isUserWrittenPrompt(message)) continue;
+			} else if (message?.role !== "assistant" && message?.role !== "toolResult") {
+				continue;
+			}
+		}
+		const time = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+		if (Number.isFinite(time)) latest = Math.max(latest, time);
+	}
+	return Number.isFinite(latest) ? new Date(latest) : null;
 }
 
 /** The newest conversation entry of a session file. */

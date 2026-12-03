@@ -115,7 +115,10 @@ const SINGLE_ASCII = /^[\x00-\x7f]$/;
 
 /** The name a session goes by: its title, else its first message on one line, else its id. */
 export function sessionLabel(session: SessionSelectorEntry): string {
-	return flattenLine(sanitizeText(session.title?.trim() || session.firstMessage)) || session.id;
+	const title = flattenLine(sanitizeText(session.title?.trim() ?? ""));
+	if (title) return title;
+	const prompt = session.firstMessage === "(no messages)" ? "" : flattenLine(sanitizeText(session.firstMessage));
+	return prompt ? truncateToWidth(prompt, TRUNCATE_LENGTHS.LINE) : session.id;
 }
 
 /** Query edits that delete backward: a session-delete key that is one of these edits a typed query. */
@@ -148,7 +151,10 @@ interface Passage {
 
 /** Where a session ran: its recorded cwd, else (a legacy transcript) the folder holding it. */
 function sessionFolder(session: SessionSelectorEntry): string {
-	return shortenPath(session.cwd || path.dirname(session.path));
+	let label = shortenPath(session.cwd || path.dirname(session.path));
+	if (session.profile) label += ` · profile: ${sanitizeText(session.profile)}`;
+	if (session.recoveryAction) label += ` · ${sanitizeText(session.recoveryAction)}`;
+	return label;
 }
 
 /** Separates a session's folder from its matching passage on the detail line. */
@@ -219,7 +225,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				return title === undefined ? session : { ...session, title };
 			});
 	const all = structural(() => withEdits(scope() === "all" ? (global() ?? []) : folderSessions()));
-	const showFolder = structural(() => scope() === "all" || props.showCwd === true);
+	const showFolder = structural(
+		() => scope() === "all" || props.showCwd === true || all().some(row => !!row.profile || !!row.recoveryAction),
+	);
 	const pinnedFirst = (list: SessionSelectorEntry[]): SessionSelectorEntry[] => {
 		if (!pins().size) return list;
 		const pinned = list.filter(session => pins().has(session.id));
@@ -616,6 +624,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const words = excerpts?.size ? wordQuery(q) : undefined;
 		const cache = new Map<string, Passage | null>();
 		return (row: SessionSelectorEntry, label?: string): Passage | undefined => {
+			if (row.metadataOnly) return undefined;
 			const cached = cache.get(row.path);
 			if (cached !== undefined) return cached ?? undefined;
 			const prompt = excerpts?.get(row.id);
@@ -700,8 +709,18 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				label,
 				...(detail ? { detail } : {}),
 				...(badges.length ? { badges } : {}),
-				facts: { when: pickerAge(session.modified.getTime(), at), size: formatBytes(session.size) },
-				title: `${session.cwd ? `${shortenPath(session.cwd)} · ` : ""}${pickerDate(session.modified.getTime())} · ${formatBytes(session.size)}`,
+				facts: {
+					when:
+						session.activity === null
+							? "Activity unknown"
+							: pickerAge((session.activity ?? session.modified).getTime(), at),
+					size: formatBytes(session.size),
+				},
+				title: `${sessionFolder(session)} · ${session.id} · ${
+					session.activity === null
+						? "Activity unknown"
+						: pickerDate((session.activity ?? session.modified).getTime())
+				} · ${formatBytes(session.size)}`,
 			};
 		});
 	});
@@ -734,17 +753,23 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			);
 		}
 		if (props.loadAllSessions)
-			out.push(pickerAction("scope", scope() === "all" ? "This folder" : "All projects", "tab"));
+			out.push(
+				pickerAction(
+					"scope",
+					scope() === "all" ? "This checkout" : "All projects / profiles (this machine)",
+					"tab",
+				),
+			);
 		out.push(pickerAction("close", "Close", interruptKbd(), { end: true }));
 		return out;
 	};
 	const folder = props.scopeLabel ?? props.projectName;
 	const placeholder = (): string =>
 		message()?.kind === "loading" || scope() === "all"
-			? "Search all sessions…"
+			? "Search name or UUID across this machine…"
 			: folder && !props.title
-				? `Search sessions in ${folder}…`
-				: "Search sessions…";
+				? `Search name or UUID in ${folder}…`
+				: "Search session name or UUID…";
 	const state = (): "ready" | "loading" | "error" =>
 		message()?.kind === "loading" ? "loading" : errorOpen() && message()?.kind === "error" ? "error" : "ready";
 	/** The key hints under the list, naming only what this picker can do. */
@@ -856,8 +881,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					<tabs
 						key="scope"
 						items={[
-							{ id: "folder", label: "Current folder" },
-							{ id: "all", label: "All projects" },
+							{ id: "folder", label: "Current checkout" },
+							{ id: "all", label: "All projects / profiles (this machine)" },
 						]}
 						active={scope}
 					/>

@@ -46,7 +46,7 @@ There are two different listing pipelines:
    - Status is `complete`, `interrupted`, `aborted`, `error`, `pending`, or `unknown`.
    - The underlying scans sort by `modified` descending; manager APIs put pinned sessions first. Stat-keyed scan results are cached; large listings use bounded parallel workers.
 
-Picker callers use `listForPicker(...)` / `listAllForPicker()`, which also drop untitled empty stubs unless pinned. Titles or discoverable first prompts preserve zero-turn sessions; tail lifecycle status prevents an answered session from being mistaken for an empty stub. Explicit ID resolution keeps the unfiltered scan.
+Picker callers use `listForPicker(...)` / `listAllForPicker()`, which also drop untitled empty stubs unless pinned. The first scope is the exact checkout/worktree. The machine-wide scope lazily discovers readable standard profile stores using the existing directory resolver (including active custom roots and XDG layouts), without activating profiles or reading credentials. Other profiles expose explicit native titles, canonical session paths, UUIDs, checkout and bounded activity evidence only: no prompt previews, compaction-derived names or prompt-history enrichment. Selecting a file does not change the active runtime profile; launch with `--profile <name>` to use that profile's settings and credentials. Explicit-ID/noninteractive resolution is unchanged.
 
 Normal per-directory scans repair the newest orphaned `.bak` created by the EPERM atomic-rewrite fallback when its primary JSONL is absent. `listSessionsReadOnly` is the non-mutating variant.
 
@@ -60,9 +60,9 @@ For recent summaries (`RecentSessionInfo`):
 
 For `SessionInfo` list entries:
 
-- `title` is the fixed title-slot value when present, otherwise `header.title`, otherwise the last compaction `shortSummary` seen in the prefix
-- `firstMessage` is first user message text discoverable from the prefix or `"(no messages)"`
-- the picker also shows modified time, file size, a `current` marker on the live session, lifecycle status (except `unknown`), fork marker, and cwd in all-projects scope
+- `title` prefers the fixed title slot or header name, then an existing native title-index name in picker listings. Compaction summaries are changing task context, not session names. Other profiles' existing native title indexes are opened read-only, without creating or migrating a database.
+- `firstMessage` is the first owner-written, nonsynthetic user prompt or user-invoked skill discoverable in the existing scan; missing evidence stays unnamed. The picker uses a sanitized short deterministic fallback without persisting or generating a name.
+- Picker rows show last known conversation activity (bounded transcript windows plus existing transcript-index metadata), never heartbeat/mtime as a substitute. Missing activity reads **Activity unknown**. Pinned rows remain first. Checkout and profile disambiguate histories; the UUID is available in row details.
 
 ## `--continue` resolution and terminal breadcrumb preference
 
@@ -110,8 +110,8 @@ No match, and no unlisted replaced file with a continuation, throws `Session "..
 
 Handled after initial session-manager construction:
 
-1. list current-folder sessions with `SessionManager.listForPicker(cwd, parsed.sessionDir)`
-2. if empty, probe `SessionManager.listAllForPicker()` only to distinguish globally empty state and preload the Tab scope; the picker itself never auto-switches into all-projects scope
+1. list exact-checkout sessions with `SessionManager.listForPicker(cwd, parsed.sessionDir, undefined, "directory")`
+2. if empty, probe `SessionManager.listAllForPicker()` only to distinguish globally empty state and preload the Tab scope; the picker itself never auto-switches into the machine-wide scope
 3. if both lists are empty, print `No sessions found` and exit
 4. open the fullscreen TUI picker (`selectSession`)
 5. if canceled, print `No session selected` and exit
@@ -130,8 +130,8 @@ Uses `SessionManager.continueRecent(...)` directly (breadcrumb-first behavior ab
 - selection -> resolves selected `SessionInfo`
 - cancel (Esc) -> resolves `null`
 - hard exit (Ctrl+C path) -> stops TUI and exits
-- Tab toggles current-folder / all-projects scope; the all-projects list is loaded lazily or supplied preloaded
-- search combines session metadata/prefix text with prompt-history matches from `history.db` after a short debounce
+- Tab toggles exact checkout / all projects and readable profiles on this machine; the broader list is loaded lazily or supplied preloaded
+- both scopes search name and full/partial UUID; active-profile prompt-history matching remains debounced, and cross-profile metadata rows never display its excerpts
 - mouse wheel changes selection and left click selects in the fullscreen picker
 - `app.session.delete` (Backspace or Delete by default) opens confirmation and deletes the JSONL plus session artifacts; a bound key that also deletes backward edits a typed search first
 

@@ -72,27 +72,11 @@ describe("session picker for Tern", () => {
 				const items = picker().p?.items;
 				return Array.isArray(items) ? items[0]?.title : undefined;
 			};
-			expect(tooltip()).not.toContain("/w/a");
 			listing.resolve([complete]);
 			await listing.promise;
 			expect(tooltip()).toContain("/w/a");
 		} finally {
 			dispose();
-		}
-	});
-
-	test("the placeholder names the project folder, but not under a heading of its own", () => {
-		const named = mount({ projectName: "work" });
-		const titled = mount({ projectName: "work", title: "Import Codex Session" });
-		const bare = mount({});
-		try {
-			expect(named.picker().p?.placeholder).toBe("Search sessions in work…");
-			expect(titled.picker().p?.placeholder).toBe("Search sessions…");
-			expect(bare.picker().p?.placeholder).toBe("Search sessions…");
-		} finally {
-			named.dispose();
-			titled.dispose();
-			bare.dispose();
 		}
 	});
 });

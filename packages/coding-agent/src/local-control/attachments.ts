@@ -19,6 +19,7 @@ interface ViewReceipt {
 
 /** Synchronous tmux mutations share the owning SDK's transition and stop fence. */
 export class NativeAttachments {
+	readonly takeoverViewSupported = true;
 	readonly #socket: string;
 	readonly #token = randomBytes(32).toString("hex");
 	readonly #server: { stop(closeActiveConnections?: boolean): void };
@@ -81,11 +82,16 @@ export class NativeAttachments {
 						this.#reservations.set(value.requestId, performance.now() + 10000);
 						return Response.json({ reserved: true, binding: live });
 					}
+					const hasOriginalRequest = Object.hasOwn(value, "originalRequestId");
 					if (
-						Object.keys(value).sort().join(",") !== "binding,requestId,takeover,tty" ||
+						Object.keys(value).sort().join(",") !==
+							(hasOriginalRequest
+								? "binding,originalRequestId,requestId,takeover,tty"
+								: "binding,requestId,takeover,tty") ||
 						typeof value.tty !== "string" ||
 						!/^\/dev\/pts\/\d+$/.test(value.tty) ||
-						typeof value.takeover !== "boolean"
+						typeof value.takeover !== "boolean" ||
+						(hasOriginalRequest && (value.takeover !== true || typeof value.originalRequestId !== "string"))
 					)
 						throw new Error("Invalid attachment");
 					const clients = this.#clients();
@@ -98,6 +104,16 @@ export class NativeAttachments {
 						throw new Error("Terminal lacks a private admission screen");
 					if (admitted && candidate.session !== "omp") throw new Error("Admitted terminal changed session");
 					if (!admitted && this.#admitted.size >= 128) throw new Error("Attachment views full");
+					if (hasOriginalRequest) {
+						const receipt = this.#receipts.get(value.tty);
+						if (
+							!admitted ||
+							!receipt ||
+							receipt.requestId !== value.originalRequestId ||
+							receipt.clientIdentity !== candidate.identity
+						)
+							throw new Error("Original terminal view changed");
+					}
 					this.activity();
 					if (!admitted) {
 						this.#tmux(["switch-client", "-c", value.tty, "-t", "omp"]);

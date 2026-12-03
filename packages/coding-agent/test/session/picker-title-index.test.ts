@@ -43,14 +43,14 @@ describe("resume picker title index", () => {
 		await syncTranscriptIndex();
 		// Only the indexed header can supply the original cwd at first paint.
 		fs.truncateSync(titled, 0);
-		const listing = await SessionManager.listAllForPicker();
+		const listing = await SessionManager.listAllForPicker(undefined, path.join(dirs.dir, "sessions"));
 		expect(listing.sessions.find(row => row.path === titled)?.cwd).toBe(cwd);
 		expect(await listing.complete).toEqual([]);
 	});
 
 	it("reads a real project header for the first All projects rows when no transcript index exists", async () => {
 		const titled = await createSession("Draft guidelines");
-		const listing = await SessionManager.listAllForPicker();
+		const listing = await SessionManager.listAllForPicker(undefined, path.join(dirs.dir, "sessions"));
 		expect(listing.sessions.find(row => row.path === titled)).toMatchObject({
 			cwd: dirs.cwd,
 			size: fs.statSync(titled).size,

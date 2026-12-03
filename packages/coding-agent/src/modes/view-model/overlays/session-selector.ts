@@ -10,6 +10,14 @@ export interface SessionSelectorEntry {
 	cwd: string;
 	title?: string;
 	modified: Date;
+	/** Meaningful conversation activity; null means unavailable, undefined preserves foreign-source dates. */
+	activity?: Date | null;
+	/** Authorized local profile label supplied by the listing owner. */
+	profile?: string;
+	/** Cross-profile metadata may be listed without permission to display request text. */
+	metadataOnly?: boolean;
+	/** Fresh action evidence supplied by the owning host, never inferred from saved files. */
+	recoveryAction?: "Attach" | "Resume" | "Unavailable";
 	created?: Date;
 	size: number;
 	firstMessage: string;
@@ -38,6 +46,7 @@ function sessionSearchText(session: SessionSelectorEntry): string {
 		session.id,
 		session.title ?? "",
 		session.cwd ?? "",
+		session.profile ?? "",
 		session.allMessagesText.startsWith(session.firstMessage) ? "" : session.firstMessage,
 		session.allMessagesText,
 		session.path,
@@ -91,8 +100,16 @@ function tokenizeSessionQuery(query: string): string[] {
 	return trimmed ? trimmed.split(/\s+/) : [];
 }
 
-function compareSessionRecency(a: SessionSelectorEntry, b: SessionSelectorEntry): number {
-	return b.modified.getTime() - a.modified.getTime();
+function sessionActivityTime(session: SessionSelectorEntry): number {
+	const date = session.activity === undefined ? session.modified : session.activity;
+	const value = date?.getTime();
+	return value !== undefined && Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
+}
+
+export function compareSessionRecency(a: SessionSelectorEntry, b: SessionSelectorEntry): number {
+	const left = sessionActivityTime(a);
+	const right = sessionActivityTime(b);
+	return left === right ? 0 : right - left;
 }
 
 const MIN_PURE_FUZZY_TOKEN_SCORE = -20;

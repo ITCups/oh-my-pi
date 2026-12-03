@@ -364,6 +364,7 @@ Slash commands shift how a whole session runs:
 
 - `/vibe` — enter [Vibe mode](docs/vibe-mode.md): act as a director driving persistent `fast`/`good` worker sessions with a `read`-only toolset.
 - `/fresh` — reset the provider stream state (stale prompt cache, wedged stream) without changing the local transcript. See [Session operations](docs/session-operations-export-share-fork-resume.md#fresh).
+- `/resume` or `omp -r` — find saved sessions in this exact checkout; press **Tab** for all projects and readable profiles on this machine. Search by name or full/partial UUID. Rows show checkout, profile and last known conversation activity; unavailable activity is shown as unknown. Other profiles expose native names and identity, not request previews. Selecting history uses the active runtime profile; use `omp --profile <name> -r <id>` when that profile's settings and credentials are required.
 
 ## Sixty-plus providers, a thousand models, _one /model away_.
 

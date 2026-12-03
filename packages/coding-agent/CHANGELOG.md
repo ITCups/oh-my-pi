@@ -25,10 +25,13 @@
 
 ### Changed
 
+- Start `omp -r` and `/resume` in the exact checkout; Tab searches names and UUIDs across local projects and readable profiles, with checkout/profile labels and meaningful activity instead of file-write times.
 - Document task-worktree development, verified integration into main and safe cleanup in template-aligned project guidance.
 
 ### Fixed
 
+- Preserve native indexed session names during picker enrichment; unnamed histories use owner-written request evidence rather than changing compaction summaries, and other profiles expose names without request previews.
+- Fence explicit terminal takeover to the original live view receipt so stale or replaced views cannot acquire input; advertise support separately from ordinary attachment.
 - Keep in-memory subagents' Bash and eval state isolated when they share a working directory or explicit reuse label, while preserving reuse within the same native session.
 - Keep eval kernels, delayed eval shell calls and background service launches bound to the session that started them, including session switches during asynchronous preparation and user Python without a tool bridge.
 - Bound stop-hook blocks and todo reminders across hidden turns; let infrastructure pauses and owner Stop yield without completing unfinished todos, rearm only on admitted owner input, and acknowledge completion settlement only after every stop guard permits it.

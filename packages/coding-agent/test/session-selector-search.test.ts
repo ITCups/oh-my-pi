@@ -182,6 +182,64 @@ describe("session picker search", () => {
 		expect(harness.filtered()).toEqual(before);
 	});
 
+	it("ranks matching names and UUIDs by meaningful activity, leaving unknown activity last", () => {
+		const sessions = [
+			makeSession("01a23aaa-heartbeat", { title: "Recovery", modified: new Date(900), activity: new Date(1) }),
+			makeSession("01a23bbb-work", { title: "Recovery", modified: new Date(2), activity: new Date(8) }),
+			makeSession("01a23ccc-unknown", { title: "Recovery", modified: new Date(1000), activity: null }),
+		];
+		expect(ids(rankSessionSearchMatches(sessions, "Recovery"))).toEqual([
+			"01a23bbb-work",
+			"01a23aaa-heartbeat",
+			"01a23ccc-unknown",
+		]);
+		expect(ids(rankSessionSearchMatches(sessions, "01a23"))).toEqual([
+			"01a23bbb-work",
+			"01a23aaa-heartbeat",
+			"01a23ccc-unknown",
+		]);
+		expect(ids(rankSessionSearchMatches(sessions, "01a23bbb-work"))).toEqual(["01a23bbb-work"]);
+	});
+
+	it("keeps UUID search across a scope switch and does not display cross-profile prompt excerpts", async () => {
+		const local = makeSession("01a23-local", { title: "Local work" });
+		const other = makeSession("01a23-other", {
+			title: "Other work",
+			profile: "private",
+			metadataOnly: true,
+			activity: null,
+			cwd: "/other/worktree",
+		});
+		const selector = mountLayer(() =>
+			SessionSelector({
+				sessions: [local],
+				loadAllSessions: async () => ({ sessions: [local, other] }),
+				historyMatcher: () => new Map([[other.id, "secret text 01a23"]]),
+				onSelect: () => {},
+				onCancel: () => {},
+			}),
+		);
+		open.push(selector);
+		for (const ch of "01a23") selector.handleInput(ch);
+		selector.handleInput("\t");
+		await Promise.resolve();
+		await Promise.resolve();
+		vi.runAllTimers();
+		const layer = selector.term.surface.layer()[0]!;
+		const picker = firstOfKind(layer, "picker")!;
+		const props = picker.props() as {
+			query: string;
+			order: string[];
+			items: { id: string; detail?: unknown; facts?: { when: string } }[];
+		};
+		expect(props.query).toBe("01a23");
+		expect(props.order).toContain(other.path);
+		const row = props.items.find(item => item.id === other.path)!;
+		expect(JSON.stringify(row.detail)).not.toContain("secret text");
+		expect(JSON.stringify(row.detail)).toContain("private");
+		expect(row.facts?.when).toBe("Activity unknown");
+	});
+
 	it("closing the picker cancels the pending history merge", () => {
 		const harness = makeHarness(makeCorpus(), { "s-105": "later zzmarker prompt" });
 		harness.type("zzmarkr");

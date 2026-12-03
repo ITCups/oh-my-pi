@@ -198,7 +198,6 @@ import {
 	cfgPrewalkInto,
 	cfgSessionMaxCost,
 	cfgSessionWarnCost,
-	cfgSessionWorktreeScope,
 } from "./session/settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModelRoles } from "./config/model-settings";
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
@@ -2042,7 +2041,7 @@ export async function runRootCommand(
 				cwd,
 				parsedArgs.sessionDir,
 				undefined,
-				cfgSessionWorktreeScope.get(settingsInstance),
+				"directory",
 			);
 			let preloadedAllSessions: PickerListing | undefined;
 			if (folder.sessions.length === 0) {

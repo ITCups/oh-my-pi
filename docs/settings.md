@@ -455,12 +455,16 @@ Edits apply to a running session at once: stored credentials come back on the ne
 
 ## Resume picker scope
 
-By default, `omp --resume` and `/resume` include sessions from other worktrees of
-this repository in the current-folder list. To keep long-lived workspaces
-separate, run `omp config set session.worktreeScope directory` (or choose
-**Resume Worktree Scope** in `/settings`). Set it to `repo` to restore the default.
-The all-projects tab still shows sessions across every directory, including
-sessions in deleted worktrees; this setting only narrows the current-folder list.
+`omp --resume` and `/resume` start with the exact current checkout/worktree.
+Press **Tab** for **All projects / profiles (this machine)**, including histories
+in other worktrees and readable standard local profiles. The former
+`session.worktreeScope` setting no longer controls the picker.
+
+Search accepts native session names and full or partial UUIDs in either scope.
+Pinned sessions remain first; other rows use last known conversation activity,
+not heartbeat or filesystem write time. Unknown activity is labeled explicitly.
+Cross-profile discovery does not activate that profile or expose request previews.
+To use another profile's settings and credentials, launch `omp --profile <name> -r <id>`.
 
 ## Child repository discovery
 

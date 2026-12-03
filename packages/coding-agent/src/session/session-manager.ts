@@ -5206,15 +5206,14 @@ export class SessionManager {
 	 * untitled empties dropped. Titled empties stay — a title is user intent worth resuming.
 	 * Arrives in two passes: cached, title-indexed, or freshly scanned recent
 	 * rows first, the full listing in `complete` (see {@link listSessionsForPicker}).
-	 * By default includes the same folder in the repository's Git and ovnfs worktrees,
-	 * so a session `/wt` moved stays reachable from the checkout it left.
-	 * The directory scope limits the picker to its own session bucket.
+	 * Starts with this exact directory. Explicit repository scope remains available
+	 * to SDK callers; the terminal picker exposes other worktrees in its machine-wide scope.
 	 */
 	static async listForPicker(
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		worktreeScope: "directory" | "repo" = "repo",
+		worktreeScope: "directory" | "repo" = "directory",
 		settings?: Settings,
 	): Promise<PickerListing> {
 		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
@@ -5226,8 +5225,12 @@ export class SessionManager {
 	}
 
 	/** Picker-facing cross-project listing, same rules and passes as {@link listForPicker}. */
-	static async listAllForPicker(storage: SessionStorage = new FileSessionStorage()): Promise<PickerListing> {
-		return listAllSessionsForPicker(storage, await loadPinnedSessionIds());
+	static async listAllForPicker(
+		storage: SessionStorage = new FileSessionStorage(),
+		sessionsRoot?: string,
+		trustedStores?: readonly { profile: string; sessionsRoot: string }[],
+	): Promise<PickerListing> {
+		return listAllSessionsForPicker(storage, await loadPinnedSessionIds(), sessionsRoot, trustedStores);
 	}
 }
 
