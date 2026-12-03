@@ -212,7 +212,8 @@ export async function executeInVmContext(options: {
 	touchLog?: RunTouchLog;
 	runState: VmRunState;
 }): Promise<{ value: unknown }> {
-	const nativeSessionId = "nativeSessionId" in options ? options.nativeSessionId : options.session.getSessionId?.();
+	const nativeSessionId =
+		("nativeSessionId" in options ? options.nativeSessionId : options.session.getSessionId?.()) ?? undefined;
 	const sessionKey = scopeEvalSessionKey(options.sessionKey, nativeSessionId);
 	const resetting = settleSessionReset(
 		resettingSessions,
@@ -269,7 +270,7 @@ export async function invokeJsTool(
 		runId,
 		runState: { signal: options.signal, parentToolCallId: options.parentToolCallId },
 		toolSession: options.session,
-		nativeSessionId: options.session.getSessionId?.(),
+		nativeSessionId: options.session.getSessionId?.() ?? undefined,
 		resolve,
 		reject,
 		toolCalls: new Map(),

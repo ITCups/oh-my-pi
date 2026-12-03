@@ -66,7 +66,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
 	const { session, signal } = options;
-	const sessionId = "nativeSessionId" in options ? options.nativeSessionId : session.getSessionId?.();
+	const sessionId = ("nativeSessionId" in options ? options.nativeSessionId : session.getSessionId?.()) ?? undefined;
 	const chunks: string[] = [];
 	let length = 0;
 	let truncated = false;

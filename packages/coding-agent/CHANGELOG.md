@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- Restore source type checks for eval sessions without a native session ID.
 - Preserve native indexed session names during picker enrichment; unnamed histories use owner-written request evidence rather than changing compaction summaries, and other profiles expose names without request previews.
 - Fence explicit terminal takeover to the original live view receipt so stale or replaced views cannot acquire input; advertise support separately from ordinary attachment.
 - Keep in-memory subagents' Bash and eval state isolated when they share a working directory or explicit reuse label, while preserving reuse within the same native session.

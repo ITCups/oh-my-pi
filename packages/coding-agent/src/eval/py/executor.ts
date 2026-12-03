@@ -497,7 +497,7 @@ async function invokePythonToolRequest(
 	options: PythonToolInvokeOptions,
 ): Promise<PythonToolRequestOutcome> {
 	const cwd = normalizeKernelSessionCwd(options.cwd);
-	const nativeSessionId = options.toolSession.getSessionId?.();
+	const nativeSessionId = options.toolSession.getSessionId?.() ?? undefined;
 	const kernel = sessionRegistry.peekLiveKernel(cwd, {
 		cwd,
 		sessionId: options.sessionId,
@@ -588,7 +588,8 @@ export async function executePythonWithKernel(
 
 export async function executePython(code: string, options?: PythonExecutorOptions): Promise<PythonResult> {
 	const nativeSessionId =
-		options && "nativeSessionId" in options ? options.nativeSessionId : options?.toolSession?.getSessionId?.();
+		(options && "nativeSessionId" in options ? options.nativeSessionId : options?.toolSession?.getSessionId?.()) ??
+		undefined;
 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
 	const deadlineMs = getExecutionDeadlineMs(options);
 	// What the cell's Python writes is recorded as the agent's edits.
