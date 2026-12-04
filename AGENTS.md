@@ -1,5 +1,9 @@
 # Development Rules
 
+## ITCups Fork: Project Hub Release Publishing
+
+- After building verified fork binaries on `itcups/18.19.0`, publish them to Project Hub's Release Store via `python3 scripts/publish_hub_release.py --artifact <build-path>` (enforces Git upstream sync, monotonic `X.Y.Z` version guards, and `--git-commit` provenance; use `--dry-run` to stage locally). Never bypass monotonic version conflict (`HTTP 409`) guards.
+
 ## Default Context
 
 This repo contains multiple packages, but **`packages/coding-agent/`** is the primary focus. Unless otherwise specified, assume work refers to this package.
