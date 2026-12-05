@@ -6,6 +6,9 @@
 > develop native patches in installed packages, temporary runtime copies or AI-Agents.
 > Completion/reminder recovery preserves unfinished work; see the
 > [bounded stop guards and managed refresh procedure](docs/itcups-maintenance.md#completion-and-reminder-recovery).
+> Publish built fork artifacts to Project Hub's Release Store via
+> `python3 scripts/publish_hub_release.py --artifact <build-path>` (enforces Git upstream sync
+> and monotonic version guards; pass `--dry-run` to stage locally).
 
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
