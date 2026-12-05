@@ -901,6 +901,39 @@ export async function listIndexedSessions(sessionDir: string): Promise<SessionIn
 	return indexedSessions(await statNewestFirst(titled), titles).sort(compareNewestFirst);
 }
 
+function dedupeSessionStores(
+	stores: readonly { profile: string; sessionsRoot: string }[],
+	preferredRoot: string,
+): { profile: string; sessionsRoot: string }[] {
+	const canonicalPreferred = path.resolve(preferredRoot);
+	const byRoot = new Map<string, { profile: string; sessionsRoot: string }>();
+	for (const store of stores) {
+		const canonicalRoot = path.resolve(store.sessionsRoot);
+		if (!byRoot.has(canonicalRoot)) {
+			byRoot.set(canonicalRoot, { profile: store.profile, sessionsRoot: canonicalRoot });
+		}
+	}
+	const unique = [...byRoot.values()];
+	const preferredIndex = unique.findIndex(store => store.sessionsRoot === canonicalPreferred);
+	if (preferredIndex > 0) {
+		const [preferred] = unique.splice(preferredIndex, 1);
+		unique.unshift(preferred);
+	}
+	return unique;
+}
+
+function dedupeSessionsByPath(sessions: readonly SessionInfo[]): SessionInfo[] {
+	const byPath = new Map<string, SessionInfo>();
+	for (const session of sessions) {
+		const canonicalPath = path.resolve(session.path);
+		const existing = byPath.get(canonicalPath);
+		if (!existing || session.modified.getTime() > existing.modified.getTime()) {
+			byPath.set(canonicalPath, session);
+		}
+	}
+	return [...byPath.values()];
+}
+
 /** Local-machine picker scope, including readable standard profiles; explicit roots stay root-scoped. */
 export async function listAllSessionsForPicker(
 	storage: SessionStorage,
@@ -908,10 +941,12 @@ export async function listAllSessionsForPicker(
 	sessionsRoot?: string,
 	trustedStores?: readonly { profile: string; sessionsRoot: string }[],
 ): Promise<PickerListing> {
-	const currentRoot = getSessionsDir();
-	const stores =
+	const currentRoot = path.resolve(getSessionsDir());
+	const activeRoot = path.resolve(sessionsRoot ?? currentRoot);
+	const rawStores =
 		trustedStores ??
 		(sessionsRoot ? [{ profile: getActiveProfile() ?? "default", sessionsRoot }] : await getLocalSessionStores());
+	const stores = dedupeSessionStores(rawStores, activeRoot);
 	const listings = await Promise.all(
 		stores.map(async store => {
 			let files: string[];
@@ -921,7 +956,7 @@ export async function listAllSessionsForPicker(
 				if (!isEnoent(error) && !isEnotdir(error) && !isEacces(error)) throw error;
 				return settledListing([]);
 			}
-			const metadataProfile = store.sessionsRoot !== (sessionsRoot ?? currentRoot) ? store.profile : undefined;
+			const metadataProfile = store.sessionsRoot !== activeRoot ? store.profile : undefined;
 			return pickerListing(
 				files,
 				storage,
@@ -935,9 +970,9 @@ export async function listAllSessionsForPicker(
 		}),
 	);
 	return {
-		sessions: listings.flatMap(listing => listing.sessions).sort(compareSessionRecency),
+		sessions: dedupeSessionsByPath(listings.flatMap(listing => listing.sessions)).sort(compareSessionRecency),
 		complete: Promise.all(listings.map(listing => listing.complete)).then(groups =>
-			groups.flat().sort(compareSessionRecency),
+			dedupeSessionsByPath(groups.flat()).sort(compareSessionRecency),
 		),
 	};
 }

@@ -1,7 +1,8 @@
+import * as fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { HostBinding } from "./dialogs";
-import { privatePath, windowsNative } from "./platform-security";
+import { brokerNative, privatePath } from "./platform-security";
 
 type View = { requestId: string; binding: HostBinding; clientIdentity: string; writable: boolean };
 const record = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
@@ -49,9 +50,23 @@ function state(value: unknown): { attendance: number; activity: number; views: V
 	};
 }
 
-/** Same synchronous SDK fence as Linux: failed IPC forbids identity mutation. */
-export class WindowsAttachments {
-	readonly #api = windowsNative();
+function resolveNativeAccessPath(root: string): string {
+	const direct = path.join(root, "native-access.json");
+	const nested = path.join(root, "broker", "native-access.json");
+	const envAccess = process.env.TERMINAL_NATIVE_ACCESS;
+	if (envAccess && path.isAbsolute(envAccess)) {
+		const resolved = path.resolve(envAccess);
+		if (resolved === path.resolve(direct) || resolved === path.resolve(nested)) return resolved;
+		throw new Error("TERMINAL_NATIVE_ACCESS does not match host state directory");
+	}
+	if (process.platform === "win32") return direct;
+	if (fs.existsSync(nested)) return nested;
+	return direct;
+}
+
+/** Synchronous terminal-broker attachment fence shared by Linux and Windows hosts. */
+export class BrokerAttachments {
+	readonly #api = brokerNative();
 	readonly #access: string;
 	readonly #holds: string[] = [];
 	#previousActivity = -1;
@@ -66,7 +81,8 @@ export class WindowsAttachments {
 		private readonly activity: () => void,
 	) {
 		privatePath(root, "directory");
-		this.#access = path.join(root, "native-access.json");
+		this.#access = resolveNativeAccessPath(root);
+		privatePath(path.dirname(this.#access), "directory");
 		privatePath(this.#access, "file");
 		const live = binding();
 		if (!live) throw new Error("Native session not ready for binding");
@@ -124,3 +140,5 @@ export class WindowsAttachments {
 		this.invalidate();
 	}
 }
+
+export class WindowsAttachments extends BrokerAttachments {}
