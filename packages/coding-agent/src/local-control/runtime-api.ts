@@ -4,7 +4,7 @@ import { NativeAttachments } from "./attachments";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { NativeIdleController, nativeIdleInterval } from "./idle-controller";
-import { WindowsAttachments } from "./windows-attachments";
+import { BrokerAttachments, WindowsAttachments } from "./windows-attachments";
 import { privatePath, windowsNative } from "./platform-security";
 
 /** Local host API v1. One owning interactive session per process, no transport globals. */
@@ -13,7 +13,7 @@ let current: NativeDialogBroker | undefined;
 let hostSession: NativePromptSession | undefined;
 let stopHost: (() => Promise<void>) | undefined;
 let stopRequested = false;
-let attachments: NativeAttachments | WindowsAttachments | undefined;
+let attachments: NativeAttachments | BrokerAttachments | undefined;
 let transitionDepth = 0;
 const idle = new NativeIdleController({ now: idleNow, every: nativeIdleInterval });
 let activityUnsubscribe: (() => void) | undefined;
@@ -138,7 +138,7 @@ export function requestNativeIdleStop(binding: HostBinding, epoch: number): bool
 	)
 		return false;
 	return idle.admit(epoch, () => {
-		if (attachments instanceof WindowsAttachments) {
+		if (attachments instanceof BrokerAttachments) {
 			if (!attachments.stopIfIdle(binding)) return false;
 			stopRequested = true;
 			current!.cancelPending();
@@ -273,7 +273,7 @@ export function requestNativeStop(binding: HostBinding): void {
 		hostSession.sessionManager.getSessionId() !== binding.sessionId
 	)
 		throw new Error("Stale or unsupported native stop");
-	if (attachments instanceof WindowsAttachments) attachments.stop(binding);
+	if (attachments instanceof BrokerAttachments) attachments.stop(binding);
 	stopRequested = true;
 	current.cancelPending();
 }
@@ -292,6 +292,22 @@ export async function stopNativeHost(binding: HostBinding): Promise<void> {
 		throw new Error("Stale or unsupported native stop");
 	current.close();
 	await stopHost();
+}
+
+function isBrokerHost(root: string): boolean {
+	if (process.platform === "win32") return true;
+	if (process.env.TERMINAL_NATIVE_ACCESS) return true;
+	if (fs.existsSync(path.join(root, "broker", "native-access.json"))) return true;
+	const hostMetaPath = path.join(root, "host.json");
+	if (fs.existsSync(hostMetaPath)) {
+		try {
+			const metadata = JSON.parse(fs.readFileSync(hostMetaPath, "utf8")) as Record<string, unknown>;
+			if (typeof metadata.brokerAccess === "string" || typeof metadata.brokerReceipt === "string") return true;
+		} catch {
+			// Fall through to legacy NativeAttachments metadata validation.
+		}
+	}
+	return false;
 }
 
 export function installNativeDialogs(binding: HostBinding): NativeDialogBroker {
@@ -315,9 +331,11 @@ export function installNativeDialogs(binding: HostBinding): NativeDialogBroker {
 		attachments =
 			process.platform === "win32"
 				? new WindowsAttachments(root, () => current?.binding, recordNativeActivity)
-				: new NativeAttachments(root, live, recordNativeActivity);
+				: isBrokerHost(root)
+					? new BrokerAttachments(root, () => current?.binding, recordNativeActivity)
+					: new NativeAttachments(root, live, recordNativeActivity);
 		for (let i = 0; i < transitionDepth; i++) attachments.suspend();
-	} else if (attachments instanceof WindowsAttachments) {
+	} else if (attachments instanceof BrokerAttachments) {
 		attachments.bind(binding);
 	}
 	return current;

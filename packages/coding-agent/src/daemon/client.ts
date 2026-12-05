@@ -193,6 +193,34 @@ function spawnDaemon(): void {
 		spawnBreakaway({ application, args, env, cwd });
 		return;
 	}
+	if (process.platform === "linux") {
+		const systemdRun = Bun.which("systemd-run");
+		const systemctl = Bun.which("systemctl");
+		if (systemdRun && systemctl) {
+			const check = Bun.spawnSync([systemctl, "--user", "show-environment"], {
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "ignore",
+				timeout: 3_000,
+			});
+			if (check.exitCode === 0) {
+				const unit = `omp-daemon-${crypto.randomUUID().slice(0, 12)}.scope`;
+				const scoped = Bun.spawn(
+					[systemdRun, "--user", "--scope", "--collect", "--quiet", `--unit=${unit}`, "--", ...spawn.cmd],
+					{
+						cwd,
+						env,
+						stdin: "ignore",
+						stdout: "ignore",
+						stderr: "ignore",
+						detached: true,
+					},
+				);
+				scoped.unref();
+				return;
+			}
+		}
+	}
 	const child = Bun.spawn(spawn.cmd, {
 		cwd,
 		env,

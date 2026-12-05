@@ -2,14 +2,26 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 
-export function windowsNative() {
+export interface BrokerNativeApi {
+	native(action: string, ...args: string[]): unknown;
+	fence(file: string, action: string, fields?: object): unknown;
+}
+
+export function brokerNative(): BrokerNativeApi {
+	const api =
+		process.platform === "win32"
+			? process.env.ATLAS_WINDOWS_BROKER_API || process.env.ATLAS_BROKER_API
+			: process.env.ATLAS_BROKER_API;
+	if (!api || !path.isAbsolute(api))
+		throw new Error("Explicit terminal broker API required");
+	return createRequire(import.meta.url)(api) as BrokerNativeApi;
+}
+
+export function windowsNative(): BrokerNativeApi {
 	const api = process.env.ATLAS_WINDOWS_BROKER_API;
 	if (process.platform !== "win32" || !api || !path.isAbsolute(api))
 		throw new Error("Explicit Windows broker API required");
-	return createRequire(import.meta.url)(api) as {
-		native(action: string, ...args: string[]): unknown;
-		fence(file: string, action: string, fields?: object): unknown;
-	};
+	return createRequire(import.meta.url)(api) as BrokerNativeApi;
 }
 
 export function privatePath(path: string, kind: "file" | "directory"): void {
