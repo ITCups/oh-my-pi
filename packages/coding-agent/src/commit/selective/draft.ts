@@ -17,7 +17,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { BINARY_SNIFF_BYTES, isEnoent, isProbablyBinaryHeader } from "@oh-my-pi/pi-utils";
+import { BINARY_SNIFF_BYTES, isEnoent, isProbablyBinaryHeader, ptree } from "@oh-my-pi/pi-utils";
 import { parseDirtyPathsWithStatus } from "../../autoresearch/git";
 import {
 	type Attribution,
@@ -474,6 +474,14 @@ async function headMovedSince(
 	return (now ?? null) !== (then ?? null);
 }
 
+/** Inspect object size before loading it: the native showBlob cap is applied after inflation. */
+async function textBlob(repo: VcsGitRepo, root: string, spec: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+	const result = await ptree.exec(["git", "cat-file", "-s", spec], { cwd: root, signal });
+	const size = Number(result.stdout.trim());
+	if (!Number.isSafeInteger(size) || size < 0) throw new Error(`Invalid blob size for ${spec}.`);
+	return size > MAX_TEXT_BYTES ? undefined : (await repo.showBlob(spec, MAX_TEXT_BYTES, signal)).data;
+}
+
 /**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
  * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
@@ -513,7 +521,8 @@ async function loadFile(
 			counts: { added: 0, removed: 0 },
 		};
 	}
-	let workBytes: Uint8Array | null = null;
+	let workBytes: Uint8Array | null | undefined = null;
+	let workBlob: string | undefined;
 	let mode: string | null = null;
 	try {
 		const stat = await fs.lstat(absolute);
@@ -523,7 +532,22 @@ async function loadFile(
 		} else if (!stat.isFile()) return "skip";
 		else {
 			mode = stat.mode & 0o111 ? "100755" : "100644";
-			workBytes = await fs.readFile(absolute);
+			// A slice bounds the read even if the file grows after lstat; known large files
+			// go directly to Git without reading their prefix twice.
+			workBytes = stat.size > MAX_TEXT_BYTES
+				? undefined
+				: new Uint8Array(await Bun.file(absolute).slice(0, MAX_TEXT_BYTES + 1).arrayBuffer());
+			if (workBytes === undefined || workBytes.length > MAX_TEXT_BYTES) {
+				// Git streams large unfiltered files into its object database. Keep clean filters,
+				// attributes and LFS semantics; never touch the shared index or pass bytes through JS.
+				const result = await ptree.exec(
+					["git", "hash-object", "-w", `--path=${file}`, "--", absolute],
+					{ cwd: root, signal, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" } },
+				);
+				workBlob = result.stdout.trim();
+				if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(workBlob)) throw new Error(`Could not capture ${file} for the draft.`);
+				workBytes = await textBlob(repo, root, workBlob, signal);
+			}
 		}
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
@@ -542,7 +566,7 @@ async function loadFile(
 	// and selected paths render from the object database when the commit is built.
 	// Regular files are stored in their git form (`stored`, as `git add` would store
 	// them), and the worktree file is not read again. Symlink targets stay literal.
-	const whole = async (reason: WholeReason, stored: Uint8Array | null): Promise<WholeFileChange> => {
+	const whole = async (reason: WholeReason, stored: Uint8Array | null | undefined): Promise<WholeFileChange> => {
 		let before: WholeFileState | null = null;
 		if (head.sha !== null && head.mode !== null) {
 			const id = await repo.resolveRef(`${head.sha}:${file}`, signal);
@@ -551,8 +575,11 @@ async function loadFile(
 		}
 		let after: WholeFileState | null = null;
 		if (mode !== null) {
-			if (stored === null) throw new Error(`Could not capture ${file} for the draft.`);
-			after = { id: await repo.writeBlob(stored, signal), mode };
+			if (workBlob !== undefined) after = { id: workBlob, mode };
+			else {
+				if (stored == null) throw new Error(`Could not capture ${file} for the draft.`);
+				after = { id: await repo.writeBlob(stored, signal), mode };
+			}
 		}
 		return { ...base, head: null, work: null, whole: { reason, before, after } };
 	};
@@ -560,14 +587,12 @@ async function loadFile(
 	// The link target stays literal; a regular file that replaced a link is stored in its git form.
 	if (head.mode === SYMLINK_MODE || mode === SYMLINK_MODE) {
 		const stored =
-			mode === SYMLINK_MODE || workBytes === null
+			mode === SYMLINK_MODE || workBytes == null || workBlob !== undefined
 				? workBytes
 				: (await repo.worktreeToGit([{ path: file, data: workBytes }], signal))[0];
 		return whole("symlink", stored);
 	}
-	// Capped: decodeText rejects anything longer than MAX_TEXT_BYTES, so a larger HEAD blob is never needed whole.
-	const headBytes =
-		head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`, MAX_TEXT_BYTES + 1, signal)).data : null;
+	const headBytes = head.sha && head.mode ? await textBlob(repo, root, `${head.sha}:${file}`, signal) : null;
 	const [snapshots, headMoved] = await Promise.all([
 		journal && records.length > 0 ? journal.snapshots(records) : undefined,
 		head.sha && head.mode && records.length > 0
@@ -577,18 +602,18 @@ async function loadFile(
 	const encoder = new TextEncoder();
 	const recorded = (snapshots ?? []).flatMap(snapshot => [snapshot.before, snapshot.after]);
 	const inputs = [
-		...(workBytes === null ? [] : [workBytes]),
+		...(workBytes == null || workBlob !== undefined ? [] : [workBytes]),
 		...recorded.flatMap(text => (text === null ? [] : [encoder.encode(text)])),
 	].map(data => ({ path: file, data }));
 	return {
 		inputs,
 		async finish(cleaned) {
 			let next = 0;
-			const gitForm = workBytes === null ? null : cleaned[next++];
+			const gitForm = workBlob !== undefined ? workBytes : workBytes === null ? null : cleaned[next++];
 			const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 			const snapshotLines = (text: string | null) => toLines(text === null ? null : decoder.decode(cleaned[next++]));
-			const headText = headBytes === null ? null : decodeText(headBytes);
-			const workText = gitForm === null ? null : decodeText(gitForm);
+			const headText = headBytes == null ? headBytes : decodeText(headBytes);
+			const workText = gitForm == null ? gitForm : decodeText(gitForm);
 			if (headText === undefined || workText === undefined) return whole("content", gitForm);
 			if (headText === workText) return head.mode === mode ? undefined : whole("mode", gitForm);
 			const headLines = toLines(headText);
