@@ -11,6 +11,7 @@ import { REMOTE_REFRESH_SENTINEL } from "../../auth/types";
 import * as AIError from "../../error";
 import type { OAuthCredentials } from "../../registry/oauth/types";
 import type { FetchImpl } from "../../types";
+import { agyProxyFetch, checkAgyProxy } from "./proxy";
 
 const PROVIDER = "antigravity-cli";
 // ACP stores credentials under app-data-dir, whose default is the
@@ -221,12 +222,13 @@ export async function refreshAgyCredentials(
 		throw invalid("Antigravity CLI refresh must be performed by the credential owner");
 	}
 	if (signal?.aborted) throw new AIError.LoginCancelledError("Antigravity CLI credential refresh cancelled");
+	await checkAgyProxy(signal);
 	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 	const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	let response: Response;
 	let body: Record<string, unknown> | undefined;
 	try {
-		response = await fetchImpl("https://oauth2.googleapis.com/token", {
+		response = await agyProxyFetch(fetchImpl)("https://oauth2.googleapis.com/token", {
 			method: "POST",
 			headers: { "Content-Type": "application/x-www-form-urlencoded" },
 			body: new URLSearchParams({

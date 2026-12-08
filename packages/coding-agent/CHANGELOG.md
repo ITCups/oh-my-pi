@@ -4,6 +4,7 @@
 
 ### Added
 
+- Advertise support for the Antigravity CLI scoped proxy in `--capabilities`.
 - Let extensions inspect session-owned Bash and Python/JavaScript eval process launch roots without attributing the shared host or sibling workers to a subagent.
 - Add action-bound completion correction/resume confirmation through the native question form with authenticated reload-safe audit evidence; reject unattended defaults, forged answers, stale branches and approvals revoked by Stop.
 - Add native completion v2 snapshot dispatch with original-session authorization, snapshot cwd/root execution, pre/post integrity and cancellation checks, native snapshot identity binding, and post-commit todo callbacks for independent task-scope sealing.

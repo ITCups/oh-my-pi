@@ -4,6 +4,7 @@
 
 ### Added
 
+- Support a scoped proxy and optional route checks for Antigravity CLI sign-in and inference.
 - Report distinct Codex transport-attempt identities and retry relationships without changing token counters.
 - Retain exact Codex final-dispatch evidence on durable responses; expose physical provider-attempt and bounded metadata-only lifecycle observers without blocking inference.
 

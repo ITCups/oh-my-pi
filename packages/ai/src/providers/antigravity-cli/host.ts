@@ -37,6 +37,7 @@ import {
 } from "./conversation-store";
 import { agyCredentialEnv } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
+import { agyProxyEnv, checkAgyProxy } from "./proxy";
 import {
 	inputBlocks,
 	type Ledger,
@@ -866,7 +867,8 @@ export class AgyHost implements ProviderSessionState {
 }
 
 /** Production ACP subprocess. Every resource is closed if spawning or setup throws. */
-async function startTransport(options: AgyTransportOptions): Promise<AgyTransport> {
+export async function startTransport(options: AgyTransportOptions): Promise<AgyTransport> {
+	await checkAgyProxy(options.signal);
 	const binary = await resolveAgyBinary();
 	options.signal.throwIfAborted();
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
@@ -892,7 +894,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				env: { ...agyProxyEnv(), ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
 			},
 		);
 		let closed = false;

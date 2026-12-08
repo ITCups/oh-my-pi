@@ -460,6 +460,7 @@ export async function runCli(argv: string[]): Promise<void> {
 					"guarded-model-switch-v1",
 					"task-family-budget-v1",
 					"task-spawn-identity-v1",
+					"antigravity-cli-scoped-proxy-v1",
 				],
 			}) + "\n",
 		);

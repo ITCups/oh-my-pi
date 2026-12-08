@@ -10,6 +10,7 @@ import {
 	exportAgyCredentials,
 	refreshAgyCredentials,
 } from "../../providers/antigravity-cli/credentials";
+import { agyProxyEnv, checkAgyProxy } from "../../providers/antigravity-cli/proxy";
 import type { OAuthController, OAuthCredentials } from "./types";
 
 const PROVIDER = "antigravity-cli";
@@ -154,6 +155,7 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 	if (!ctrl.onPrompt && !ctrl.onManualCodeInput) throw new AIError.OnPromptRequiredError("Antigravity CLI");
 	if (ctrl.signal?.aborted) throw new AIError.LoginCancelledError("Antigravity CLI sign-in cancelled");
 	ctrl.onProgress?.("Preparing the Antigravity CLI...");
+	await checkAgyProxy(ctrl.signal);
 	// The managed install has its own stall timeout; a slow download must not consume the sign-in deadline.
 	const install = resolveAgyBinary(ctrl.fetch ?? fetch);
 	const binary = ctrl.signal ? await bounded(install, ctrl.signal) : await install;
@@ -182,7 +184,7 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "pipe",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				env: { ...agyProxyEnv(), ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
 			},
 		);
 		child = process;

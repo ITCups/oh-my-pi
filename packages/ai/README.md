@@ -48,6 +48,7 @@ Unified LLM API with automatic model discovery, provider configuration, token an
 
 - **OpenAI**
 - **OpenAI Codex** (ChatGPT Plus/Pro subscription, requires OAuth, see below)
+- **Antigravity CLI** (official CLI with managed OAuth credentials)
 - **Anthropic**
 - **Google**
 - **Vertex AI** (Gemini via Vertex AI)
@@ -84,6 +85,8 @@ Unified LLM API with automatic model discovery, provider configuration, token an
 - **vLLM** (OpenAI-compatible server; `VLLM_API_KEY` for secured deployments)
 - **GitHub Copilot** (requires OAuth, see below)
 - **Any OpenAI-compatible API**: LM Studio, custom proxies, etc.
+
+The official Antigravity CLI can use its own proxy via `PI_PROXY_ANTIGRAVITY_CLI`, without changing other providers. Optionally set both `PI_AGY_PROXY_TUNNEL_CHECK_URL` and `PI_AGY_PROXY_DIRECT_CHECK_URL` to HTTPS endpoints checked through that proxy before launch; the tunnel endpoint must return HTTP 204. A failed or incomplete check configuration prevents launch. The scoped proxy also applies to CLI downloads and credential refresh; it owns these requests even if a custom fetch implementation is supplied.
 
 ## Installation
 

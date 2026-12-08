@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $env, formatBytes, getAntigravityCliDir, isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import type { FetchImpl } from "../../types";
+import { agyProxyFetch } from "./proxy";
 
 const MANIFEST_BASE_URL = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -95,7 +96,7 @@ async function install(directory: string, fetchImpl: FetchImpl): Promise<string>
 				if (await Bun.file(binary).exists()) return binary;
 			}
 			const platform = await agyPlatformKey();
-			const response = await fetchImpl(`${MANIFEST_BASE_URL}/${platform}.json`, {
+			const response = await agyProxyFetch(fetchImpl)(`${MANIFEST_BASE_URL}/${platform}.json`, {
 				signal: AbortSignal.timeout(30_000),
 			});
 			if (!response.ok) throw new Error(`Antigravity CLI manifest request failed: HTTP ${response.status}`);
@@ -145,7 +146,7 @@ async function download(url: URL, sha512: string, fetchImpl: FetchImpl): Promise
 	let received = 0;
 	let total = 0;
 	try {
-		const response = await fetchImpl(url, { signal: stall.signal });
+		const response = await agyProxyFetch(fetchImpl)(url, { signal: stall.signal });
 		if (!response.ok) throw new Error(`Antigravity CLI download failed: HTTP ${response.status}`);
 		if (!response.body) throw new Error("Antigravity CLI download returned no body");
 		total = Number(response.headers.get("content-length")) || 0;
