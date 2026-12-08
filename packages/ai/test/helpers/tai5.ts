@@ -22,6 +22,8 @@ export const CHATGPT_BACKEND = "https://chatgpt.com/backend-api";
 const PROXY_ENV_KEYS = [
 	"PI_PROXY",
 	"PI_PROXY_CODEX_PROXY_TEST",
+	"HTTP_PROXY",
+	"http_proxy",
 	"HTTPS_PROXY",
 	"https_proxy",
 	"ALL_PROXY",

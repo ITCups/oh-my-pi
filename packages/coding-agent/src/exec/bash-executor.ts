@@ -516,7 +516,9 @@ const SHELL_SESSION_LABEL = /^[A-Za-z][A-Za-z0-9_-]*$/;
  */
 function isShellSessionOwnedBy(key: string, agentSessionKey: string): boolean {
 	const [sessionField, ownerField] = key.split("\n", 2);
-	if (ownerField !== "native-owner:") return ownerField === `native-owner:${agentSessionKey}`;
+	if (ownerField !== undefined && ownerField !== "native-owner:") {
+		return ownerField === `native-owner:${agentSessionKey}`;
+	}
 	if (sessionField === agentSessionKey) return true;
 	const separator = sessionField.indexOf(":");
 	if (separator === -1) return false;
