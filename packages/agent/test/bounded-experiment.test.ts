@@ -11,7 +11,7 @@ test("native restricted profile records reported usage and caps the actual reque
 		port: 0,
 		async fetch(request) {
 			calls++;
-			const body = await request.json();
+			const body = (await request.json()) as { max_tokens: number; tools?: unknown[] };
 			limit = body.max_tokens;
 			expect(body.tools ?? []).toHaveLength(0);
 			const event = {

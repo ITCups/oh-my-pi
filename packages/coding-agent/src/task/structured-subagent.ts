@@ -83,7 +83,7 @@ import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { currentThreadId } from "../thread/identity";
@@ -109,7 +109,6 @@ import {
 	renderIsolationSummary,
 	runIsolatedSubprocess,
 } from "./isolation-runner";
-import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
@@ -118,7 +117,6 @@ import type { AgentDefinition } from "./types";
 import type {
 	AgentProgress,
 	SingleResult,
-	StructuredSubagentOutput,
 	StructuredSubagentSchemaMode,
 	StructuredSubagentSchemaSource,
 } from "./task-details";
@@ -145,12 +143,6 @@ import {
 	PerCallModelError,
 	type PerCallModelGrants,
 } from "./model-approval";
-
-/** Final structured completion metadata returned for a schema-bearing run. */
-export type StructuredSubagentSchemaResult = StructuredSubagentOutput;
-
-/** A schema validation or extraction error attached to structured completion metadata. */
-export type StructuredSubagentSchemaError = NonNullable<StructuredSubagentOutput["error"]>;
 
 /** A selected schema paired with its source and enforcement mode. */
 export interface StructuredSubagentSchemaResolution {
@@ -270,7 +262,7 @@ export interface EffectiveSubagentPolicy {
 	/** Guarded extension selection must not fall back or prewalk. */
 	exactModel?: boolean;
 	exactParentProvider?: string;
-	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
+	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
 	compactionThresholdOverride?: CompactionThresholdPair;
@@ -604,9 +596,9 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentServiceTierOverrides = validateAgentServiceTierOverrides(
 		cfgTaskAgentServiceTierOverrides.get(request.session.settings),
 	);
-	const serviceTierOverride = Object.hasOwn(agentServiceTierOverrides, agentName)
-		? agentServiceTierOverrides[agentName]
-		: undefined;
+	const serviceTierOverride =
+		agent.serviceTier ??
+		(Object.hasOwn(agentServiceTierOverrides, agentName) ? agentServiceTierOverrides[agentName] : undefined);
 	const compactionThresholdOverrides = validateAgentCompactionThresholdOverrides(
 		cfgTaskAgentCompactionThresholdOverrides.get(request.session.settings),
 	);
@@ -683,9 +675,7 @@ export async function resolveEffectiveSubagentPolicy(
 		enableLsp: !planMode && (request.enableLsp ?? request.session.enableLsp ?? true),
 		enableIrc:
 			!planMode &&
-			(request.enableIrc ??
-				(request.session.enableIrc !== false &&
-					isIrcEnabled(request.session.settings, request.session.taskDepth ?? 0))),
+			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
 		effort: userTaggedEffort ? undefined : request.effort,
 	};
 }
@@ -793,7 +783,7 @@ export async function reserveStructuredSubagentId(
 		session.agentOutputManager ??
 		new AgentOutputManager(session.getArtifactsDir ?? (() => null), { settings: session.settings });
 	session.agentOutputManager ??= manager;
-	return manager.allocate(sanitizeAgentId(identity?.label) ?? generateTaskName());
+	return manager.allocate(identity?.label);
 }
 
 interface ArtifactLease {
@@ -835,7 +825,11 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 }
 
 function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
-	const skills = [...(session.skills ?? [])];
+	// Skills an extension hid from this session's listing stay hidden (still loadable) in the child's.
+	const hidden = session.hiddenSkillNames;
+	const skills = (session.skills ?? []).map(skill =>
+		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
+	);
 	const autoloadSkills = agent.autoloadSkills?.length
 		? agent.autoloadSkills.map(name => skills.find(skill => skill.name === name)).filter(skill => skill !== undefined)
 		: [];
@@ -917,6 +911,9 @@ function buildExecutorOptions(
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
+		// The opt-in belongs to a restricted parent; plan mode restricting an
+		// unrestricted parent's child does not admit extension tools.
+		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
 		keepAlive: request.keepAlive,
 		signal: request.signal,
 		eventBus: session.eventBus,
@@ -929,8 +926,11 @@ function buildExecutorOptions(
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		inheritedSessionAgents: session.getSessionAgents?.(),
+		inheritedNamedSecrets: session.getNamedSecrets?.(),
+		inheritedSecretKeyDir: session.secretKeyDir,
 		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,
 		mcpToolScope: session.mcpToolScope,
+		mcpServers: session.mcpServers,
 		enableMCP,
 		customTools: request.customTools,
 		workPoolYieldItems: request.workPoolYieldItems,

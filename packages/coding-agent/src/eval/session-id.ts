@@ -5,8 +5,11 @@ export type EvalSessionSource = Pick<ToolSession, "cwd" | "getSessionFile" | "ge
 export function defaultEvalSessionId(session: EvalSessionSource): string {
 	const sessionFile = session.getSessionFile?.() ?? undefined;
 	const nativeSessionId = session.getSessionId?.();
-	return sessionFile ? `session:${sessionFile}:cwd:${session.cwd}` :
-		nativeSessionId ? `session:${nativeSessionId}:cwd:${session.cwd}` : `cwd:${session.cwd}`;
+	return sessionFile
+		? `session:${sessionFile}:cwd:${session.cwd}`
+		: nativeSessionId
+			? `session:${nativeSessionId}:cwd:${session.cwd}`
+			: `cwd:${session.cwd}`;
 }
 
 /** Reuse labels never authorize sharing mutable evaluator state between native sessions. */

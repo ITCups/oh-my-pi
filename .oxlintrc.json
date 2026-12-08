@@ -29,6 +29,7 @@
 		"eslint/no-unused-expressions": "off"
 	},
 	"ignorePatterns": [
+		"maintenance/legacy-native/**",
 		"**/vendor/**",
 		"**/node_modules/**",
 		"**/test-sessions.ts",

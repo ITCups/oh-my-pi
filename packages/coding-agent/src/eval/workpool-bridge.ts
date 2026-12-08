@@ -58,6 +58,13 @@ function optionalTools(args: Record<string, unknown>): string[] | undefined {
 	return args.tools;
 }
 
+function optionalBoolean(args: Record<string, unknown>, key: string): boolean | undefined {
+	const value = args[key];
+	if (value === undefined) return undefined;
+	if (typeof value !== "boolean") throw new ToolError(`workpool ${key} must be a boolean`);
+	return value;
+}
+
 function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	const pool = WorkPoolRegistry.global().get(ownerId, name);
@@ -76,6 +83,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		const requestedName = optionalString(record, "name");
 		const context = optionalString(record, "context");
 		const tools = optionalTools(record);
+		const freshAgents = optionalBoolean(record, "freshAgents");
 		const model = normalizeModelSelector(record.model);
 		const nestedBenefit = record.nestedBenefit === undefined ? undefined : nestedBenefitSchema(record.nestedBenefit);
 		if (nestedBenefit instanceof type.errors)
@@ -115,6 +123,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			policy,
 			...(perCallModel !== undefined ? { model: perCallModel } : {}),
 			...(context ? { context } : {}),
+			...(freshAgents !== undefined ? { freshAgents } : {}),
 			customTools,
 			nestedBenefit,
 		});

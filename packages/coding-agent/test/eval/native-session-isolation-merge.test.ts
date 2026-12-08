@@ -36,15 +36,21 @@ for (const language of ["js", "py"] as const) {
 						reset,
 						timeoutMs: 5000,
 					});
-		const first = await run(0, language === "js"
-			? 'var mergeOwnerValue = 41; print("runtime", process.pid);'
-			: 'import os\nmerge_owner_value = 41\nprint("runtime", os.getpid())');
+		const first = await run(
+			0,
+			language === "js"
+				? 'var mergeOwnerValue = 41; print("runtime", process.pid);'
+				: 'import os\nmerge_owner_value = 41\nprint("runtime", os.getpid())',
+		);
 		expect(first.exitCode).toBe(0);
 		const pid = Number(/runtime (\d+)/.exec(first.output)?.[1]);
 		expect(Number.isSafeInteger(pid)).toBe(true);
-		const sibling = await run(1, language === "js"
-			? 'print(typeof mergeOwnerValue); var mergeOwnerValue = 7;'
-			: 'print("merge_owner_value" in globals())\nmerge_owner_value = 7');
+		const sibling = await run(
+			1,
+			language === "js"
+				? "print(typeof mergeOwnerValue); var mergeOwnerValue = 7;"
+				: 'print("merge_owner_value" in globals())\nmerge_owner_value = 7',
+		);
 		expect(sibling.exitCode).toBe(0);
 		expect(sibling.output.trim()).toBe(language === "js" ? "undefined" : "False");
 		await run(1, language === "js" ? "var mergeOwnerValue = 9;" : "merge_owner_value = 9", true);
@@ -55,7 +61,11 @@ for (const language of ["js", "py"] as const) {
 		const siblingRoots = sessionProcessRoots(`${label}-1`);
 		// Bun's in-process Worker fallback has no native subprocess to claim.
 		if (pid !== process.pid) {
-			expect(ownRoots.some(root => root.pid === pid && root.source === (language === "js" ? "javascript_eval" : "python_eval"))).toBe(true);
+			expect(
+				ownRoots.some(
+					root => root.pid === pid && root.source === (language === "js" ? "javascript_eval" : "python_eval"),
+				),
+			).toBe(true);
 		}
 		expect(siblingRoots.some(root => root.pid === pid)).toBe(false);
 		expect(ownRoots.some(root => root.pid === process.pid)).toBe(false);
@@ -79,16 +89,23 @@ for (const language of ["js", "py"] as const) {
 		const run = (code: string, onChunk?: (chunk: string) => void) =>
 			language === "js"
 				? executeJs(code, { sessionId: label, session, timeoutMs: 5000, onChunk })
-				: executePython(code, { sessionId: label, toolSession: session, kernelMode: "session", timeoutMs: 5000, onChunk });
+				: executePython(code, {
+						sessionId: label,
+						toolSession: session,
+						kernelMode: "session",
+						timeoutMs: 5000,
+						onChunk,
+					});
 		const preparing = run(language === "js" ? "var capturedOwnerValue = 41;" : "captured_owner_value = 41");
 		owner = ownerB;
 		expect((await preparing).exitCode).toBe(0);
 		owner = ownerA;
 		const retained = await run(language === "js" ? "print(capturedOwnerValue);" : "print(captured_owner_value)");
 		expect(retained.output.trim()).toBe("41");
-		expect((await run(language === "js"
-			? 'await sh("CAPTURED_OWNER_VALUE=41");'
-			: 'sh("CAPTURED_OWNER_VALUE=41")')).exitCode).toBe(0);
+		expect(
+			(await run(language === "js" ? 'await sh("CAPTURED_OWNER_VALUE=41");' : 'sh("CAPTURED_OWNER_VALUE=41")'))
+				.exitCode,
+		).toBe(0);
 		const gate = Bun.serve({
 			port: 0,
 			fetch() {
@@ -99,18 +116,22 @@ for (const language of ["js", "py"] as const) {
 		let delayed;
 		try {
 			const url = JSON.stringify(gate.url.href);
-			delayed = await run(language === "js"
-				? `await fetch(${url}); print(await sh('printf "%s" "$CAPTURED_OWNER_VALUE"'));`
-				: `import urllib.request\nurllib.request.urlopen(${url}).read()\nprint(sh('printf "%s" "$CAPTURED_OWNER_VALUE"'))`);
+			delayed = await run(
+				language === "js"
+					? `await fetch(${url}); print(await sh('printf "%s" "$CAPTURED_OWNER_VALUE"'));`
+					: `import urllib.request\nurllib.request.urlopen(${url}).read()\nprint(sh('printf "%s" "$CAPTURED_OWNER_VALUE"'))`,
+			);
 		} finally {
 			await gate.stop(true);
 		}
 		expect(owner).toBe(ownerB);
 		expect(delayed.exitCode).toBe(0);
 		expect(delayed.output).toContain("41");
-		const sibling = await run(language === "js"
-			? 'print(typeof capturedOwnerValue); print(await sh(\'printf "[%s]" "$CAPTURED_OWNER_VALUE"\'));'
-			: 'print("captured_owner_value" in globals())\nprint(sh(\'printf "[%s]" "$CAPTURED_OWNER_VALUE"\'))');
+		const sibling = await run(
+			language === "js"
+				? 'print(typeof capturedOwnerValue); print(await sh(\'printf "[%s]" "$CAPTURED_OWNER_VALUE"\'));'
+				: 'print("captured_owner_value" in globals())\nprint(sh(\'printf "[%s]" "$CAPTURED_OWNER_VALUE"\'))',
+		);
 		expect(sibling.exitCode).toBe(0);
 		expect(sibling.output.trim()).toBe(language === "js" ? "undefined\n[]" : "False\n[]");
 	}, 15_000);
@@ -123,14 +144,26 @@ it("bash: native ownership survives a colliding label's release and scopes async
 	shellOwners.add(ownerB);
 	// The label deliberately equals the other native owner: it is not authorization.
 	const run = (owner: string, command: string, sessionKey = ownerB, seedSessionKey?: string) =>
-		executeBash(command, { cwd: process.cwd(), sessionKey, processOwnerSessionId: owner, seedSessionKey, minimize: false, timeout: 1000 });
+		executeBash(command, {
+			cwd: process.cwd(),
+			sessionKey,
+			processOwnerSessionId: owner,
+			seedSessionKey,
+			minimize: false,
+			timeout: 1000,
+		});
 	await run(ownerA, "MERGE_OWNER_VALUE=41");
 	const sibling = await run(ownerB, 'printf "[%s]" "$MERGE_OWNER_VALUE"; MERGE_OWNER_VALUE=7');
 	expect(sibling.output).toBe("[]");
 	releaseShellSessions(ownerB);
 	const retained = await run(ownerA, 'printf "%s" "$MERGE_OWNER_VALUE"');
 	expect(retained.output).toBe("41");
-	const seeded = await run(ownerA, 'printf "%s" "$MERGE_OWNER_VALUE"; MERGE_OWNER_VALUE=99', `${ownerB}:async:child`, ownerB);
+	const seeded = await run(
+		ownerA,
+		'printf "%s" "$MERGE_OWNER_VALUE"; MERGE_OWNER_VALUE=99',
+		`${ownerB}:async:child`,
+		ownerB,
+	);
 	expect(seeded.output).toBe("41");
 	const afterFork = await run(ownerA, 'printf "%s" "$MERGE_OWNER_VALUE"');
 	expect(afterFork.output).toBe("41");

@@ -47,7 +47,11 @@ module.exports = {
 		process.env.TERMINAL_NATIVE_ACCESS = nativeAccess;
 		try {
 			const binding = { machine: "itcupsserver", sessionId: randomUUID(), generation: randomUUID() };
-			const broker = new BrokerAttachments(root, () => binding, () => {});
+			const broker = new BrokerAttachments(
+				root,
+				() => binding,
+				() => {},
+			);
 			expect(broker.attendance()).toBe(0);
 			expect(broker.takeoverViewSupported).toBe(true);
 			expect(broker.snapshot()).toEqual([]);

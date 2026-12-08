@@ -41,6 +41,7 @@ const paramsSchema = type({ action: "'draft'", "agents?": "string | string[]", "
 		"fixes?": "(number | string)[]",
 		"amend?": "boolean",
 		"noVerify?": "boolean",
+		"allowEmpty?": "boolean",
 		"+": "reject",
 	});
 
@@ -146,7 +147,6 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				return { text: `${message}\n${draft.summary()}`, details: undefined };
 			}
 			case "commit": {
-				const { agent, artifactsDir } = context(signal);
 				const outcome = await commitSelection(
 					draft,
 					{
@@ -155,10 +155,9 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 						fixes: params.fixes,
 						amend: params.amend,
 						noVerify: params.noVerify,
+						allowEmpty: params.allowEmpty,
 					},
 					{
-						journal: artifactsDir ? ChangeJournal.at(artifactsDir) : null,
-						agent: { agent, parent: AgentRegistry.global().get(agent)?.parentId },
 						hookSession: {
 							...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 							PI_TOOL_CALL_ID: toolCallId,
