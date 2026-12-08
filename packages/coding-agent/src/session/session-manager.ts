@@ -3001,7 +3001,7 @@ export class SessionManager {
 				"Native history is owned elsewhere or its ownership is unknown; no replacement session started",
 			);
 		}
-		const claim = { sessionId: header.id, release };
+		const claim: OwnedSessionClaim = { sessionId: header.id, release, refs: 1 };
 		const previousState = this.captureState();
 		let retainPrevious: (() => void) | undefined;
 		try {
@@ -3018,10 +3018,10 @@ export class SessionManager {
 		} catch (error) {
 			if (this.#sessionClaim === claim) {
 				this.#sessionClaim = undefined;
-				release();
+				SessionManager.#releaseClaimRef(claim);
 				this.restoreState(previousState);
 			} else {
-				release();
+				SessionManager.#releaseClaimRef(claim);
 			}
 			throw error;
 		} finally {
@@ -3033,14 +3033,10 @@ export class SessionManager {
 		sessionFile: string,
 		loadedSession?: SessionLoadResult,
 		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
-		exclusiveClaim?: { sessionId: string; release: () => void },
+		exclusiveClaim?: OwnedSessionClaim,
 	): Promise<void> {
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
-		// Exclusive admission reserves the next journal before releasing the old one.
-		// Ordinary readers keep upstream's lazy first-write ownership semantics.
-		SessionManager.#releaseClaimRef(this.#sessionClaim);
-		this.#sessionClaim = exclusiveClaim ? { ...exclusiveClaim, refs: 1 } : undefined;
 
 		const resolvedSessionFile = path.resolve(sessionFile);
 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
@@ -3057,9 +3053,9 @@ export class SessionManager {
 		}
 
 		// A switch gives up the previous file only once the target has loaded with a valid header.
-		// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
+		// Exclusive admission hands over its pre-acquired claim; ordinary readers keep upstream's lazy first-write ownership semantics.
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
-		this.#sessionClaim = undefined;
+		this.#sessionClaim = exclusiveClaim;
 
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);

@@ -421,8 +421,6 @@ export type ExtensionApprovalAnswer =
 // and may be invoked from event handlers that have already taken the agent
 // loop's lock — hooks intentionally cannot.
 export interface ExtensionUIContext {
-	/** Only the native explicit-submit form may issue owner-action evidence. */
-	ownerActionDialog?(action: CompletionOwnerAction, signal?: AbortSignal): Promise<object | undefined>;
 	/** True when selector timeouts start only after the dialog is presented. */
 	timeoutStartsOnPresentation?: boolean;
 	/** True when pasteToEditor updates a local or remote composer; absent means unsupported. */
