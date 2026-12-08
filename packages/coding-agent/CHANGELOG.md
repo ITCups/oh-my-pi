@@ -15,8 +15,6 @@
 - Expose native finite task-family observation sealing with request membership and untracked-inference fencing.
 - Persistent native hosts retain exclusive session history, generation-bound local/remote dialogs and attachment fences, and independently timed unattended-idle shutdown on the current runtime APIs.
 - Require an explicit Submit action before native scoped owner confirmations can approve a change.
-- Add explicit trusted completion validation, immutable POSIX snapshot checks, and signed, single-use scoped owner confirmations without making validation a default lifecycle gate.
-- Add bounded same-model connection recovery with elapsed/remaining progress and cancellation on selection changes.
 
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
 - Each file a bash run or eval cell changes outside the edit tools (`sed -i`, redirections, the programs it runs, a JS cell's `node:fs`/`Bun.write` writes, eval's `sh()`/`write()`) now follows the call in the transcript as its own Edit or Write card
@@ -39,10 +37,8 @@
 - Keep in-memory subagents' Bash and eval state isolated when they share a working directory or explicit reuse label, while preserving reuse within the same native session.
 - Keep eval kernels, delayed eval shell calls and background service launches bound to the session that started them, including session switches during asynchronous preparation and user Python without a tool bridge.
 - Bound stop-hook blocks and todo reminders across hidden turns; let infrastructure pauses and owner Stop yield without completing unfinished todos, rearm only on admitted owner input, and acknowledge completion settlement only after every stop guard permits it.
-- Preserve configured streaming head/tail and line limits without losing recoverable artifacts.
 - Keep Bash session-transition regression fixtures compatible with extension owner-action invalidation and completion-validation callbacks.
 - Preserve creation of missing parent directories with write metrics enabled, and omit mutation receipts for non-lossless UTF-8 preimages while retaining BOM-inclusive byte hashes.
-- Keep owner pauses effective until an owner turn is admitted, and bound stop-guard and todo reminder continuations.
 - Freeze SDK skill/device prompt metadata until an explicit refresh while preserving late skill notices.
 
 - Honor configured spill thresholds and independent head/tail byte and line preview windows across streaming tools without re-saving valid previews.
