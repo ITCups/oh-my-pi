@@ -136,7 +136,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 		if (install.summary) outputSink.push(`${install.summary}\n`);
 		// Bun's resolver caches node_modules directory listings per process, so a retained
 		// worker cannot see packages added after it looked there: restart it to resolve them.
-		const restartForInstall = packages.length > 0 && !options.reset && hasLiveVmContext(options.sessionId, nativeSessionId);
+		const restartForInstall =
+			packages.length > 0 && !options.reset && hasLiveVmContext(options.sessionId, nativeSessionId);
 		if (restartForInstall) {
 			outputSink.push("[JS worker restarted for new packages; globals cleared]\n");
 		}

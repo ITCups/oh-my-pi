@@ -474,7 +474,12 @@ async function headMovedSince(
 }
 
 /** Inspect object size before loading it: the native showBlob cap is applied after inflation. */
-async function textBlob(repo: VcsGitRepo, root: string, spec: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+async function textBlob(
+	repo: VcsGitRepo,
+	root: string,
+	spec: string,
+	signal?: AbortSignal,
+): Promise<Uint8Array | undefined> {
 	const result = await ptree.exec(["git", "cat-file", "-s", spec], { cwd: root, signal });
 	const size = Number(result.stdout.trim());
 	if (!Number.isSafeInteger(size) || size < 0) throw new Error(`Invalid blob size for ${spec}.`);
@@ -533,18 +538,25 @@ async function loadFile(
 			mode = stat.mode & 0o111 ? "100755" : "100644";
 			// A slice bounds the read even if the file grows after lstat; known large files
 			// go directly to Git without reading their prefix twice.
-			workBytes = stat.size > MAX_TEXT_BYTES
-				? undefined
-				: new Uint8Array(await Bun.file(absolute).slice(0, MAX_TEXT_BYTES + 1).arrayBuffer());
+			workBytes =
+				stat.size > MAX_TEXT_BYTES
+					? undefined
+					: new Uint8Array(
+							await Bun.file(absolute)
+								.slice(0, MAX_TEXT_BYTES + 1)
+								.arrayBuffer(),
+						);
 			if (workBytes === undefined || workBytes.length > MAX_TEXT_BYTES) {
 				// Git streams large unfiltered files into its object database. Keep clean filters,
 				// attributes and LFS semantics; never touch the shared index or pass bytes through JS.
-				const result = await ptree.exec(
-					["git", "hash-object", "-w", `--path=${file}`, "--", absolute],
-					{ cwd: root, signal, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" } },
-				);
+				const result = await ptree.exec(["git", "hash-object", "-w", `--path=${file}`, "--", absolute], {
+					cwd: root,
+					signal,
+					env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+				});
 				workBlob = result.stdout.trim();
-				if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(workBlob)) throw new Error(`Could not capture ${file} for the draft.`);
+				if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(workBlob))
+					throw new Error(`Could not capture ${file} for the draft.`);
 				workBytes = await textBlob(repo, root, workBlob, signal);
 			}
 		}
