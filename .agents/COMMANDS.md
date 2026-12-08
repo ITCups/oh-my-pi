@@ -17,6 +17,7 @@ by the guidance reconciliation.
 | `bun run gen:compat` | Regenerate committed compatibility rules from KDL |
 | `bun run gen:models` | Regenerate the bundled provider model catalog |
 | `bun packages/coding-agent/src/cli.ts --smoke-test` | Worker/subprocess shipping contract probe |
+| `python3 scripts/publish_hub_release.py --artifact <build-path> --dry-run` | Stage fork binary release for Project Hub (drop `--dry-run` to publish) |
 | `bun run release` | Authorized release only; see release rules below |
 
 ## Changelog
