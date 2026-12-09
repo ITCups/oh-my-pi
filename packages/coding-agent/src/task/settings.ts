@@ -10,6 +10,7 @@ import {
 import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
@@ -440,6 +441,68 @@ export const cfgTaskPerCallModelAllow = register({
 			"Exact selectors: `provider/model-id`, including `@upstream` only for a pinned OpenRouter/Vercel route (e.g. `openrouter/x@y`). When set, a per-call model must also be listed here. Empty: every model the configuration grants. A project list can only narrow this one.",
 	},
 });
+
+interface CrossProviderTaskRoute {
+	parent: string;
+	child: string;
+}
+
+const EXACT_TASK_ROUTE_ID = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*$/i;
+
+function isCrossProviderTaskRoute(value: unknown): value is CrossProviderTaskRoute {
+	if (!isRecord(value) || Object.keys(value).length !== 2) return false;
+	const { parent, child } = value;
+	if (typeof parent !== "string" || typeof child !== "string" || !EXACT_TASK_ROUTE_ID.test(parent)) return false;
+	const { base, level } = splitThinkingSuffix(child, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	return (
+		level !== undefined &&
+		(THINKING_EFFORTS as readonly string[]).includes(level) &&
+		`${base}:${level}` === child &&
+		EXACT_TASK_ROUTE_ID.test(base) &&
+		parent.slice(0, parent.indexOf("/")).toLowerCase() !== base.slice(0, base.indexOf("/")).toLowerCase()
+	);
+}
+
+const cfgTaskCrossProviderRoutes = register({
+	id: "task.crossProviderRoutes",
+	type: "array",
+	default: [] as CrossProviderTaskRoute[],
+	validate(value: unknown) {
+		if (value === undefined) return;
+		if (!Array.isArray(value)) throw new Error("task.crossProviderRoutes must be an array of exact parent/child pairs.");
+		const seen = new Set<string>();
+		for (const entry of value) {
+			if (!isCrossProviderTaskRoute(entry)) {
+				throw new Error("task.crossProviderRoutes requires exact foreign {parent, child} selectors and a literal child effort.");
+			}
+			const key = `${entry.parent} ${entry.child}`;
+			if (seen.has(key)) throw new Error("task.crossProviderRoutes contains a duplicate pair.");
+			seen.add(key);
+		}
+	},
+});
+
+const crossProviderRouteCache = new WeakMap<Settings, { revision: number; routes: CrossProviderTaskRoute[] }>();
+
+/** Project and runtime settings can remove persisted profile pairs, never add them. */
+export function crossProviderTaskRoutes(settings: Settings, parent: string): string[] {
+	const live = cfgTaskCrossProviderRoutes.get(settings);
+	if (!live.length || !cfgTaskFamilyBudget.get(settings) || !perCallModelEnabled(settings, "task")) return [];
+	const revision = settings.revision;
+	let cached = crossProviderRouteCache.get(settings);
+	if (cached?.revision !== revision) {
+		const task = settings.getPersistedGlobalSettings()?.task;
+		const routes = isRecord(task) && Array.isArray(task.crossProviderRoutes) ? task.crossProviderRoutes : [];
+		cached = {
+			revision,
+			routes: live.filter(route =>
+				routes.some(entry => isCrossProviderTaskRoute(entry) && entry.parent === route.parent && entry.child === route.child),
+			),
+		};
+		crossProviderRouteCache.set(settings, cached);
+	}
+	return cached.routes.filter(route => route.parent === parent).map(route => route.child);
+}
 
 /** Explicit opt-in for guarded root-family nesting; independent of per-session task concurrency. */
 export const cfgTaskFamilyBudget = register({

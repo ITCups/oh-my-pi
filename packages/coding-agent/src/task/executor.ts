@@ -557,6 +557,8 @@ export interface ExecutorOptions {
 	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
 	callerSelectedModel?: boolean;
 	exactModel?: boolean;
+	/** Foreground foreign task with a live operator/root fence; it stays on the owning thread. */
+	crossProviderRoute?: { selector: string; assertStillGranted: () => void };
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
 	effort?: TaskEffort;
@@ -5334,6 +5336,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			options = { ...options, mcpManager: manager, mcpServers: intersectMCPServers(options.mcpServers, servers) };
 		}
 	}
+	if (options.crossProviderRoute) return runSubprocessTracked(options);
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessTracked) : runSubprocessTracked(options);
 }
@@ -5466,7 +5469,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 	// Set up artifact paths and write input file upfront if artifacts dir provided
 	let subtaskSessionFile: string | undefined;
-	if (options.artifactsDir) {
+	// A persisted child could reopen without fresh root-route admission.
+	if (options.artifactsDir && !options.crossProviderRoute) {
 		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
 	}
 
@@ -5479,7 +5483,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// spawn's owner is its parent subagent) and lands on the child's
 	// `modelRoles.advisor`. The expanded pattern is also what the session
 	// contract persists, so cold revival under root settings reuses it.
-	const advisorSelection = resolveAgentAdvisorSelection({
+	const advisorSelection = options.crossProviderRoute ? undefined : resolveAgentAdvisorSelection({
 		settingsOverride: cfgTaskAgentAdvisor.get(settings)[agent.name],
 		agentAdvisor: agent.advisor,
 	});
@@ -5501,6 +5505,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			...(advisorRolePattern
 				? { modelRoles: { ...settings.getModelRoles(), advisor: advisorRolePattern } }
 				: undefined),
+			...(options.crossProviderRoute ? { "compaction.enabled": false } : undefined),
 		},
 		options.parentServiceTier,
 	);
@@ -5568,7 +5573,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const lspEnabled = enableLsp ?? true;
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
-	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
+	const completionProbe = !options.crossProviderRoute && isCompletionProbeEnabled(settings, parentDepth);
 	const monitor = createSubagentRunMonitor({
 		index,
 		id,
@@ -5683,8 +5688,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.perCallModelGrants || options.exactModel) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
+			const crossProviderRoute = options.crossProviderRoute;
+			crossProviderRoute?.assertStillGranted();
 			const allowedProvider = options.exactModel
-				? (options.parentActiveProvider ?? null)
+				? (crossProviderRoute?.selector.split("/", 1)[0] ?? options.parentActiveProvider ?? null)
 				: cfgOffline.get(settings)
 					? (options.parentActiveProvider ??
 						(options.parentActiveModelPattern
@@ -5830,6 +5837,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// (e.g. task's `auto`) > pattern-derived level.
 			const effectiveThinkingLevel =
 				effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel));
+			if (crossProviderRoute && (!model ||
+				formatModelSelectorValue(formatModelStringWithRouting(model), effectiveThinkingLevel) !== crossProviderRoute.selector)) {
+				throw new PerCallModelError("Cross-provider task cannot use its exact authorized model and effort.");
+			}
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
@@ -6012,6 +6023,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					...(perCallModelGrants || options.exactModel || allowedProvider !== undefined
 						? {
 								assertDispatchModel: (dispatchModel: Model) => {
+									crossProviderRoute?.assertStillGranted();
 									if (
 										options.exactModel &&
 										(!model ||
@@ -6472,7 +6484,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const session = monitor.takeActiveSession();
 			if (session) {
 				monitor.captureSalvage(session);
-				if (options.keepAlive !== false) {
+				const keepAlive = !options.crossProviderRoute && options.keepAlive !== false;
+				if (keepAlive) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
 				await finalizeSubagentLifecycle({
@@ -6480,7 +6493,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					session,
 					aborted,
 					abortKind: monitor.abortKind(),
-					keepAlive: options.keepAlive !== false,
+					keepAlive,
 					isolated: worktree !== undefined,
 					agentIdleTtlMs,
 					reviveSession,

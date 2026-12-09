@@ -1,6 +1,7 @@
 import { sessionProcessRoots } from "../../utils/session-processes";
 import { assertCompletionSnapshot } from "../../task/completion-snapshot";
-import { cfgTaskBatch, cfgTaskMaxEffort, cfgTaskSteps, perCallModelEnabled } from "../../task/settings";
+import { cfgTaskBatch, cfgTaskMaxEffort, cfgTaskSteps, crossProviderTaskRoutes, perCallModelEnabled } from "../../task/settings";
+import { parentModelGrantPattern } from "../../task/model-approval";
 import { withCompletionValidatorRole } from "../../task/structured-subagent";
 import { ExtensionToolWrapper } from "./wrapper";
 import { consumeOwnerInteraction, ownerActionIdentity } from "./owner-action";
@@ -2444,6 +2445,11 @@ export class ExtensionRunner {
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
 			sessionSwitching: this.sessionSwitching,
+			getTaskCrossProviderRoutes: () => {
+				const model = agent.kind === "main" && getModel();
+				const parent = model && parentModelGrantPattern(model);
+				return parent && this.settings ? crossProviderTaskRoutes(this.settings, parent) : [];
+			},
 			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getProcessRoots: () => sessionProcessRoots(this.sessionManager.getSessionId()),

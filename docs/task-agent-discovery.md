@@ -296,6 +296,20 @@ For a per-call `model`, `task.maxEffort` (lowered per model by the longest match
 
 After policy resolution, the `before_subagent_spawn` extension hook runs once for the actual dispatch. It can block the spawn or replace the resolved model patterns; a routing note is carried into progress metadata.
 
+### Opt-in cross-provider foreground tasks
+
+Guarded tasks are same-provider by default. An operator can add exact `{ parent, child }`
+pairs under `task.crossProviderRoutes` in the active profile's persisted `config.yml` or
+`config.yaml`. `parent` is the canonical `provider/model-id`; `child` is the canonical
+`provider/model-id:level` with a literal effort. The profile must also have
+`task.familyBudget: true`, `task.perCallModel: "on"`, and the ordinary grant for the child.
+Project settings can narrow the pair list (use `[]` to opt a checkout out) but cannot add
+pairs. The exception applies only to explicit foreground `task` calls from the native
+family root, not eval, nested workers, offline mode, hook reroutes, or saved child revival.
+Dispatch stops instead of substituting a route or clamping the authorized effort. Remove the
+pair to disable future requests. `omp --capabilities` reports `task-operator-cross-provider-route-v1`
+on compatible runtimes.
+
 The `Alt+P` task model pick is session-only; saving a model in `/agents` replaces that runtime selection for the current session and persists the new value for future sessions.
 
 Compaction triggers are separate from model and service-tier selection: an exact, case-sensitive

@@ -1027,6 +1027,8 @@ export interface CompletionValidationSnapshot {
 export interface ExtensionContext {
 	/** Native held-boundary switching; absent on hosts without this contract. */
 	sessionSwitching?: SessionSwitchingAPI;
+	/** Persisted and effective operator opt-ins for this context's exact main model; absent on older runtimes. */
+	getTaskCrossProviderRoutes?(): readonly string[];
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	completionValidation?: {
@@ -1611,6 +1613,8 @@ export interface BeforeSubagentSpawnEvent {
 	modelRole?: string;
 	/** Expanded model patterns core would spawn with, in attempt order. */
 	patterns: string[];
+	/** Native evidence for the original exact request; a hook cannot set or broaden it. */
+	operatorCrossProviderRoute?: string;
 	/** Stable per-spawn key for deterministic selection, when the caller supplies one. */
 	spawnKey?: string;
 	/** ID of the `task` tool call that dispatched this child; absent for eval and direct SDK spawns. */

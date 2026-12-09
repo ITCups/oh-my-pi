@@ -60,6 +60,7 @@ import {
 	resolveModelOverride,
 } from "../config/model-resolver";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
 	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
@@ -136,6 +137,7 @@ import {
 	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
+	crossProviderTaskRoutes,
 } from "./settings";
 import {
 	assertPerCallModelApproved,
@@ -262,6 +264,7 @@ export interface EffectiveSubagentPolicy {
 	/** Guarded extension selection must not fall back or prewalk. */
 	exactModel?: boolean;
 	exactParentProvider?: string;
+	crossProviderRoute?: { parent: string; child: string };
 	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
@@ -680,6 +683,33 @@ export async function resolveEffectiveSubagentPolicy(
 	};
 }
 
+/** Only explicit, foreground task items admitted by the native root family can use the opt-in. */
+function operatorCrossProviderRoute(
+	request: StructuredSubagentRequest,
+	policy: EffectiveSubagentPolicy,
+): EffectiveSubagentPolicy["crossProviderRoute"] {
+	const { session, spawnIdentity: identity } = request;
+	if (
+		!session.taskFamily?.budget ||
+		!identity?.reservationId ||
+		identity.depth !== 1 ||
+		identity.parentSessionId !== identity.rootSessionId ||
+		identity.parentSessionId !== session.getSessionId?.() ||
+		request.invocationKind !== "task" ||
+		!request.parentToolCallId ||
+		request.detached ||
+		!policy.perCallModelGrants ||
+		Object.hasOwn(cfgTaskAgentModelOverrides.get(session.settings), policy.agentName) ||
+		cfgOffline.get(session.settings)
+	) return undefined;
+	const model = session.getActiveModel?.();
+	const parent = model && parentModelGrantPattern(model);
+	const child = request.perCallModel?.trim();
+	return parent && child && crossProviderTaskRoutes(session.settings, parent).includes(child)
+		? { parent, child }
+		: undefined;
+}
+
 /**
  * Fire `before_subagent_spawn` for an actual child dispatch. Kept out of
  * {@link resolveEffectiveSubagentPolicy} because frontends run that as a
@@ -707,6 +737,11 @@ async function applySpawnHook(
 			"preflight",
 			"lineage_unavailable: guarded spawn requires the immediate parent provider",
 		);
+	const crossProviderRoute = completion ? undefined : operatorCrossProviderRoute(request, policy);
+	const explicitModel = request.perCallModel?.trim();
+	if (guarded && !completion && !crossProviderRoute && explicitModel && !explicitModel.startsWith(`${parentProvider}/`)) {
+		throw new StructuredSubagentError("preflight", "Cross-provider guarded spawn requires an exact operator-authorized task route.");
+	}
 	const emit = request.session.emitBeforeSubagentSpawn;
 	if (!emit && !guarded && !completion) return policy;
 	const spawnKey =
@@ -724,6 +759,7 @@ async function applySpawnHook(
 			identity: request.spawnIdentity,
 			familyBudget: request.session.taskFamily?.budget,
 			nestedBenefit: request.nestedBenefit,
+			operatorCrossProviderRoute: crossProviderRoute?.child,
 			...(request.parentToolCallId !== undefined
 				? { parentToolCallId: request.parentToolCallId, itemIndex: request.index ?? 0 }
 				: {}),
@@ -742,6 +778,17 @@ async function applySpawnHook(
 			throw new StructuredSubagentError("preflight", "Completion validator approved route changed during spawn.");
 		}
 		return { ...policy, modelRoute: spawnResult?.note, exactModel: true, exactParentProvider: completionProvider };
+	}
+	if (crossProviderRoute) {
+		const stillGranted = operatorCrossProviderRoute(request, policy);
+		if (
+			stillGranted?.parent !== crossProviderRoute.parent ||
+			stillGranted.child !== crossProviderRoute.child ||
+			(spawnResult?.model !== undefined && spawnResult.model !== crossProviderRoute.child)
+		) {
+			throw new StructuredSubagentError("preflight", "Cross-provider task route changed during guarded admission.");
+		}
+		return { ...policy, modelRoute: spawnResult?.note, exactModel: true, exactParentProvider: parentProvider, crossProviderRoute };
 	}
 	if (guarded && request.session.getActiveModel?.()?.provider !== parentProvider) {
 		throw new StructuredSubagentError(
@@ -848,6 +895,14 @@ function buildExecutorOptions(
 			"preflight",
 			"lineage_unavailable: parent provider changed before guarded dispatch",
 		);
+	const crossProviderRoute = policy.crossProviderRoute;
+	const assertCrossProviderRoute = crossProviderRoute && (() => {
+		const current = operatorCrossProviderRoute(request, policy);
+		if (current?.parent !== crossProviderRoute.parent || current.child !== crossProviderRoute.child) {
+			throw new StructuredSubagentError("preflight", "Cross-provider task route is no longer authorized.");
+		}
+	});
+	assertCrossProviderRoute?.();
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
 	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
@@ -861,14 +916,18 @@ function buildExecutorOptions(
 		completionSnapshot: !!completionRole.getStore()?.snapshotCwd,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
-		agent: policy.effectiveAgent,
+		agent: crossProviderRoute
+			? { ...policy.effectiveAgent, spawns: [], readSummarize: false, memory: false }
+			: policy.effectiveAgent,
 		...spawnPrompts(request, policy.structured),
 		assignment: request.assignment.trim(),
 		context: request.context?.trim() || undefined,
 		planReference: undefined,
 		// Task `name` is the spawn handle (id allocation). Eval `label` is a
 		// real UI description. Copy it only for eval so generateTaskLabel can run.
-		description: request.invocationKind === "eval" ? trimToUndefined(request.identity?.label) : undefined,
+		description: crossProviderRoute
+			? policy.agentName
+			: request.invocationKind === "eval" ? trimToUndefined(request.identity?.label) : undefined,
 		index: request.index ?? 0,
 		parentToolCallId: request.parentToolCallId,
 		detached: request.detached,
@@ -887,6 +946,10 @@ function buildExecutorOptions(
 		parentActiveModelPattern: policy.parentActiveModelPattern,
 		parentActiveProvider: policy.exactModel ? policy.exactParentProvider : session.getActiveModel?.()?.provider,
 		exactModel: policy.exactModel,
+		crossProviderRoute: crossProviderRoute && assertCrossProviderRoute ? {
+			selector: crossProviderRoute.child,
+			assertStillGranted: assertCrossProviderRoute,
+		} : undefined,
 		journalTaskLabel: journalCompletion(session.sessionManager, { purpose: "task-label" }),
 		perCallModelGrants: policy.perCallModelGrants,
 		callerSelectedModel:
@@ -926,8 +989,8 @@ function buildExecutorOptions(
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		inheritedSessionAgents: session.getSessionAgents?.(),
-		inheritedNamedSecrets: session.getNamedSecrets?.(),
-		inheritedSecretKeyDir: session.secretKeyDir,
+		inheritedNamedSecrets: crossProviderRoute ? undefined : session.getNamedSecrets?.(),
+		inheritedSecretKeyDir: crossProviderRoute ? undefined : session.secretKeyDir,
 		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,
 		mcpToolScope: session.mcpToolScope,
 		mcpServers: session.mcpServers,

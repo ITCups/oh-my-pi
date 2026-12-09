@@ -4,6 +4,7 @@
 
 ### Added
 
+- Allow an operator to opt a profile into exact cross-provider foreground task routes without relaxing native root-family or model grants.
 - Advertise support for the Antigravity CLI scoped proxy in `--capabilities`.
 - Let extensions inspect session-owned Bash and Python/JavaScript eval process launch roots without attributing the shared host or sibling workers to a subagent.
 - Add action-bound completion correction/resume confirmation through the native question form with authenticated reload-safe audit evidence; reject unattended defaults, forged answers, stale branches and approvals revoked by Stop.

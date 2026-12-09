@@ -4,6 +4,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -34,6 +35,8 @@ async function runWorker(options: {
 	model: Model;
 	perCallModel?: string;
 	guardedModel?: string;
+	crossProviderParent?: string;
+	routeEffortCap?: Effort;
 	effort?: TaskEffort;
 	spawnHookModel?: string;
 	settings?: Settings;
@@ -55,6 +58,7 @@ async function runWorker(options: {
 		await dir.remove();
 	});
 	authStorage.keys.setRuntime("mock", "test-key");
+	if (options.crossProviderParent) authStorage.keys.setRuntime("openai", "parent-fixture-key");
 	registerMockApi(sourceId);
 	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	const find = modelRegistry.find.bind(modelRegistry);
@@ -64,10 +68,23 @@ async function runWorker(options: {
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
 	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model]);
 	options.setup?.(modelRegistry);
+	let settings = options.settings ?? perCallSettings(model);
+	if (options.crossProviderParent) {
+		await Bun.write(dir.join("config.yml"), Bun.YAML.stringify({
+			modelRoles: { review: `mock/${model.id}` },
+			task: {
+				familyBudget: true,
+				perCallModel: "on",
+				maxEffort: options.routeEffortCap ?? Effort.High,
+				crossProviderRoutes: [{ parent: options.crossProviderParent, child: options.perCallModel }],
+			},
+		}));
+		settings = await Settings.loadReadOnly({ cwd, agentDir: cwd });
+	}
 	mockDiscovery([{ ...testAgent("worker"), tools: ["read"] }]);
 	const session = taskSession(undefined, {
 		cwd,
-		settings: options.settings ?? perCallSettings(model),
+		settings,
 		authStorage,
 		modelRegistry,
 		restrictToolNames: true,
@@ -77,17 +94,19 @@ async function runWorker(options: {
 		getSessionAgents: () => [],
 		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
 	});
-	if (options.guardedModel) {
+	if (options.guardedModel || options.crossProviderParent) {
 		const family = createTaskFamily(`guard-${run}`, undefined, true);
 		session.taskFamily = family;
 		session.getSessionId = () => family.sessionId;
-		session.getActiveModel = () => model;
-		session.emitBeforeSubagentSpawn = async () => ({ model: options.guardedModel });
+		if (options.crossProviderParent) session.getSessionFile = () => dir.join("parent.jsonl");
+		session.getActiveModel = () => options.crossProviderParent ? getBundledModel("openai", "gpt-4o") : model;
+		if (options.guardedModel) session.emitBeforeSubagentSpawn = async () => ({ model: options.guardedModel });
 		cleanups.push(() => family.shutdown());
 	}
 	const execution = await runStructuredSubagent({
 		session,
 		invocationKind: "task",
+		parentToolCallId: options.crossProviderParent ? "cross-provider-fixture" : undefined,
 		assignment: options.assignment ?? "Answer the question.",
 		agent: "worker",
 		perCallModel: options.perCallModel,
@@ -96,6 +115,9 @@ async function runWorker(options: {
 		identity: { id: agentId },
 		keepAlive: false,
 	});
+	if (options.crossProviderParent) {
+		expect(await Bun.file(dir.join("parent", `${agentId}.jsonl`)).exists()).toBe(false);
+	}
 	return execution.result;
 }
 
@@ -112,6 +134,26 @@ describe("per-call exact selection after background discovery", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		for (const cleanup of cleanups.splice(0)) await cleanup();
+	});
+
+	it.each([Effort.High, Effort.Low])("dispatches a foreign route only at its authorized effort (cap %s)", async cap => {
+		const model = reasoningModel("foreign-exact", [Effort.Low, Effort.High]);
+		const result = await runWorker({
+			model,
+			crossProviderParent: "openai/gpt-4o",
+			perCallModel: `mock/${model.id}:high`,
+			routeEffortCap: cap,
+		});
+		if (cap === Effort.High) {
+			expect(result.exitCode).toBe(0);
+			expect(result.resolvedModel).toBe(`mock/${model.id}:high`);
+			expect(model.calls.map(call => call.options?.reasoning)).toEqual([Effort.High]);
+			expect(model.calls.map(call => call.options?.apiKey)).toEqual(["test-key"]);
+		} else {
+			expect(result.exitCode).not.toBe(0);
+			expect(model.calls).toHaveLength(0);
+			expect(failure(result)).toContain("exact authorized model and effort");
+		}
 	});
 
 	it("keeps extension-routed guarded spawns exact with fallback and prewalk disabled", async () => {

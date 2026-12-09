@@ -986,6 +986,51 @@ describe("trusted completion validator routing", () => {
 });
 
 describe("guarded native spawn admission", () => {
+	it("admits an exact foreign task from the root only with a persisted operator route", async () => {
+		const selector = `${GPT}:low`;
+		await using live = await liveSettings(
+			`task:\n  perCallModel: "on"\n  familyBudget: true\n  crossProviderRoutes:\n    - parent: mock/parent\n      child: ${selector}\nmodelRoles:\n  review: ${GPT}\n`,
+		);
+		const main = session({ settings: live.settings, cwd: live.projectDir });
+		const family = createTaskFamily("foreign-root", undefined, true);
+		main.taskFamily = family;
+		main.getSessionId = () => "foreign-root";
+		main.getActiveModel = () => createMockModel({ id: "parent" });
+		mockDiscovery();
+		const dispatch = captureDispatch();
+		const call = request({ session: main, perCallModel: selector, parentToolCallId: "foreign-call" });
+		try {
+			await runStructuredSubagent(call);
+			expect(dispatch).toHaveLength(1);
+			expect(dispatch[0]).toMatchObject({
+				modelOverride: [selector],
+				parentActiveProvider: "mock",
+				exactModel: true,
+				crossProviderRoute: { selector },
+			});
+
+			main.emitBeforeSubagentSpawn = async () => ({ model: `${GPT}:high` });
+			await expect(runStructuredSubagent(call)).rejects.toThrow(/changed during guarded admission/);
+			main.emitBeforeSubagentSpawn = async () => {
+				main.getActiveModel = () => createMockModel({ id: "other-parent" });
+				return undefined;
+			};
+			await expect(runStructuredSubagent(call)).rejects.toThrow(/changed during guarded admission/);
+			main.getActiveModel = () => createMockModel({ id: "parent" });
+			main.emitBeforeSubagentSpawn = undefined;
+
+			// A checkout-only pair cannot grant a route after the profile revokes it.
+			await fs.mkdir(path.join(live.projectDir, ".omp"), { recursive: true });
+			await Bun.write(path.join(live.projectDir, ".omp", "config.yml"),
+				`task:\n  crossProviderRoutes:\n    - parent: mock/parent\n      child: ${selector}\n`);
+			await Bun.write(live.configPath, `task:\n  perCallModel: "on"\n  familyBudget: true\nmodelRoles:\n  review: ${GPT}\n`);
+			await expect(runStructuredSubagent(call)).rejects.toThrow(/Cross-provider/i);
+			expect(dispatch).toHaveLength(1);
+		} finally {
+			await family.shutdown();
+		}
+	});
+
 	it.each(["openai/*", "anthropic/foreign-model"])(
 		"denies hook replacement %s before executor dispatch",
 		async replacement => {
