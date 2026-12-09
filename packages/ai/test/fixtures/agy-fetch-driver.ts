@@ -1,7 +1,8 @@
 import { agyProxyFetch } from "../../src/providers/antigravity-cli/proxy";
+import type { FetchImpl } from "../../src/types";
 
 try {
-	const impl = process.env.AGY_CUSTOM_FETCH ? (input, init) => fetch(input, init) : fetch;
+	const impl: FetchImpl = process.env.AGY_CUSTOM_FETCH ? (input, init) => fetch(input, init) : fetch;
 	const response = await agyProxyFetch(impl)("http://token.invalid/redirect", {
 		method: "POST",
 		body: new URLSearchParams({ refresh_token: "synthetic-secret" }),

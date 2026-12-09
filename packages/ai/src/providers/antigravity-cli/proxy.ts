@@ -68,11 +68,11 @@ async function scopedFetch(
 		target.protocol === "https:"
 			? await connectProxiedSocket(proxy, target.href, { signal, tls: { ALPNProtocols: ["http/1.1"] } })
 			: undefined;
-	const headers = new Headers(init?.headers);
+	const headers = Object.fromEntries(new Headers(init?.headers));
 	const options: http.RequestOptions = tunnel
 		? {
 				method: init?.method,
-				headers: Object.fromEntries(headers),
+				headers,
 				agent: false,
 				createConnection: () => tunnel,
 				signal,
@@ -83,13 +83,13 @@ async function scopedFetch(
 				port: gateway.port || undefined,
 				method: init?.method,
 				path: target.href,
-				headers: Object.fromEntries(headers),
+				headers,
 				signal,
 			};
 	if (!tunnel) {
-		options.headers = { ...options.headers, host: target.host };
+		headers.host = target.host;
 		if (gateway.username || gateway.password) {
-			options.headers["proxy-authorization"] =
+			headers["proxy-authorization"] =
 				`Basic ${Buffer.from(`${decodeURIComponent(gateway.username)}:${decodeURIComponent(gateway.password)}`).toString("base64")}`;
 		}
 	}

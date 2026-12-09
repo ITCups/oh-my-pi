@@ -123,7 +123,7 @@ async function run(overrides: Record<string, string> = {}) {
 			AGY_DUMMY_MARKER: marker,
 			PI_PROXY_ANTIGRAVITY_CLI: proxyUrl,
 			PI_AGY_PROXY_TUNNEL_CHECK_URL: tlsUrl,
-			PI_AGY_PROXY_DIRECT_CHECK_URL: `https://localhost:${tlsAddress.port}/direct`,
+			PI_AGY_PROXY_DIRECT_CHECK_URL: new URL("/direct", tlsUrl).href,
 			NODE_EXTRA_CA_CERTS: certFile,
 			HTTP_PROXY: "http://conflict.invalid:1",
 			HTTPS_PROXY: "http://conflict.invalid:1",
