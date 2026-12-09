@@ -81,7 +81,8 @@ export async function runBoundedExperiment(input: BoundedExperimentRequest): Pro
 				maxHttpAttempts: 1,
 				signal: AbortSignal.any([deadline, ...(options?.signal ? [options.signal] : [])]),
 				fetch: async (resource, init) => {
-					const request = new Request(resource, init);
+					const request =
+						resource instanceof Request ? new Request(resource, init) : new Request(String(resource), init);
 					if (request.url !== requestUrl || request.method !== "POST") throw new Error("Transport target refused");
 					deadline.throwIfAborted();
 					if (requests >= 1) throw new Error("Experiment request budget exhausted; automatic retries refused");

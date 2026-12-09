@@ -6,7 +6,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { CustomMessage } from "../session/messages";
 import type { ToolSession } from "../tools";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { ToolError } from "../tools/tool-errors";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
@@ -96,6 +96,8 @@ export interface WorkPoolCreateOptions {
 	context?: string;
 	customTools?: CustomTool[];
 	nestedBenefit?: TaskNestedBenefit;
+	/** Per-pool override of `eval.workpool.freshAgents`; omitted reads the setting at creation. */
+	freshAgents?: boolean;
 }
 
 interface TurnOutcome {
@@ -143,7 +145,7 @@ export class WorkPool {
 		this.context = options.context;
 		this.nestedBenefit = options.nestedBenefit;
 		this.customTools = options.customTools ?? [];
-		this.freshAgents = cfgEvalWorkpoolFreshAgents.get(session.settings);
+		this.freshAgents = options.freshAgents ?? cfgEvalWorkpoolFreshAgents.get(session.settings);
 		if (!session.asyncJobManager) {
 			throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		}
@@ -402,7 +404,7 @@ export class WorkPool {
 							workPoolYieldItems,
 							keepAlive: true,
 							retainArtifacts: true,
-							enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+							enableIrc: isSessionIrcEnabled(this.session),
 							signal,
 							onProgress,
 						});

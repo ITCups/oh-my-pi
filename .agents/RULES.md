@@ -8,6 +8,8 @@ All work in this project MUST be performed in dedicated task worktrees under `.w
 
 Confirm concrete guidance changes before writing `AGENTS.md` or its `.agents/` companions.
 
+- Publish verified fork binaries to Project Hub's Release Store via `python3 scripts/publish_hub_release.py --artifact <build-path>` (use `--dry-run` to stage locally) — enforces Git upstream sync, monotonic `X.Y.Z` version guards, and `--git-commit` provenance. Never bypass monotonic version conflict (`HTTP 409`) guards.
+
 ## GitHub
 
 - Before posting a GitHub comment or creating an issue, MUST show the target and proposed text and obtain user confirmation. An explicit instruction to post supplied text to a specified target already counts as confirmation.

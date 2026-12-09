@@ -1,12 +1,16 @@
-import { isRetryableError, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils";
+import { hasTransientErrnoCode, isRetryableError, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils";
 import { getHeadersFromError, getShouldRetryFromHeaders } from "../utils/retry-after";
 import {
 	ALIYUN_MM_GATEWAY_PATTERN,
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
+	Flag,
+	is,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
 	isUsageLimit,
+	MALFORMED_RESPONSE_FINISH_PATTERN,
+	retriable,
 	status,
 	TRANSIENT_TRANSPORT_PATTERN,
 } from "./flags";
@@ -52,6 +56,15 @@ export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	if (classifyNetworkCause(error)?.kind === "tls") return false;
 	if (isUsageLimit(error)) return false;
+	if (
+		"errorId" in error &&
+		typeof error.errorId === "number" &&
+		(is(error.errorId, Flag.RetriesExhausted) ||
+			is(error.errorId, Flag.ContentBlocked) ||
+			is(error.errorId, Flag.PayloadRejected))
+	) {
+		return false;
+	}
 	const verdict = getShouldRetryFromHeaders(getHeadersFromError(error));
 	if (verdict !== undefined) return verdict;
 	const httpStatus = status(error);
@@ -66,11 +79,17 @@ export function isProviderRetryableError(error: unknown): boolean {
 		isTransientTransportMessage(msg) ||
 		isTransientConnectionError(error) ||
 		TRANSIENT_TRANSPORT_PATTERN.test(msg) ||
+		MALFORMED_RESPONSE_FINISH_PATTERN.test(error.message) ||
 		CODEX_HTTP_BODY_READ_ERROR_PATTERN.test(msg) ||
 		PROVIDER_TRANSIENT_EXTRA_PATTERN.test(msg) ||
 		isTransientStreamParseError(error) ||
 		isTransientStreamDropError(error) ||
-		isRetryableStreamEnvelopeError(error)
+		isRetryableStreamEnvelopeError(error) ||
+		hasTransientErrnoCode(error) ||
+		("errorId" in error &&
+			typeof error.errorId === "number" &&
+			is(error.errorId, Flag.Transient) &&
+			retriable(error.errorId))
 	) {
 		return true;
 	}

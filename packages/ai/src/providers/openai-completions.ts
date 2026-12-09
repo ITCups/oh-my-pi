@@ -1,5 +1,6 @@
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { LifecycleObserver } from "./lifecycle-observer";
-import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -82,6 +83,7 @@ import {
 	type StreamMarkupHealingEvent,
 } from "../utils/stream-markup-healing";
 import { isForcedToolChoice, mapToOpenAICompletionsToolChoice } from "../utils/tool-choice";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import type {
 	ChatCompletionAssistantMessageParam,
 	ChatCompletionChunk,
@@ -100,6 +102,7 @@ import {
 	createOpenAIReasoningEffortFallbackKey,
 	createOpenAIReasoningEffortFallbackState,
 	getOpenAIReasoningEffortFallback,
+	isTemplateKwargReasoningEffortRenderFailure,
 	type OpenAIReasoningEffortFallback,
 	type OpenAIReasoningEffortFallbackState,
 	rememberOpenAIReasoningEffortFallback,
@@ -107,6 +110,7 @@ import {
 } from "./openai-reasoning-fallback";
 import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
+import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { getNativeFinishReasonError } from "./native-finish-reason";
 import {
 	applyChatCompletionsReasoningParams,
@@ -142,10 +146,12 @@ import {
 	withOpenAIPromptCacheBreakpoint,
 	openAIRawSseObserver,
 	withStainlessTimeout,
+	wrapToolResultAsJson,
 } from "./openai-shared";
 import {
 	collectDeclaredToolNames,
 	completionsSendsOwnThinking,
+	type DemotedReasoningOptions,
 	isSameModelTurn,
 	transformMessages,
 } from "./transform-messages";
@@ -154,7 +160,7 @@ import {
 	joinTextWithImagePlaceholder,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
-import { createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
+import { applyFinalizeResult, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 export { applyOpenRouterRoutingVariant } from "./openai-shared";
 
@@ -1155,11 +1161,16 @@ const streamOpenAICompletionsOnce = (
 						body: params,
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: requestFetch,
 						// Transient 408/429/5xx get Retry-After-aware transport retries.
 						// The first-event watchdog above aborts `requestSignal`, which
 						// bounds every attempt and backoff sleep — retries cannot
 						// extend the deadline.
+						// The kwargs-effort template render crash is deterministic: surface
+						// it at once so the strip-kwarg fallback re-encodes the request.
+						shouldRetryResponse: (response, bodyText) =>
+							!isTemplateKwargReasoningEffortRenderFailure(params, response.status, bodyText),
 						onSseEvent: rawSseObserver,
 						onDoneSentinel: () => {
 							sawDoneSentinel = true;
@@ -1553,6 +1564,18 @@ const streamOpenAICompletionsOnce = (
 			/** Server-declared repetition stop; classified after the finalization sweep. */
 			let repetitionStop: string | undefined;
 			let nativeFinishError: string | undefined;
+			const reportsCopilotAiu = resolveCatalogPolicy(model).reportsAiu === true;
+			let sawFinishReason = false;
+			/** Copilot billing frame read so far: a later usage payload replaces `output.usage`, so it is re-attached. */
+			let copilotAiu: AssistantMessage["usage"]["aiu"];
+			// Only a reply that finished successfully is complete without its frame. After a failed finish
+			// nothing is swallowed: a late error chunk still carries its status to the retry logic.
+			const awaitingCopilotUsage = () =>
+				reportsCopilotAiu &&
+				sawFinishReason &&
+				!copilotAiu &&
+				output.stopReason !== "error" &&
+				output.stopReason !== "aborted";
 			const applyUsagePayload = (rawUsage: object): void => {
 				output.usage = parseChunkUsage(
 					rawUsage,
@@ -1561,8 +1584,21 @@ const streamOpenAICompletionsOnce = (
 					output.timestamp,
 					parseFireworksCachedPromptTokens(responseHeaders),
 				);
+				if (copilotAiu) output.usage.aiu = copilotAiu;
 				sawUsagePayload = true;
 				awaitTrailingUsageDetails = !hasPositiveCacheReadTokenField(rawUsage);
+			};
+			// Copilot reports the per-request AI-credit charge as a top-level `copilot_usage` field of the
+			// chunk that finishes the response (or of the trailing usage-only chunk). Gemini repeats an
+			// all-zero placeholder on every earlier chunk, so the frame is only read once the reply is
+			// complete: taken earlier, a reply cut off mid-stream would record zero credits instead of an
+			// unknown charge. The field is Copilot-specific, so a finish-chunk frame is recorded on any
+			// row whose host sends one; `reports-aiu` only decides whether a finished reply without one
+			// counts as unknown spend and waits for a trailing usage-only chunk. Unmarked rows add no
+			// billing wait, but still read a trailing frame if the existing token-usage drain reaches it.
+			const applyCopilotUsage = (source: unknown): void => {
+				applyCopilotUsageFrame(output.usage, source);
+				copilotAiu = output.usage.aiu ?? copilotAiu;
 			};
 			const timedOpenaiStream = iterateWithIdleTimeout(openaiStream, {
 				idleTimeoutMs,
@@ -1584,7 +1620,28 @@ const streamOpenAICompletionsOnce = (
 				onGraceEnd: () => requestAbortController.abort(),
 				awaitDrainOnReturn: options?.waitForTerminalDrain,
 			});
-			for await (const chunk of terminalAwareStream) {
+			// A read failure while only the billing frame is outstanding (response body reset, a
+			// stalled read) ends the wait instead of failing a reply that is already complete; the
+			// reply is then reported as unknown spend, exactly as when the frame never arrives. This is
+			// the rejected-`next()` twin of the late error chunk below. Before a finish, after a failed
+			// finish, and for a caller cancellation the failure is rethrown.
+			const billingWaitAwareStream = {
+				async next() {
+					try {
+						return await terminalAwareStream.next();
+					} catch (error) {
+						if (!awaitingCopilotUsage() || abortTracker.getLocalAbortReason() || abortTracker.wasCallerAbort()) {
+							throw error;
+						}
+						return { done: true as const, value: undefined };
+					}
+				},
+				return: (value?: undefined) => terminalAwareStream.return(value),
+				[Symbol.asyncIterator]() {
+					return this;
+				},
+			};
+			for await (const chunk of billingWaitAwareStream) {
 				lifecycle?.chunk();
 				if (!chunk || typeof chunk !== "object") continue;
 				// Rate-limit/overload bodies sent inside an HTTP 200 stream (Azure,
@@ -1601,9 +1658,15 @@ const streamOpenAICompletionsOnce = (
 				// a credential. Envelopes that are not a recognised throttle return
 				// `undefined` and keep their pre-existing handling.
 				const inBand = AIError.createInBandProviderError(chunk);
-				if (inBand) throw inBand;
-				const streamError = createOpenAICompletionsStreamError(chunk, model.provider);
-				if (streamError) throw streamError;
+				const streamError = inBand ?? createOpenAICompletionsStreamError(chunk, model.provider);
+				// A reply that already finished and is only waiting for its billing frame is
+				// complete: a late error chunk ends that wait instead of failing the turn (the
+				// reply is then reported as unknown spend). An error before the finish, or after a
+				// failed one, still throws.
+				if (streamError) {
+					if (awaitingCopilotUsage()) break;
+					throw streamError;
+				}
 
 				// OpenAI documents ChatCompletionChunk.id as the unique chat completion identifier,
 				// and each chunk in a streamed completion carries the same id.
@@ -1630,7 +1693,11 @@ const streamOpenAICompletionsOnce = (
 					// of waiting for `[DONE]`/close from hosts that never send either.
 					// `iterateWithTerminalGrace` drains the tail in the background so
 					// compliant hosts still get to relay `[DONE]` before the socket closes.
-					if (streamFinishedAt !== undefined && sawUsagePayload) break;
+					// The usage payload is already applied above. Only an explicit finish
+					// makes a no-choice chunk eligible for Copilot billing.
+					// A frame is never expected after the trailing usage chunk: that chunk closes the stream.
+					if (sawFinishReason) applyCopilotUsage(chunk);
+					if (streamFinishedAt !== undefined && sawUsagePayload && (chunk.usage || !awaitingCopilotUsage())) break;
 					continue;
 				}
 
@@ -1641,6 +1708,10 @@ const streamOpenAICompletionsOnce = (
 					}
 				}
 
+				if (choice.finish_reason) {
+					sawFinishReason = true;
+					applyCopilotUsage(chunk);
+				}
 				// A server-declared repetition stop completes the response, so it takes
 				// the same terminal bookkeeping a `finish_reason` chunk would. The
 				// classification itself is deferred to just before the error checks
@@ -1980,7 +2051,15 @@ const streamOpenAICompletionsOnce = (
 				// If usage arrived on the finish chunk without cache-read fields,
 				// keep draining through the grace window for vLLM-style trailing
 				// usage details instead of finalizing the incomplete accounting.
-				if (streamFinishedAt !== undefined && sawUsagePayload && !awaitTrailingUsageDetails) break;
+				// Keep the existing grace window open for a pending billing frame
+				// even if token usage on the finish chunk is already complete.
+				if (
+					streamFinishedAt !== undefined &&
+					sawUsagePayload &&
+					!awaitTrailingUsageDetails &&
+					!awaitingCopilotUsage()
+				)
+					break;
 			}
 
 			if (streamMarkupHealing) {
@@ -2116,6 +2195,7 @@ const streamOpenAICompletionsOnce = (
 
 			output.errorMessage = undefined;
 			lifecycle?.end(true);
+			markMissingCopilotUsageFrame(model, output);
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			lifecycle?.end(false);
@@ -2139,6 +2219,10 @@ const streamOpenAICompletionsOnce = (
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
 			const failure = rawMetadata ? { ...result, message: `${result.message}\n${rawMetadata}` } : result;
+			// Applied first so the billing-frame bookkeeping sees the final finish state; `failStream`
+			// re-applies the same values.
+			applyFinalizeResult(output, failure);
+			markMissingCopilotUsageFrame(model, output);
 			failStream(stream, output, failure, startTime, firstTokenTime);
 		}
 	})();
@@ -2373,14 +2457,12 @@ function buildParams(
 	// OpenAI proprietary reasoning models (o-series, gpt-5+) reject explicit
 	// sampling params with a 400 on every serving host (#5606).
 	if (initialCompat.supportsSamplingParams) {
-		if (options?.temperature !== undefined) {
-			params.temperature = options.temperature;
-		}
-		if (options?.topP !== undefined) {
-			params.top_p = options.topP;
-		}
-		if (options?.topK !== undefined) {
-			params.top_k = options.topK;
+		if (options?.temperature !== undefined || options?.topP !== undefined || options?.topK !== undefined) {
+			const allowed = resolveOpenAISamplingParameters(model, initialCompat.samplingParameters);
+			if (options.temperature !== undefined && allowed.includes("temperature"))
+				params.temperature = options.temperature;
+			if (options.topP !== undefined && allowed.includes("top_p")) params.top_p = options.topP;
+			if (options.topK !== undefined && allowed.includes("top_k")) params.top_k = options.topK;
 		}
 		if (options?.minP !== undefined) {
 			params.min_p = options.minP;
@@ -2511,7 +2593,10 @@ function buildParams(
 				.filter((tool): tool is Extract<ChatCompletionTool, { type: "function" }> => tool.type === "function")
 				.map(tool => tool.function)
 		: [];
-	const messages = convertMessages(model, context, compat, emittedTools);
+	const messages = convertMessages(model, context, compat, emittedTools, {
+		omitDemotedReasoning: options?.omitDemotedReasoning,
+		relocateDemotedReasoning: options?.relocateDemotedReasoning,
+	});
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
@@ -2742,6 +2827,7 @@ export function convertMessages(
 	context: Context,
 	compat: ResolvedOpenAICompat,
 	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
+	options?: DemotedReasoningOptions,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 
@@ -2761,6 +2847,7 @@ export function convertMessages(
 			duplicateToolCallIdSuffixPrefix,
 			targetCompat: compat,
 			declaredToolNames,
+			...options,
 		},
 	);
 
@@ -3204,9 +3291,12 @@ export function convertMessages(
 						: hasImages
 							? "(see attached image)"
 							: "";
+				const rawToolContent = toolResultContent.toWellFormed();
 				const toolResultMsg: OpenAICompletionsToolMessageParam = {
 					role: "tool",
-					content: toolResultContent.toWellFormed(),
+					content: compat.wrapToolResultJson
+						? wrapToolResultAsJson(rawToolContent, toolMsg.isError)
+						: rawToolContent,
 					tool_call_id: normalizeMistralToolId(resolvedToolCallId, compat.requiresMistralToolIds),
 				};
 				if (compat.requiresToolResultName && toolMsg.toolName) {
@@ -3428,6 +3518,8 @@ function mapStopReason(reason: ChatCompletionChunk.Choice["finish_reason"] | str
 			return { stopReason: "stop" };
 		case "length":
 		case "max_tokens":
+		// Mistral: the model hit its context limit.
+		case "model_length":
 			return { stopReason: "length" };
 		case "function_call":
 		case "tool_calls":

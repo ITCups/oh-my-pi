@@ -16,8 +16,20 @@ test("listAllSessionsForPicker deduplicates shared trustedStores roots and sessi
 		fs.writeFileSync(
 			file,
 			[
-				JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: "2026-12-05T10:00:00.000Z", cwd: "/tmp/project" }),
-				JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-12-05T10:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "hello dedup" }] } }),
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: sessionId,
+					timestamp: "2026-12-05T10:00:00.000Z",
+					cwd: "/tmp/project",
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "m1",
+					parentId: null,
+					timestamp: "2026-12-05T10:00:01.000Z",
+					message: { role: "user", content: [{ type: "text", text: "hello dedup" }] },
+				}),
 			].join("\n") + "\n",
 		);
 

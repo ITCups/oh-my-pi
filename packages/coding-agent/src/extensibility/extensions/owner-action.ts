@@ -71,7 +71,7 @@ export function createOwnerActionDialog(
 		{
 			claimKeys: options.claimKeys,
 			releaseKeys: options.releaseKeys,
-			onSubmit: data => finish(data.decision === "approve"),
+			onSubmit: result => finish(result.data.decision === "approve"),
 			onTimeout: () => finish(false),
 			onCancel: () => finish(false),
 		},

@@ -12,8 +12,7 @@ export function brokerNative(): BrokerNativeApi {
 		process.platform === "win32"
 			? process.env.ATLAS_WINDOWS_BROKER_API || process.env.ATLAS_BROKER_API
 			: process.env.ATLAS_BROKER_API;
-	if (!api || !path.isAbsolute(api))
-		throw new Error("Explicit terminal broker API required");
+	if (!api || !path.isAbsolute(api)) throw new Error("Explicit terminal broker API required");
 	return createRequire(import.meta.url)(api) as BrokerNativeApi;
 }
 

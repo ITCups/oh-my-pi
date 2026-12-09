@@ -49,28 +49,49 @@ async function run(
 	return { executed, result: results[0] };
 }
 
+interface InvocationDetails {
+	observability_invocation?: {
+		invocation_id?: string;
+		name?: string;
+		responsibility?: string;
+		evidence_basis?: string;
+		failure_code?: string;
+		invocation_kind?: string;
+		contract_sha256?: string;
+	};
+	observability_invocation_success?: {
+		invocation_kind?: string;
+		contract_sha256?: string;
+		state?: string;
+	};
+}
+
+function detailsOf(result: ToolResultMessage): InvocationDetails | undefined {
+	return result.details as InvocationDetails | undefined;
+}
+
 test("original invalid invocation carries structural proof but legitimate execution errors do not", async () => {
 	const wrong = await run({ bogus: 42 });
 	expect(wrong.executed).toEqual([]);
 	expect(wrong.result.isError).toBe(true);
-	expect(wrong.result.details.observability_invocation).toMatchObject({
+	expect(detailsOf(wrong.result)?.observability_invocation).toMatchObject({
 		invocation_id: "attempt",
 		responsibility: "agent",
 		evidence_basis: "validation",
 		failure_code: "invalid_arguments",
 	});
-	expect(wrong.result.details.observability_invocation.contract_sha256).toMatch(/^[a-f0-9]{64}$/);
+	expect(detailsOf(wrong.result)?.observability_invocation?.contract_sha256).toMatch(/^[a-f0-9]{64}$/);
 	const legitimate = await run({ value: "valid" });
 	expect(legitimate.executed).toEqual(["valid"]);
 	expect(legitimate.result.isError).toBe(true);
-	expect(legitimate.result.details?.observability_invocation).toBeUndefined();
+	expect(detailsOf(legitimate.result)?.observability_invocation).toBeUndefined();
 });
 
 test("a hook introducing invalid arguments is not blamed on the agent", async () => {
 	const revised = await run({ value: "valid" }, async () => ({ args: { bogus: 42 } }));
 	expect(revised.executed).toEqual([]);
 	expect(revised.result.isError).toBe(true);
-	expect(revised.result.details?.observability_invocation).toBeUndefined();
+	expect(detailsOf(revised.result)?.observability_invocation).toBeUndefined();
 });
 
 test("MCP and process schema mistakes retain kind and a matching successful contract", async () => {
@@ -84,14 +105,14 @@ test("MCP and process schema mistakes retain kind and a matching successful cont
 			const wrong = await run({ bogus: 42 }, undefined, name);
 			const corrected = await run({ value: "valid" }, undefined, name, true);
 			expect(wrong.executed).toEqual([]);
-			expect(wrong.result.details.observability_invocation.invocation_kind).toBe(kind);
+			expect(detailsOf(wrong.result)?.observability_invocation?.invocation_kind).toBe(kind);
 			expect(corrected.result.isError).not.toBe(true);
-			expect(corrected.result.details.observability_invocation_success).toMatchObject({
+			expect(detailsOf(corrected.result)?.observability_invocation_success).toMatchObject({
 				invocation_kind: kind,
-				contract_sha256: wrong.result.details.observability_invocation.contract_sha256,
+				contract_sha256: detailsOf(wrong.result)?.observability_invocation?.contract_sha256,
 				state: "success",
 			});
-			expect(corrected.result.details?.observability_invocation).toBeUndefined();
+			expect(detailsOf(corrected.result)?.observability_invocation).toBeUndefined();
 		}
 	} finally {
 		if (previous === undefined) delete process.env.PI_TOOL_MUTATION_METRICS;
@@ -103,7 +124,7 @@ test("unknown model-authored tool names carry dispatch evidence without executin
 	const missing = await run({}, undefined, "missing_tool", false, false);
 	expect(missing.executed).toEqual([]);
 	expect(missing.result.isError).toBe(true);
-	expect(missing.result.details.observability_invocation).toMatchObject({
+	expect(detailsOf(missing.result)?.observability_invocation).toMatchObject({
 		invocation_id: "attempt",
 		name: "missing_tool",
 		failure_code: "unknown_tool",

@@ -14,7 +14,11 @@ const roots = new Map<string, Map<string, SessionProcessRoot>>();
 let bootId: string | undefined;
 
 /** Synchronous identity read at the native launch boundary, before a short-lived PID can be reused. */
-export function observeSessionProcess(session: string | undefined, pid: number, source: SessionProcessRoot["source"]): void {
+export function observeSessionProcess(
+	session: string | undefined,
+	pid: number,
+	source: SessionProcessRoot["source"],
+): void {
 	if (!session || !Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return;
 	let start: string | null = null;
 	let parentPid: number | null = null;
@@ -44,7 +48,8 @@ export function observeSessionProcess(session: string | undefined, pid: number, 
 		roots.set(session, records);
 	}
 	const key = `${pid}:${start}`;
-	if (!records.has(key)) records.set(key, { pid, start, parentPid, parentStart, source, observedAt: Date.now() / 1000 });
+	if (!records.has(key))
+		records.set(key, { pid, start, parentPid, parentStart, source, observedAt: Date.now() / 1000 });
 	if (records.size > 256) records.delete(records.keys().next().value!);
 }
 
@@ -64,9 +69,12 @@ export function watchSessionProcesses(session: string | undefined, probe: () => 
 	sample();
 	const timer = setInterval(sample, 100);
 	timer.unref();
-	return () => { sample(); clearInterval(timer); };
+	return () => {
+		sample();
+		clearInterval(timer);
+	};
 }
 
 export function sessionProcessRoots(session: string): SessionProcessRoot[] {
-	return [...roots.get(session)?.values() ?? []].map(root => ({ ...root }));
+	return [...(roots.get(session)?.values() ?? [])].map(root => ({ ...root }));
 }

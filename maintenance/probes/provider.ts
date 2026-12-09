@@ -146,7 +146,7 @@ try {
     dispatched = true;
     return new Response(null, {status: 204});
   }, {preconnect: () => {}});
-  const attempt = isolated.sse(original, controlledFetch);
+  const attempt = isolated.sse(JSON.stringify(original), controlledFetch);
   await attempt.fetch("http://127.0.0.1");
   assert.equal(dispatched, true, "Do not wait for diagnostic handlers before network dispatch");
   assert.deepEqual(original, {input: ["unchanged"]});

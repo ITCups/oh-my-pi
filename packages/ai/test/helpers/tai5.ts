@@ -22,6 +22,8 @@ export const CHATGPT_BACKEND = "https://chatgpt.com/backend-api";
 const PROXY_ENV_KEYS = [
 	"PI_PROXY",
 	"PI_PROXY_CODEX_PROXY_TEST",
+	"HTTP_PROXY",
+	"http_proxy",
 	"HTTPS_PROXY",
 	"https_proxy",
 	"ALL_PROXY",
@@ -42,7 +44,7 @@ export function installCodexTestHooks(): void {
 	beforeEach(() => {
 		for (const key of PROXY_ENV_KEYS) delete Bun.env[key];
 		__resetProxyCache();
-		tempDir = piUtils.TempDir.createSync("@pi-codex-stream-");
+		tempDir = piUtils.TempDir.createSync("pi-codex-stream-");
 		piUtils.setAgentDir(tempDir.path());
 		vi.spyOn(piUtils, "getInstallId").mockReturnValue(TEST_INSTALLATION_ID);
 	});
