@@ -31,6 +31,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 
+import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
@@ -49,6 +50,7 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
+import { taskResult, useJobManagers } from "../helpers/Ucodingagen10";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
@@ -986,6 +988,71 @@ describe("trusted completion validator routing", () => {
 });
 
 describe("guarded native spawn admission", () => {
+	const createManager = useJobManagers();
+
+	it.each(["normal", "streamed"] as const)("runs approved foreign tasks inline in %s batches", async mode => {
+		const selector = `${GPT}:low`;
+		await using live = await liveSettings(
+			JSON.stringify({
+				task: {
+					familyBudget: true,
+					perCallModel: "on",
+					crossProviderRoutes: [{ parent: "mock/parent", child: selector }],
+				},
+				modelRoles: { review: GPT },
+			}),
+		);
+		const manager = createManager();
+		const family = createTaskFamily("default-foreign-root", undefined, true);
+		const main = session({ settings: live.settings, cwd: live.projectDir });
+		main.taskFamily = family;
+		main.asyncJobManager = manager;
+		main.getSessionId = () => family.sessionId;
+		main.getActiveModel = () => createMockModel({ id: "parent" });
+		main.getActiveModelString = () => "mock/parent";
+		mockDiscovery({ ...AGENT, model: ["mock/parent"] });
+		const ordinaryStarted = Promise.withResolvers<void>();
+		const dispatch = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			if (options.id === "Ordinary") ordinaryStarted.resolve();
+			return taskResult(options.id!, options.agent.name, {
+				output: options.crossProviderRoute?.selector ?? options.modelOverride?.[0],
+			});
+		});
+		try {
+			const tool = await TaskTool.create(main);
+			const args = {
+				context: "Independent work.",
+				tasks: [
+					{ name: "Ordinary", agent: "worker", task: "Check." },
+					{ name: "Foreign", agent: "worker", task: "Review.", model: selector },
+				],
+			};
+			const id = "default-foreign-call";
+			if (mode === "streamed") {
+				const launch = await tool.speculation.stream.open({
+					coordinator: { authorizeLaunch: async () => ({ allowed: true }) },
+					parentToolCallId: id,
+				});
+				if (!launch) throw new Error("expected a task launch session");
+				const toolCall = { type: "toolCall" as const, id, name: "task", arguments: args };
+				const json = JSON.stringify(args);
+				launch.update(toolCall, json.slice(0, json.indexOf('{"name":"Foreign"')));
+				await ordinaryStarted.promise;
+				expect(dispatch.mock.calls.map(([options]) => options.id)).toEqual(["Ordinary"]);
+				launch.update(toolCall, json);
+			}
+			const result = await tool.execute(id, args);
+			await manager.getJob("Ordinary")?.promise;
+			await manager.getJob("Foreign")?.promise;
+			expect(result.details?.results.map(({ id, output }) => [id, output])).toEqual([["Foreign", selector]]);
+			expect(manager.getJob("Ordinary")?.status).toBe("completed");
+			expect(manager.getJob("Foreign")).toBeUndefined();
+			expect(dispatch.mock.calls.map(([options]) => options.id).sort()).toEqual(["Foreign", "Ordinary"]);
+		} finally {
+			await family.shutdown();
+		}
+	});
+
 	it("admits an exact foreign task from the root only with a persisted operator route", async () => {
 		const selector = `${GPT}:low`;
 		await using live = await liveSettings(
@@ -1008,6 +1075,9 @@ describe("guarded native spawn admission", () => {
 				exactModel: true,
 				crossProviderRoute: { selector },
 			});
+
+			await expect(runStructuredSubagent({ ...call, detached: true })).rejects.toThrow(/Cross-provider/i);
+			await expect(runStructuredSubagent({ ...call, speculative: true })).rejects.toThrow(/Cross-provider/i);
 
 			main.emitBeforeSubagentSpawn = async () => ({ model: `${GPT}:high` });
 			await expect(runStructuredSubagent(call)).rejects.toThrow(/changed during guarded admission/);

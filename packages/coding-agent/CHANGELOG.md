@@ -29,6 +29,7 @@
 
 ### Fixed
 
+- Run operator-approved cross-provider task calls in the foreground even when background tasks are enabled.
 - Preserve exclusive native history lease ownership and rollback state on failed adoption in `SessionManager`.
 - Drain aborted foreground bash commands during session disposal when ownership keys omit the `native-owner:` prefix.
 - Avoid exhausting memory when selective commit drafts encounter oversized files, while preserving whole-file snapshots and Git clean filters.

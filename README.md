@@ -321,7 +321,7 @@ Core tools live in the same namespace as `read` and `bash`. Pin the active set w
 
 **Coordination**
 
-- `task` — fan out subagents in parallel, optionally workspace-isolated.
+- `task` — fan out subagents in parallel, optionally workspace-isolated. [Operator-approved cross-provider tasks](docs/task-agent-discovery.md#opt-in-cross-provider-foreground-tasks) run in the foreground without disabling background tasks.
 - `wait` — block until the next background result, peer message, or steering interrupt; message peers and control jobs via `agent://` and `proc://`.
 - `todo` — ordered mutations over the session todo list with phase tracking.
 - `ask` — HTML form follow-ups (radios, checkboxes, selects, text) for interactive runs.

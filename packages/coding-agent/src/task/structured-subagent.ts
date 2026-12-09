@@ -215,6 +215,8 @@ export interface StructuredSubagentRequest {
 	index?: number;
 	parentToolCallId?: string;
 	detached?: boolean;
+	/** An uncommitted streamed task item cannot use an operator cross-provider route. */
+	speculative?: boolean;
 	invokedAt?: number;
 	acquiredAt?: number;
 	isolation?: StructuredSubagentIsolationControls;
@@ -256,6 +258,8 @@ export interface EffectiveSubagentPolicy {
 	agentName: string;
 	agent: AgentDefinition;
 	effectiveAgent: AgentDefinition;
+	/** Scheduling hint only. Native dispatch must still admit the foreground run and recheck its route. */
+	requiresForeground: boolean;
 	modelOverride?: string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
@@ -631,6 +635,14 @@ export async function resolveEffectiveSubagentPolicy(
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
+	const family = request.session.taskFamily;
+	const requiresForeground =
+		!!perCallModelGrants &&
+		!!family?.budget &&
+		family.depth === 0 &&
+		family.sessionId === family.rootSessionId &&
+		family.rootSessionId === request.session.getSessionId?.() &&
+		operatorCrossProviderPair(request) !== undefined;
 	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
 	const modelResolution = {
 		requestModel: request.model,
@@ -660,6 +672,7 @@ export async function resolveEffectiveSubagentPolicy(
 		agentName,
 		agent,
 		effectiveAgent,
+		requiresForeground,
 		modelOverride,
 		modelRole,
 		serviceTierOverride,
@@ -683,6 +696,18 @@ export async function resolveEffectiveSubagentPolicy(
 	};
 }
 
+/** Exact configured pair shared by scheduling and the authoritative spawn check. */
+function operatorCrossProviderPair(request: StructuredSubagentRequest): EffectiveSubagentPolicy["crossProviderRoute"] {
+	const { session } = request;
+	if (request.invocationKind !== "task" || cfgOffline.get(session.settings)) return undefined;
+	const model = session.getActiveModel?.();
+	const parent = model && parentModelGrantPattern(model);
+	const child = request.perCallModel?.trim();
+	return parent && child && crossProviderTaskRoutes(session.settings, parent).includes(child)
+		? { parent, child }
+		: undefined;
+}
+
 /** Only explicit, foreground task items admitted by the native root family can use the opt-in. */
 function operatorCrossProviderRoute(
 	request: StructuredSubagentRequest,
@@ -695,19 +720,13 @@ function operatorCrossProviderRoute(
 		identity.depth !== 1 ||
 		identity.parentSessionId !== identity.rootSessionId ||
 		identity.parentSessionId !== session.getSessionId?.() ||
-		request.invocationKind !== "task" ||
 		!request.parentToolCallId ||
 		request.detached ||
+		request.speculative ||
 		!policy.perCallModelGrants ||
-		Object.hasOwn(cfgTaskAgentModelOverrides.get(session.settings), policy.agentName) ||
-		cfgOffline.get(session.settings)
+		Object.hasOwn(cfgTaskAgentModelOverrides.get(session.settings), policy.agentName)
 	) return undefined;
-	const model = session.getActiveModel?.();
-	const parent = model && parentModelGrantPattern(model);
-	const child = request.perCallModel?.trim();
-	return parent && child && crossProviderTaskRoutes(session.settings, parent).includes(child)
-		? { parent, child }
-		: undefined;
+	return operatorCrossProviderPair(request);
 }
 
 /**

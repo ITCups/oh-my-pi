@@ -494,6 +494,15 @@ interface SyncSpawnRef {
 	preAllocatedId?: string;
 }
 
+interface SpawnLaunch {
+	toolCallId: string;
+	params: TaskParams;
+	index: number;
+	agentId?: string;
+	detached: boolean;
+	speculative?: boolean;
+}
+
 /** Merged view of a sync spawn set's payloads: joined text plus flattened results/usage/paths. */
 interface MergedSyncPayloads {
 	contentParts: string[];
@@ -1010,13 +1019,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/** Start one spawn's subagent run behind the session semaphore. */
-	#launch(spawn: {
-		toolCallId: string;
-		params: TaskParams;
-		index: number;
-		agentId?: string;
-		detached: boolean;
-	}): SpawnRun {
+	#launch(spawn: SpawnLaunch): SpawnRun {
 		const { agentId } = spawn;
 		const onWakeJob =
 			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
@@ -1024,13 +1027,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			this.#permit,
 			run =>
 				this.#runSpawn(
-					spawn.toolCallId,
-					spawn.params,
+					spawn,
 					run.signal,
 					run.onUpdate,
-					agentId,
-					spawn.index,
-					spawn.detached,
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
@@ -1062,9 +1061,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/**
-	 * Start a streamed item's run ahead of dispatch. Preflight and execution
-	 * mode mirror dispatch exactly; refuses (undefined) whenever dispatch would
-	 * reject the item, so a refusal halts further speculation for the call.
+	 * Start a streamed item's ordinary run ahead of dispatch. Keep approved
+	 * cross-provider items unstarted until actual foreground dispatch.
 	 */
 	async #startSpeculative(
 		toolCallId: string,
@@ -1075,7 +1073,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			const policy = await this.#resolveSpawnPreflight(spawn);
+			if (policy.requiresForeground) return undefined;
+			blocking = policy.effectiveAgent.blocking === true;
 		} catch {
 			return undefined;
 		}
@@ -1083,7 +1083,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
-		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+		return this.#launch({ toolCallId, params: spawn, index, agentId, detached, speculative: true });
 	}
 
 	#getSpawnSemaphore(): Semaphore {
@@ -1222,12 +1222,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			);
 		}
 		const policies = preflights.map(preflight => preflight.policy!);
-		const itemBlocking = policies.map(policy => policy.effectiveAgent.blocking === true);
-
-		// Execution mode is per item: an item whose agent type declares
-		// `blocking: true` runs inline on this turn (the parent waits on its
-		// result); every other item becomes a background job when async
-		// execution is available.
+		// Exact operator-approved foreign routes must run inline, regardless of
+		// the default async setting or the selected agent's blocking preference.
+		const itemBlocking = policies.map(policy => policy.requiresForeground || policy.effectiveAgent.blocking === true);
 		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
 		const manager = asyncEnabled ? this.session.asyncJobManager : undefined;
 		const asyncItems = manager ? spawnItems.filter((_, index) => !itemBlocking[index]) : [];
@@ -1236,7 +1233,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// (settings flipped mid-stream) cannot be re-homed and starts over.
 		const adopted = launchSession ? await launchSession.adopt(normalizedSpawnParams) : new Map<number, SpawnRun>();
 		for (const [index, run] of adopted) {
-			if (run.identity.detached === (manager !== undefined && !itemBlocking[index])) continue;
+			if (
+				!policies[index]?.requiresForeground &&
+				run.identity.detached === (manager !== undefined && !itemBlocking[index])
+			) {
+				continue;
+			}
 			run.discard("task execution mode changed after speculative launch");
 			adopted.delete(index);
 		}
@@ -1247,9 +1249,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const ircEnabled = isSessionIrcEnabled(this.session);
 
 		if (!manager || asyncItems.length === 0) {
-			// Sync fallback: async execution disabled, orphaned host that never
-			// wired a job manager, or every item's agent type declares
-			// `blocking: true`.
+			// Async execution is unavailable or all items require foreground execution.
 			if (asyncEnabled && !this.session.asyncJobManager) {
 				logger.warn("task: no AsyncJobManager registered; falling back to sync execution");
 			}
@@ -1810,10 +1810,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/**
-	 * Sync fan-out (async unavailable, or every item's agent type is
-	 * `blocking: true`): run every spawn to completion inline and merge the
-	 * per-spawn payloads into a single tool result, an error when any spawn's
-	 * payload is. The session-scoped semaphore still bounds concurrency across
+	 * Sync fan-out: run every spawn inline and merge the per-spawn payloads
+	 * into a single tool result, an error when any spawn's payload is.
+	 * The session-scoped semaphore still bounds concurrency across
 	 * parallel task calls.
 	 */
 	async #executeSyncFanout(
@@ -1955,13 +1954,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	/** Spawn a fresh subagent and run it to completion; the body of every {@link SpawnRun}. */
 	async #runSpawn(
-		toolCallId: string,
-		params: TaskParams,
+		{ toolCallId, params, agentId: preAllocatedId, index: spawnIndex, detached, speculative }: SpawnLaunch,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
-		preAllocatedId?: string,
-		spawnIndex = 0,
-		detached = false,
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
@@ -1998,6 +1993,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				index: spawnIndex,
 				parentToolCallId: toolCallId,
 				detached,
+				speculative,
 				// Detached (async) spawns advertise `agent://<id>` handles in the
 				// eventual async-result delivery, which can land well after this
 				// call returns. Without this, a temporary (in-memory session)

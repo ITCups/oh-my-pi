@@ -304,8 +304,10 @@ pairs under `task.crossProviderRoutes` in the active profile's persisted `config
 `provider/model-id:level` with a literal effort. The profile must also have
 `task.familyBudget: true`, `task.perCallModel: "on"`, and the ordinary grant for the child.
 Project settings can narrow the pair list (use `[]` to opt a checkout out) but cannot add
-pairs. The exception applies only to explicit foreground `task` calls from the native
-family root, not eval, nested workers, offline mode, hook reroutes, or saved child revival.
+pairs. OMP runs a matching explicit task from the native family root in the foreground
+even when background tasks are enabled; other items in the same call keep their normal
+execution mode. The exception does not apply to speculative launches, detached calls,
+eval, nested workers, offline mode, hook reroutes, or saved child revival.
 Dispatch stops instead of substituting a route or clamping the authorized effort. Remove the
 pair to disable future requests. `omp --capabilities` reports `task-operator-cross-provider-route-v1`
 on compatible runtimes.
