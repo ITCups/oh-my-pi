@@ -8,6 +8,7 @@ Naming convention:
 Pre-flight guards:
   - Aborts if Git upstream is ahead of local HEAD
   - Aborts if Project Hub already has >= local version for the target platform key
+  - Requires Project Hub publication without pruning existing releases
   - Streams artifact with SHA-256 and --git-commit <HEAD> provenance
 """
 
@@ -190,6 +191,27 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+        try:
+            help_result = subprocess.run(
+                [phub_bin, "release", "publish", "--help"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            help_result = None
+        if (
+            help_result is None
+            or help_result.returncode != 0
+            or not re.search(r"(?<![\w-])--no-prune(?![\w-])", help_result.stdout)
+        ):
+            print(
+                "ERROR: installed phub does not advertise release publish --no-prune; "
+                "update phub before publishing.",
+                file=sys.stderr,
+            )
+            return 1
 
     with tempfile.TemporaryDirectory(prefix="omp-release-") as tmp:
         staged = package_artifact(args.artifact.resolve(), version, args.platform, Path(tmp))
@@ -198,10 +220,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             print("Dry run complete; nothing uploaded.")
             return 0
-        cmd = [phub_bin, "release", "publish", PROJECT_SLUG, str(staged), "--git-commit", head_sha]
+        cmd = [phub_bin, "release", "publish", PROJECT_SLUG, "--no-prune", str(staged), "--git-commit", head_sha]
         if args.notes_url:
             cmd.extend(["--notes-url", args.notes_url])
-        return subprocess.run(cmd, check=False).returncode
+        return subprocess.run(
+            cmd,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).returncode
 
 
 if __name__ == "__main__":
