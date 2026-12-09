@@ -18,4 +18,13 @@ Use the native root context, current active parent, exact persisted/effective pa
 
 The regression reproduced an empty inline result on the baseline. The fix passed 122 focused task tests (normal and streamed defaults, ordinary async sibling adoption, guarded admission, speculative and detached denial, executor exact-model behavior, and workpool), the coding-agent typecheck, and scoped lint. Independent authority review found no grant bypass. Scheduling review identified missing default and sibling-adoption coverage, which was added and verified.
 
-A one-shot Windows source launch inherited the installed profile's normal async settings, without the foreground overlay. Standard Gemma completed a real `openai-codex/gpt-6-luna:low` child request and returned the expected synthetic result. The currently installed Windows and Linux runtime selections were not changed by this test. The 128k variant and Linux installed-path handoff remain unverified. No Atlas changes.
+A one-shot Windows source launch inherited the installed profile's normal async settings, without the foreground overlay. Standard Gemma completed a real `openai-codex/gpt-6-luna:low` child request and returned the expected synthetic result.
+
+[The scheduler fix](https://github.com/ITCups/oh-my-pi/commit/bddbc578613980decdbc6730336ac42498e75896) shipped in [19.5.1](https://github.com/ITCups/oh-my-pi/commit/33567379e5bf249d0596682356e1697d0f7f7203) on 2026-12-10. Both published binaries passed standalone smoke. The managed launcher update preserved profile grants and async defaults, all prior releases, and running sessions.
+
+| Affected target | Deployment | Installed verification |
+| --- | --- | --- |
+| Windows workstation | Managed launcher selects 19.5.1 | Local fixture: exact inline success with async enabled; revoked grant denied before model dispatch. Live probe timed out. |
+| Linux `itcupsserver` | Managed launcher selects 19.5.1 | Local fixture: exact inline success with async enabled; revoked grant denied before model dispatch. Live probe timed out. |
+
+The local fixture drains the async job after revocation and asserts no request to the child model; the spawn acknowledgment alone is not a successful admission. The bounded live probes left no matching smoke processes; live acceptance through the installed launchers and for the 128k variant remains unverified. Linux Atlas, which has a separate launch snapshot, remains on 19.4.10 and was not restarted. To restore the prior 19.5.0 launcher selections, use the matching AI-Agents installer journal under `~/.omp/ai-agents/backups/`: `6fb0045c0de044f9850cc30831cc11a8` on Windows, `cfa32a43587143b3a290518416d86dbb` on Linux.
