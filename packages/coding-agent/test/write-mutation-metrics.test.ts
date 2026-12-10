@@ -6,11 +6,14 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { __resetDirsFromEnvForTests, setAgentDir } from "@oh-my-pi/pi-utils";
 
 async function withMetrics(run: (tool: WriteTool, cwd: string) => Promise<void>): Promise<void> {
 	await Settings.init({ inMemory: true });
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "write-mutation-proof-"));
+	const agentDir = path.join(cwd, ".omp-agent");
 	const previous = process.env.PI_TOOL_MUTATION_METRICS;
+	setAgentDir(agentDir);
 	process.env.PI_TOOL_MUTATION_METRICS = "1";
 	try {
 		const session: ToolSession = {
@@ -25,6 +28,7 @@ async function withMetrics(run: (tool: WriteTool, cwd: string) => Promise<void>)
 		};
 		await run(new WriteTool(session), cwd);
 	} finally {
+		__resetDirsFromEnvForTests();
 		if (previous === undefined) delete process.env.PI_TOOL_MUTATION_METRICS;
 		else process.env.PI_TOOL_MUTATION_METRICS = previous;
 		await fs.rm(cwd, { recursive: true, force: true });
