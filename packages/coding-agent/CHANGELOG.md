@@ -29,7 +29,6 @@
 
 ### Fixed
 
-- Stop leaving `<file>.lock` sidecars in user workspaces when write mutation metrics are enabled by storing lock files under the agent cache directory.
 - Preserve exclusive native history lease ownership and rollback state on failed adoption in `SessionManager`.
 - Drain aborted foreground bash commands during session disposal when ownership keys omit the `native-owner:` prefix.
 - Avoid exhausting memory when selective commit drafts encounter oversized files, while preserving whole-file snapshots and Git clean filters.
@@ -115,6 +114,12 @@
 - The status line's `cache` marker now turns cold when the prompt-cache entry expires, even when no `time` segment is shown ([#22211](https://github.com/can1357/oh-my-pi/issues/22211)).
 - A session transcript deleted from outside omp while the session is open (for example with `rm`) is now recreated in full on the next save, instead of later turns going to the deleted file and being lost when omp exits ([#22160](https://github.com/can1357/oh-my-pi/pull/22160) by [@itsvedantkumar](https://github.com/itsvedantkumar))
 - Starting or resuming a session no longer hangs at `resolveActiveRepoContext` when the working directory contains a dead network mount (for example a stale ovnfs checkout in `/tmp`); the repository lookup now gives up after 5 seconds ([#22147](https://github.com/can1357/oh-my-pi/pull/22147) by [@yigithanyigit](https://github.com/yigithanyigit)).
+
+## [19.5.2] - 2026-12-10
+
+### Fixed
+
+- Stop leaving `<file>.lock` sidecars in user workspaces when write mutation metrics are enabled by storing lock files under the agent cache directory.
 
 ## [19.5.1] - 2026-12-10
 
