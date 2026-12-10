@@ -29,6 +29,7 @@
 
 ### Fixed
 
+- Stop leaving `<file>.lock` sidecars in user workspaces when write mutation metrics are enabled by storing lock files under the agent cache directory.
 - Preserve exclusive native history lease ownership and rollback state on failed adoption in `SessionManager`.
 - Drain aborted foreground bash commands during session disposal when ownership keys omit the `native-owner:` prefix.
 - Avoid exhausting memory when selective commit drafts encounter oversized files, while preserving whole-file snapshots and Git clean filters.

@@ -48,10 +48,11 @@ test("opt-in write receipts count actual changed content without retaining sourc
 	});
 });
 
-test("metrics-enabled writes create missing parent directories before acquiring the sibling lock", async () => {
+test("metrics-enabled writes create missing parent directories without leaving workspace .lock sidecars", async () => {
 	await withMetrics(async (tool, cwd) => {
 		const result = await tool.execute("nested-create", { path: "new/nested/source.txt", content: "created\n" });
 		expect(await Bun.file(path.join(cwd, "new/nested/source.txt")).text()).toBe("created\n");
+		expect(await fs.readdir(path.join(cwd, "new/nested"))).toEqual(["source.txt"]);
 		expect(result.details?.observability_mutation).toMatchObject({
 			invocation_id: "nested-create",
 			added_lines: 1,

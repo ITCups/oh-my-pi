@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -12,6 +13,7 @@ import type {
 import {
 	BINARY_SNIFF_BYTES,
 	errorMessage,
+	getAgentCacheDir,
 	isEnoent,
 	isProbablyBinaryHeader,
 	isRecord,
@@ -85,6 +87,23 @@ const STRIPPED_NOTE = "Note: auto-stripped hashline display prefixes from conten
 const URI_LIKE_WRITE_PATH_RE = /^([a-z][a-z0-9+.-]*):\/{1,2}(.*)$/i;
 /** Bytes read per step while looking for a first line break past the binary sniff window. */
 const LINE_BREAK_SCAN_BYTES = 64 * 1024;
+
+/**
+ * Place write-mutation-metrics lock sidecars under the agent cache directory
+ * instead of next to the target file, since Linux OFD locks leave persistent
+ * `.lock` files on disk.
+ */
+async function resolveMutationMetricsLockPath(absolutePath: string): Promise<string> {
+	const canonicalPath = await fs.realpath(absolutePath).catch(async () => {
+		const parentDir = nodePath.dirname(absolutePath);
+		const resolvedParent = await fs.realpath(parentDir).catch(() => nodePath.resolve(parentDir));
+		return nodePath.join(resolvedParent, nodePath.basename(absolutePath));
+	});
+	const key = process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
+	const lockDir = nodePath.join(getAgentCacheDir(), "write-locks");
+	await fs.mkdir(lockDir, { recursive: true, mode: 0o700 });
+	return nodePath.join(lockDir, createHash("sha256").update(key).digest("hex"));
+}
 
 /** Reject an unknown `scheme://` target (issue #6123) instead of creating a literal file by that name. */
 function assertWriteTargetAddressable(target: string, router: InternalUrlRouter): void {
@@ -844,10 +863,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
 			};
 			if (process.env.PI_TOOL_MUTATION_METRICS !== "1") return performWrite();
-			// The OS lock creates a sibling lock file; normal writes create missing parents.
-			await fs.mkdir(nodePath.dirname(absolutePath), { recursive: true });
+			const lockTarget = await resolveMutationMetricsLockPath(absolutePath);
 			return withFileLock(
-				absolutePath,
+				lockTarget,
 				async () => {
 					let preimage: string | undefined;
 					try {
