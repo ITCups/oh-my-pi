@@ -67,6 +67,24 @@ class NonPruningPublisherTests(unittest.TestCase):
                 result, calls, _ = self.run_release("--no-prune", **options)
                 self.assertEqual((result, calls), (1, []))
 
+    def test_single_file_binary_archives_as_canonical_omp_name(self):
+        import tarfile
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            win_bin = root / "omp-windows-x64.exe"
+            win_bin.write_bytes(b"win-binary")
+            win_archive = publisher.package_artifact(win_bin, "19.5.4", "win32_x64", root / "out")
+            with zipfile.ZipFile(win_archive) as zf:
+                self.assertEqual(zf.namelist(), ["omp.exe"])
+
+            lin_bin = root / "omp-linux-x64"
+            lin_bin.write_bytes(b"linux-binary")
+            lin_archive = publisher.package_artifact(lin_bin, "19.5.4", "linux_x64", root / "out")
+            with tarfile.open(lin_archive, "r:gz") as tf:
+                self.assertEqual(tf.getnames(), ["omp"])
+
 
 if __name__ == "__main__":
     unittest.main()

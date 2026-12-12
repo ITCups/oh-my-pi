@@ -112,7 +112,7 @@ def package_artifact(source: Path, version: str, plat_key: str, out_dir: Path) -
             return out_path
         with tarfile.open(out_path, "w:gz", compresslevel=9) as tf:
             if source.is_file():
-                tf.add(source, arcname=source.name)
+                tf.add(source, arcname="omp")
             else:
                 for p in sorted(source.rglob("*")):
                     if p.is_file():
@@ -126,7 +126,7 @@ def package_artifact(source: Path, version: str, plat_key: str, out_dir: Path) -
             return out_path
         with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             if source.is_file():
-                zf.write(source, arcname=source.name)
+                zf.write(source, arcname="omp.exe")
             else:
                 for p in sorted(source.rglob("*")):
                     if p.is_file():
