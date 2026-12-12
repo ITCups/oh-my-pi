@@ -5,6 +5,7 @@ import type { HostBinding } from "./dialogs";
 import { brokerNative, privatePath } from "./platform-security";
 
 type View = { requestId: string; binding: HostBinding; clientIdentity: string; writable: boolean };
+type PublicView = Omit<View, "clientIdentity">;
 const record = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 function binding(value: unknown): value is HostBinding {
 	return (
@@ -105,8 +106,8 @@ export class BrokerAttachments {
 	attendance(): number {
 		return this.#observe().attendance;
 	}
-	snapshot(): View[] {
-		return this.#observe().views;
+	snapshot(): PublicView[] {
+		return this.#observe().views.map(({ clientIdentity: _clientIdentity, ...receipt }) => receipt);
 	}
 	suspend(): void {
 		const hold = randomUUID();
