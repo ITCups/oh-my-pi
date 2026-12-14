@@ -28,6 +28,42 @@ export interface EmbedOptions extends NativeEmbedTarget {
 	readonly nativeDir?: string;
 	/** Release the embedded addon must be stamped with; defaults to this package's version. */
 	readonly version?: string;
+	/**
+	 * N-API export names that must be present in the addon binary. When omitted,
+	 * extracted from `nativeBindings.<symbol>` references in `<nativeDir>/index.js`
+	 * if that file exists.
+	 */
+	readonly requiredExports?: readonly string[];
+}
+
+/** Extract generated `nativeBindings.<symbol>` export names from `native/index.js`. */
+async function resolveRequiredExports(dir: string, explicit?: readonly string[]): Promise<readonly string[]> {
+	if (explicit !== undefined) return explicit;
+	const indexPath = path.join(dir, "index.js");
+	let source: string;
+	try {
+		source = await fs.readFile(indexPath, "utf-8");
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw err;
+	}
+	const symbols = new Set<string>();
+	for (const match of source.matchAll(/nativeBindings\.([A-Za-z0-9_]+)/g)) {
+		if (match[1]) symbols.add(match[1]);
+	}
+	return [...symbols];
+}
+
+/** Return any required N-API export symbols absent as NUL-terminated ASCII strings in `bytes`. */
+export function findMissingAddonExports(bytes: Uint8Array, requiredExports: readonly string[]): string[] {
+	const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const missing: string[] = [];
+	for (const symbol of requiredExports) {
+		if (!buffer.includes(Buffer.from(`${symbol}\0`, "ascii"))) {
+			missing.push(symbol);
+		}
+	}
+	return missing;
 }
 
 /**
@@ -49,6 +85,7 @@ export async function embeddedAddonFiles({
 	arch,
 	nativeDir = defaultNativeDir,
 	version = packageJson.version,
+	requiredExports,
 }: EmbedOptions): Promise<Record<string, string | Uint8Array>> {
 	const platformTag = `${platform}-${arch}`;
 	const filename = `pi_natives.${platformTag}.node`;
@@ -71,6 +108,19 @@ export async function embeddedAddonFiles({
 				`\`${VERSION_STAMP_MAGIC}${version}\`. Rebuild it (installs stamp automatically), run ` +
 				`\`bun scripts/stamp-native-version.ts ${addonPath}\`, or fetch @oh-my-pi/pi-natives-${platformTag}@${version} before embedding.`,
 		);
+	}
+
+	const expectedExports = await resolveRequiredExports(dir, requiredExports);
+	if (expectedExports.length > 0) {
+		const missing = findMissingAddonExports(bytes, expectedExports);
+		if (missing.length > 0) {
+			const preview = missing.slice(0, 8).join(", ");
+			const extra = missing.length > 8 ? ` (+${missing.length - 8} more)` : "";
+			throw new Error(
+				`Native addon ${addonPath} carries version ${version} but is missing ${missing.length} required export(s): ${preview}${extra}. ` +
+					`Rebuild the native addon for ${platformTag} instead of restamping a stale binary.`,
+			);
+		}
 	}
 
 	const frame = await Bun.zstdCompress(bytes, { level: EMBEDDED_ADDON_ZSTD_LEVEL });

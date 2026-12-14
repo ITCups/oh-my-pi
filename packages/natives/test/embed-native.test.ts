@@ -73,6 +73,35 @@ describe("native addon embedding", () => {
 		expect(extractEmbeddedAddon({ file: embeddedAddon.file, targetDir: cacheDir })).toBe(extracted);
 		expect(await Bun.file(extracted).text()).toBe(addon);
 	});
+
+	it("rejects a stamped addon missing required exports declared in native/index.js", async () => {
+		const nativeDir = await nativeDirWith({
+			"pi_natives.win32-x64.node": "binaryPI_NATIVES_VERSION_STAMP:19.5.6\0enableConsoleVtInput\0",
+			"index.js": [
+				"export const enableConsoleVtInput = nativeBindings.enableConsoleVtInput;",
+				"export const startConsoleInputReader = nativeBindings.startConsoleInputReader;",
+			].join("\n"),
+		});
+		await expect(
+			embeddedAddonFiles({ platform: "win32", arch: "x64", nativeDir, version: "19.5.6" }),
+		).rejects.toThrow("missing 1 required export(s): startConsoleInputReader");
+	});
+
+	it("accepts a stamped addon carrying all exports declared in native/index.js", async () => {
+		const nativeDir = await nativeDirWith({
+			"pi_natives.win32-x64.node":
+				"binaryPI_NATIVES_VERSION_STAMP:19.5.6\0enableConsoleVtInput\0startConsoleInputReader\0",
+			"index.js": [
+				"export const enableConsoleVtInput = nativeBindings.enableConsoleVtInput;",
+				"export const startConsoleInputReader = nativeBindings.startConsoleInputReader;",
+			].join("\n"),
+		});
+		const files = await embeddedAddonFiles({ platform: "win32", arch: "x64", nativeDir, version: "19.5.6" });
+		expect(Object.keys(files).map(key => path.basename(key))).toEqual([
+			"pi_natives.win32-x64.node.zst",
+			"embedded-addon.js",
+		]);
+	});
 });
 
 describe("embedded addon extraction", () => {
