@@ -778,14 +778,11 @@ export class ExtensionUiController {
 				settle,
 			);
 			const media = formMedia(model.form, this.ctx.sessionManager.getCwd());
-			const timeout = 120_000;
 			return this.#mountAsk(
 				() =>
 					HtmlFormDialog({
 						model,
 						media,
-						now: askClock(timeout),
-						timeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 						terminalCursor: () => this.ctx.composer.caret() === "terminal",

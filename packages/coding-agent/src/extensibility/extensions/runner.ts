@@ -4,7 +4,7 @@ import { cfgTaskBatch, cfgTaskMaxEffort, cfgTaskSteps, crossProviderTaskRoutes, 
 import { parentModelGrantPattern } from "../../task/model-approval";
 import { withCompletionValidatorRole } from "../../task/structured-subagent";
 import { ExtensionToolWrapper } from "./wrapper";
-import { consumeOwnerInteraction, ownerActionIdentity } from "./owner-action";
+import { consumeOwnerInteraction, consumeOwnerTimeout, ownerActionIdentity } from "./owner-action";
 import { loadOwnerAuditKey, signOwnerAudit, verifyOwnerAudit } from "./owner-action-audit";
 import type { CompletionOwnerAction, CompletionOwnerDecision, CompletionValidationSnapshot } from "./types";
 import completionValidatorContext from "../../prompts/tools/completion-validator-context.md" with { type: "text" };
@@ -901,6 +901,7 @@ export class ExtensionRunner {
 		if (combined.aborted) return { status: "stale" };
 		const evidence = await show(proposal, combined);
 		const explicit = consumeOwnerInteraction(evidence, proposal);
+		const timedOut = !explicit && consumeOwnerTimeout(evidence, proposal);
 		const auditKey = explicit ? await loadOwnerAuditKey(this.sessionManager, true) : undefined;
 		if (
 			combined.aborted ||
@@ -910,6 +911,7 @@ export class ExtensionRunner {
 			identity !== ownerActionIdentity(action)
 		)
 			return { status: "stale" };
+		if (timedOut) return { status: "timed_out" };
 		if (!explicit || !auditKey) return { status: "rejected" };
 		const receiptId = crypto.randomUUID();
 		const anchor = this.sessionManager.appendCustomEntry("completion_owner_decision", undefined, (id, parentId) => ({

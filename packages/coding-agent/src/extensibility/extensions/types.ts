@@ -996,7 +996,7 @@ export interface CompletionOwnerAction {
 }
 
 export interface CompletionOwnerDecision {
-	status: "approved" | "rejected" | "unsupported" | "stale";
+	status: "approved" | "rejected" | "timed_out" | "unsupported" | "stale";
 	receiptId?: string;
 }
 

@@ -193,7 +193,7 @@ test("branch movement while asking and stale tree receipts cannot authorize", as
 	}
 });
 
-test("unattended timeout after selecting approval still cannot authorize", async () => {
+test("unattended timeout after selecting approval still cannot authorize and reports timed_out", async () => {
 	const f = await fixture();
 	let dialog: HtmlFormModel | undefined;
 	try {
@@ -205,7 +205,43 @@ test("unattended timeout after selecting approval still cannot authorize", async
 			dialog.timeout();
 			return pending.promise;
 		});
-		expect((await f.api.confirmOwnerAction(action)).status).toBe("rejected");
+		const decision = await f.api.confirmOwnerAction(action);
+		expect(decision.status).toBe("timed_out");
+		expect(decision.receiptId).toBeUndefined();
+	} finally {
+		dialog?.cancel();
+		await f.close();
+	}
+});
+
+test("large before/after payloads are bounded in rendered form while full payload remains signature-bound", async () => {
+	const f = await fixture();
+	const huge = JSON.stringify({ files: Array.from({ length: 200 }, (_, i) => `@server/wui_main/file_${i}.py`) });
+	const largeAction: CompletionOwnerAction = { ...action, before: huge, after: huge };
+	let dialog: HtmlFormModel | undefined;
+	try {
+		await f.mount(proposal => {
+			const pending = Promise.withResolvers<object | undefined>();
+			dialog = createOwnerActionDialog(proposal, {}, pending.resolve);
+			const preBlocks = dialog.form.sections.flatMap(section =>
+				section.blocks.filter(block => block.kind === "pre"),
+			);
+			expect(preBlocks).toHaveLength(2);
+			for (const block of preBlocks) {
+				expect(block.text.length).toBeLessThan(2000);
+				expect(block.text).toContain("full payload bound by approval signature");
+			}
+			dialog.pick(0, 1);
+			dialog.submit();
+			return pending.promise;
+		});
+		const decision = await f.api.confirmOwnerAction(largeAction);
+		expect(decision.status).toBe("approved");
+		expect(f.api.consumeOwnerAction(decision.receiptId!, largeAction)).toBe("authorized");
+		expect((await f.api.verifyOwnerAction(decision.receiptId!, largeAction)).status).toBe("verified");
+		expect(
+			(await f.api.verifyOwnerAction(decision.receiptId!, { ...largeAction, after: `${huge} ` })).status,
+		).toBe("rejected");
 	} finally {
 		dialog?.cancel();
 		await f.close();

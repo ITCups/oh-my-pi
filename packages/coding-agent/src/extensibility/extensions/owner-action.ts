@@ -8,6 +8,36 @@ import type { CompletionOwnerAction } from "./types";
 // Only the native form's explicit submit callback issues evidence. Serialized tool
 // results, normal ask answers and replayed session entries cannot populate this map.
 const interactions = new WeakMap<object, CompletionOwnerAction>();
+const timeouts = new WeakMap<object, CompletionOwnerAction>();
+
+const MAX_PREVIEW_CHARS = 1200;
+const MAX_PREVIEW_LINES = 16;
+
+function formatOwnerPreview(value: string): string {
+	let formatted = value;
+	try {
+		formatted = JSON.stringify(JSON.parse(value), null, 2);
+	} catch {
+		// Keep raw text when not JSON.
+	}
+	const lines = formatted.split("\n");
+	if (lines.length <= MAX_PREVIEW_LINES && formatted.length <= MAX_PREVIEW_CHARS) return formatted;
+	const kept: string[] = [];
+	let chars = 0;
+	for (const line of lines) {
+		if (kept.length >= MAX_PREVIEW_LINES) break;
+		const remaining = MAX_PREVIEW_CHARS - chars;
+		if (remaining <= 0) break;
+		if (line.length > remaining) {
+			kept.push(`${line.slice(0, remaining)}…`);
+			chars = MAX_PREVIEW_CHARS;
+			break;
+		}
+		kept.push(line);
+		chars += line.length + 1;
+	}
+	return `${kept.join("\n")}\n… (${value.length} chars total; full payload bound by approval signature)`;
+}
 
 export function ownerActionIdentity(action: CompletionOwnerAction): string {
 	if (
@@ -35,6 +65,12 @@ export function consumeOwnerInteraction(result: unknown, action: CompletionOwner
 	return true;
 }
 
+export function consumeOwnerTimeout(result: unknown, action: CompletionOwnerAction): boolean {
+	if (!result || typeof result !== "object" || timeouts.get(result) !== action) return false;
+	timeouts.delete(result);
+	return true;
+}
+
 /** Host-only presentation options; completion evidence callbacks cannot be replaced. */
 export interface OwnerActionDialogOptions extends Pick<HtmlFormCallbacks, "claimKeys" | "releaseKeys"> {
 	focused?: boolean;
@@ -50,7 +86,14 @@ export function createOwnerActionDialog(
 ): HtmlFormModel {
 	ownerActionIdentity(action);
 	// prompt.render is unescaped for Markdown; escape the data before placing it in HTML.
-	const escaped: Record<keyof CompletionOwnerAction, string> = { ...action };
+	// Cap rendered before/after previews to avoid repaint stalls on multi-KB JSON payloads
+	// while keeping ownerActionIdentity and the signed audit entry bound to the full action.
+	const display: Record<keyof CompletionOwnerAction, string> = {
+		...action,
+		before: formatOwnerPreview(action.before),
+		after: formatOwnerPreview(action.after),
+	};
+	const escaped: Record<keyof CompletionOwnerAction, string> = { ...display };
 	for (const key of Object.keys(escaped) as Array<keyof CompletionOwnerAction>) {
 		escaped[key] = escaped[key]
 			.replace(/&/g, "&amp;")
@@ -59,21 +102,31 @@ export function createOwnerActionDialog(
 			.replace(/"/g, "&quot;");
 	}
 	let settled = false;
-	const finish = (approved: boolean) => {
+	const finish = (outcome: "approved" | "rejected" | "timed_out") => {
 		if (settled) return;
 		settled = true;
-		const evidence = approved ? {} : undefined;
-		if (evidence) interactions.set(evidence, action);
-		settle(evidence);
+		if (outcome === "approved") {
+			const evidence = {};
+			interactions.set(evidence, action);
+			settle(evidence);
+			return;
+		}
+		if (outcome === "timed_out") {
+			const marker = {};
+			timeouts.set(marker, action);
+			settle(marker);
+			return;
+		}
+		settle(undefined);
 	};
 	return new HtmlFormModel(
 		parseHtmlForm(prompt.render(ownerActionForm, escaped)),
 		{
 			claimKeys: options.claimKeys,
 			releaseKeys: options.releaseKeys,
-			onSubmit: result => finish(result.data.decision === "approve"),
-			onTimeout: () => finish(false),
-			onCancel: () => finish(false),
+			onSubmit: result => finish(result.data.decision === "approve" ? "approved" : "rejected"),
+			onTimeout: () => finish("timed_out"),
+			onCancel: () => finish("rejected"),
 		},
 		{ focused: options.focused, native: options.native, vim: options.vim, submitSingleField: false },
 	);
