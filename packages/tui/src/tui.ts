@@ -951,6 +951,9 @@ export class TUI extends Container {
 	#startListeners = new Set<StartListener>();
 	/** True from the end of start() until stop(): the terminal modes start listeners enable are live. */
 	#started = false;
+	/** True while hosted in a terminal-broker with 0 attached views (rendering paused, full repaint on attach). */
+	#detached = false;
+	#detachedDirty = false;
 	#paintListeners = new Set<PaintListener>();
 	#frameWriteListeners = new Set<(data: string) => void>();
 
@@ -2809,7 +2812,33 @@ export class TUI extends Container {
 		this.#executeRender();
 	}
 
+	get detached(): boolean {
+		return this.#detached;
+	}
+
+	setDetached(detached: boolean): void {
+		if (this.#detached === detached) return;
+		this.#detached = detached;
+		if (detached) {
+			this.#detachedDirty = this.#detachedDirty || this.#renderRequested;
+			this.#renderRequested = false;
+			if (this.#renderTimer) {
+				this.#renderTimer.cancel();
+				this.#renderTimer = undefined;
+			}
+			return;
+		}
+		this.#detachedDirty = false;
+		if (!this.#stopped) {
+			this.requestRender(true);
+		}
+	}
+
 	requestRender(force = false, options?: RenderRequestOptions): void {
+		if (this.#detached) {
+			this.#detachedDirty = true;
+			return;
+		}
 		if (force) {
 			this.#prepareForcedRender(options?.clearScrollback === true);
 			this.#renderRequested = true;
@@ -2848,7 +2877,10 @@ export class TUI extends Container {
 	 * {@link requestRender} minus the `setImmediate` hop.
 	 */
 	renderNow(options?: RenderRequestOptions): void {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#detached) {
+			if (this.#detached) this.#detachedDirty = true;
+			return;
+		}
 		this.#prepareForcedRender(options?.clearScrollback === true);
 		this.#renderRequested = false;
 		const start = this.#renderScheduler.now();
@@ -2864,7 +2896,10 @@ export class TUI extends Container {
 	 * an ordinary render.
 	 */
 	requestComponentRender(_component: Component): void {
-		if (this.#stopped) return;
+		if (this.#stopped || this.#detached) {
+			if (this.#detached) this.#detachedDirty = true;
+			return;
+		}
 		this.#requestOrdinaryRender();
 	}
 
@@ -2931,7 +2966,7 @@ export class TUI extends Container {
 	};
 
 	#scheduleRender(): void {
-		if (this.#stopped || this.#renderTimer || !this.#renderRequested) {
+		if (this.#stopped || this.#detached || this.#renderTimer || !this.#renderRequested) {
 			return;
 		}
 		const now = this.#renderScheduler.now();
@@ -2963,6 +2998,7 @@ export class TUI extends Container {
 	 * reads it re-entrantly) and compute the cost once the paint returns.
 	 */
 	#executeRender(): void {
+		if (this.#stopped || this.#detached) return;
 		if (this.#deferRenderForOutputBacklog()) return;
 		this.#inputRenderPending = false;
 		const start = this.#renderScheduler.now();

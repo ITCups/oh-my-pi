@@ -4,6 +4,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { BrokerSessionBridge } from "./broker-bridge";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
@@ -1473,6 +1474,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#composerStatusPersistTimer: NodeJS.Timeout | undefined;
 	readonly #judgmentBatchProgressHud = new JudgmentBatchProgressHud();
 	readonly #downloadActivityHud = new DownloadActivityHud(() => this.ui.requestRender());
+	#brokerBridge: BrokerSessionBridge | undefined;
 	readonly #judgmentBatchProgressClearTimers = new Map<string, NodeJS.Timeout>();
 	#nextAppearanceRequestToken = 1;
 	#appearanceRefreshRequest: { token: TerminalAppearanceRequestToken; deadline: number } | undefined;
@@ -2706,6 +2708,24 @@ export class InteractiveMode implements InteractiveModeContext {
 				playWelcomeIntro: !options.suppressWelcomeIntro,
 			});
 			this.#ownsStartedUi = true;
+		}
+		this.#brokerBridge?.dispose();
+		this.#brokerBridge = new BrokerSessionBridge({
+			onDetachedChange: detached => {
+				this.ui.setDetached(detached);
+			},
+		});
+		if (this.#brokerBridge.active) {
+			this.#brokerBridge.setBusy(this.session.isStreaming);
+			this.#eventBusUnsubscribers.push(
+				this.session.subscribe(event => {
+					if (event.type === "agent_start" || event.type === "turn_start") {
+						this.#brokerBridge?.setBusy(true);
+					} else if (event.type === "agent_end") {
+						this.#brokerBridge?.setBusy(this.session.isStreaming || this.session.hasPendingMessages());
+					}
+				}),
+			);
 		}
 		pushTerminalTitle();
 		// Claim the terminal title before any session update: this is the one path
@@ -8205,6 +8225,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#liveCommandController.dispose();
 		this.#clearJudgmentBatchProgress();
 		this.#downloadActivityHud.dispose();
+		this.#brokerBridge?.dispose();
+		this.#brokerBridge = undefined;
 		this.#cancelTodoAutoClearTimer();
 		this.#cancelObserverUiSyncTimer();
 		this.#cancelGoalContinuation();
