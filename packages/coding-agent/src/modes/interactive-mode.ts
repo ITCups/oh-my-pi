@@ -4,6 +4,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { BrokerSessionBridge } from "./broker-bridge";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
@@ -1326,6 +1327,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Owned room; use {@link collabController}.host for current-session reuse and links. */
 	collabHost?: CollabHost;
 	#collabGuest: CollabGuestLink | undefined;
+	#brokerBridge: BrokerSessionBridge | undefined;
 	get collabGuest(): CollabGuestLink | undefined {
 		return this.#collabGuest;
 	}
@@ -2054,6 +2056,24 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #startShell(clearHistory: boolean): Promise<void> {
 		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
+		this.#brokerBridge?.dispose();
+		this.#brokerBridge = new BrokerSessionBridge({
+			onDetachedChange: detached => {
+				this.shell.host?.setDetached(detached);
+			},
+		});
+		if (this.#brokerBridge.active) {
+			this.#brokerBridge.setBusy(this.session.isStreaming);
+			this.#eventBusUnsubscribers.push(
+				this.session.subscribe(event => {
+					if (event.type === "agent_start" || event.type === "turn_start") {
+						this.#brokerBridge?.setBusy(true);
+					} else if (event.type === "agent_end") {
+						this.#brokerBridge?.setBusy(this.session.isStreaming || this.session.hasPendingMessages());
+					}
+				}),
+			);
+		}
 	}
 
 	/** The terminal renderer's presented frames, for `/record` and the live stream (none natively). */
@@ -6244,6 +6264,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#dialogLifetime.abort();
 		this.#streamPublisher?.dispose();
 		this.#streamPublisher = undefined;
+		this.#brokerBridge?.dispose();
+		this.#brokerBridge = undefined;
 		void this.#recorder?.stop();
 		this.#recorder = undefined;
 		this.#working.clear();
@@ -6500,6 +6522,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			this.#streamPublisher?.dispose();
 			this.#streamPublisher = undefined;
+		this.#brokerBridge?.dispose();
+		this.#brokerBridge = undefined;
 			await this.#recorder?.stop();
 			this.#recorder = undefined;
 			await this.collabController.shutdown("host exited");

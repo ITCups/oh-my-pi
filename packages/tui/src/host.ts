@@ -201,14 +201,23 @@ export interface Host {
 	copySelection(): boolean;
 	/** Move the active selection endpoint, declining when no transcript range owns the key. */
 	extendSelection(motion: SelectionMotion): boolean;
+	/** Whether terminal frame presentation is paused because 0 broker clients are attached. */
+	readonly detached: boolean;
+	/** Pause or resume terminal frame presentation (immediate repaint on resume). */
+	setDetached(detached: boolean): void;
 	/** Stop rendering, close the native surface, restore the terminal. */
 	stop(): Promise<void>;
 }
 
 /** `driver` presenting through `notify`: each history batch is reported once, when written. */
-function tapFrames(driver: TerminalDriver, notify: (frame: PresentedFrame) => void): TerminalDriver {
+function tapFrames(
+	driver: TerminalDriver,
+	notify: (frame: PresentedFrame) => void,
+	isDetached?: () => boolean,
+): TerminalDriver {
 	let reported: number | undefined;
 	const present = (plan: FramePlan): number | undefined => {
+		if (isDetached?.()) return plan.history?.id;
 		const written = driver.present(plan);
 		const fresh = plan.history !== undefined && plan.history.id !== reported && written === plan.history.id;
 		if (fresh) reported = plan.history!.id;
@@ -447,12 +456,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		};
 	};
 
+	let detached = false;
 	const termRenderer = (): Renderer => {
 		let mouse: MouseTracking = "off";
 		options.beforeTerminalRenderer?.();
-		const presenting = tapFrames(driver, frame => {
-			for (const listener of frameListeners) listener(frame);
-		});
+		const presenting = tapFrames(
+			driver,
+			frame => {
+				for (const listener of frameListeners) listener(frame);
+			},
+			() => detached,
+		);
 		const backend = new TermBackend({
 			surface: options.surface,
 			driver: debug ? debug.tap(presenting) : presenting,
@@ -571,6 +585,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		openSearch: () => renderer.openSearch(),
 		copySelection: () => renderer.copySelection(),
 		extendSelection: motion => renderer.extendSelection(motion),
+		get detached() {
+			return detached;
+		},
+		setDetached(next: boolean) {
+			if (detached === next) return;
+			detached = next;
+			if (!detached && !stopped) {
+				renderer.requestFrame();
+			}
+		},
 		async stop() {
 			if (stopped) return driver.stop();
 			stopped = true;
