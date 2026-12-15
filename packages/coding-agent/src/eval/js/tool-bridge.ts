@@ -242,9 +242,9 @@ function describePreludeCall(
 	cellTimeoutMs: number | undefined,
 ): EvalPreludeCallInfo {
 	const action = isRecord(parameters) && typeof parameters.action === "string" ? `.${parameters.action}` : "";
-	return (
-		findEnabledEvalPrelude(session, name)?.describeCall?.(parameters, cellTimeoutMs) ?? { call: `${name}${action}()` }
-	);
+	const info = findEnabledEvalPrelude(session, name)?.describeCall?.(parameters, cellTimeoutMs);
+	const budgetMs = info?.budgetMs ?? (cellTimeoutMs && cellTimeoutMs > 0 ? cellTimeoutMs : undefined);
+	return { call: `${name}${action}()`, ...info, budgetMs };
 }
 
 /**

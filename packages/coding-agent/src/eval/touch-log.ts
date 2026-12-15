@@ -13,12 +13,14 @@
  * ({@link CellTouchLog.sync}).
  */
 import { type ShellFileChange, TouchSession } from "@oh-my-pi/pi-natives";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { openDaemonTouch } from "../daemon/touch-client";
 import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import type { ToolSession } from "../tools";
 import type { FileChange } from "../tools/file-changes";
+
+const FINAL_RECORD_WAIT_MS = 2_000;
 
 /** Send a filtered native snapshot to the eval card and the same session's change journal. */
 export function recordEvalChange(
@@ -43,7 +45,7 @@ export interface CellTouchLog {
 	 * baseline. For a call that reads the change journal while the cell runs (`commit.draft()`). Never throws.
 	 */
 	sync(): Promise<void>;
-	/** Record what the cell changed as `eval` writes and hand each to `onFileChange`, then close the channel. Never throws. */
+	/** Close the channel and wait briefly for final changes. A stalled native drain can finish in the background. Never throws. */
 	record(): Promise<void>;
 }
 
@@ -70,10 +72,11 @@ export async function openCellTouchLog(
 	}
 	// Syncs and the final record run one at a time, in call order.
 	let queue = Promise.resolve();
+	let publish = onFileChange;
 	const drain = (what: string, run: () => Promise<ShellFileChange[]>) =>
 		(queue = queue.then(async () => {
 			try {
-				for (const change of await run()) recordEvalChange(change, session, onFileChange);
+				for (const change of await run()) recordEvalChange(change, session, publish);
 			} catch (error) {
 				logger.warn(what, { stepId, error: String(error) });
 			}
@@ -83,9 +86,16 @@ export async function openCellTouchLog(
 		id: route.id,
 		beforeWrite: path => live.beforeWrite(path),
 		sync: () => drain("Eval touch channel not synced", () => live.flush()),
-		record: () => {
+		record: async () => {
 			route.close();
-			return drain("Eval touch channel not recorded", () => live.close());
+			const pending = drain("Eval touch channel not recorded", () => live.close());
+			try {
+				await withTimeout(pending, FINAL_RECORD_WAIT_MS, "Eval file-tracking drain timed out");
+			} catch (error) {
+				// Let the native queue finish and journal any late snapshots without updating a completed eval card.
+				publish = undefined;
+				logger.warn("Eval finished before file tracking drained", { stepId, error: String(error) });
+			}
 		},
 	};
 }

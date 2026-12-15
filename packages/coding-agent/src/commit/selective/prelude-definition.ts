@@ -122,9 +122,11 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 	const invoke = async (params: CommitParams, { signal, toolCallId, syncFileChanges }: EvalPreludeContext) => {
 		// What the calling cell wrote so far is the agent's work too: journal it before the draft reads the journal.
 		if (params.action === "draft" || params.action === "commit") await syncFileChanges?.();
+		signal?.throwIfAborted();
 		if (params.action === "draft") {
 			const cwd = params.repo === undefined ? session.cwd : resolveToCwd(params.repo, session.cwd);
 			const draft = await draftFor(context(signal, cwd), params.agents);
+			signal?.throwIfAborted();
 			remember(draft, params.agents);
 			return { text: draft.summary(), details: describe(draft) };
 		}

@@ -311,7 +311,7 @@ Core tools live in the same namespace as `read` and `bash`. Pin the active set w
 **Runtime**
 
 - `bash` — workspace shell with 46 in-process coreutils, optional PTY, and background-job dispatch.
-- `eval` — persistent Python and JavaScript cells with shared prelude and tool re-entry.
+- `eval` — persistent Python and JavaScript cells with shared prelude and tool re-entry. Host calls without their own deadline use the cell's timeout when enabled.
 
 **Code intelligence**
 

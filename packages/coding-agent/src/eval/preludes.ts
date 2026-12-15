@@ -48,7 +48,7 @@ export interface EvalPreludeCallInfo {
 	/**
 	 * The call's own budget in ms. The eval bridge stops waiting once the call has run this long plus
 	 * {@link cleanupMs}: it aborts the call and fails it inside the cell with a named error, the runtime left running.
-	 * Absent: the bridge never gives up on the call.
+	 * Absent: use the calling cell's configured timeout, if enabled.
 	 */
 	budgetMs?: number;
 	/** How long the call may take past its budget to report and clean up after its own timeout. */
@@ -114,7 +114,7 @@ export interface EvalPreludeDefinition {
 	status?(parameters: unknown, result: AgentToolResult<unknown>): string | undefined;
 	/**
 	 * Name and budget of one host call before it runs. `cellTimeoutMs` is the calling cell's
-	 * ({@link EvalPreludeContext.cellTimeoutMs}). Omitted: calls are named after the prelude and never bounded by the bridge.
+	 * ({@link EvalPreludeContext.cellTimeoutMs}). Omitted: the bridge names the call after the prelude and uses the cell timeout.
 	 */
 	describeCall?(parameters: unknown, cellTimeoutMs: number | undefined): EvalPreludeCallInfo;
 }
