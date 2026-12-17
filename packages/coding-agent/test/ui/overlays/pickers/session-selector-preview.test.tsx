@@ -79,6 +79,20 @@ describe("session picker for Tern", () => {
 			dispose();
 		}
 	});
+	test("the placeholder names the project folder, under an import picker's heading too", () => {
+		const named = mount({ projectName: "work" });
+		const titled = mount({ projectName: "work", title: "Import Codex Session" });
+		const bare = mount({});
+		try {
+			expect(named.picker().p?.placeholder).toBe("Search sessions in work…");
+			expect(titled.picker().p?.placeholder).toBe("Search sessions in work…");
+			expect(bare.picker().p?.placeholder).toBe("Search sessions…");
+		} finally {
+			named.dispose();
+			titled.dispose();
+			bare.dispose();
+		}
+	});
 });
 
 describe("session picker in the terminal", () => {

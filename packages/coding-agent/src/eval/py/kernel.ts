@@ -10,7 +10,16 @@
  */
 import * as path from "node:path";
 import type { Subprocess } from "bun";
-import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	$flag,
+	getSafeProjectCwd,
+	isBunTestRuntime,
+	isRecord,
+	logger,
+	raiseOomScore,
+	Snowflake,
+} from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
 import { observeSessionProcess } from "../../utils/session-processes";
@@ -459,6 +468,7 @@ export class PythonKernel extends BaseKernel {
 			throw err;
 		}
 		observeSessionProcess(options.sessionId, proc.pid, "python_eval");
+		raiseOomScore(proc.pid);
 
 		kernel.setProcess(proc);
 		const board = registerOnBoard({

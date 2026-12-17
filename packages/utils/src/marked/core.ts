@@ -280,6 +280,10 @@ export type TokenizerStartFromFunction = (this: TokenizerThis, src: string, from
 export interface TokenizerExtension {
 	name: string;
 	level: "block" | "inline";
+	/**
+	 * Where the tokenizer could match in `src`. For a block extension, a line whose hint is 0 starts a block: it ends
+	 * the paragraph, quote continuation or list before it, as marked cuts a paragraph at a block extension's start.
+	 */
 	start?: TokenizerStartFunction;
 	/**
 	 * Replaces `start` for inline text when present. Inline lexing calls it on the whole inline source and reuses
@@ -288,6 +292,7 @@ export interface TokenizerExtension {
 	 */
 	startFrom?: TokenizerStartFromFunction;
 	tokenizer: TokenizerExtensionFunction;
+	/** Keys of the token's nested token arrays `walkTokens` descends into, in place of `tokens`. */
 	childTokens?: string[];
 }
 /** Context supplied to extension renderers. */
@@ -834,7 +839,15 @@ function isSetextUnderline(line: string): boolean {
 	return (ch === 0x3d || ch === 0x2d) && /^ {0,3}(?:=+|-+)[ \t]*(?:\n|$)$/.test(line);
 }
 
-function isBlockStart(lines: string[], index: number): boolean {
+/** Whether a block extension's `start` hint puts a block at the start of `line`. */
+function extensionStartsAt(lexer: Lexer, line: string): boolean {
+	for (const extension of lexer.extensions.block) {
+		if (extension.start?.call({ lexer }, line) === 0) return true;
+	}
+	return false;
+}
+
+function isBlockStart(lines: string[], index: number, lexer: Lexer): boolean {
 	const line = lines[index] ?? "";
 	if (line === "\n" || (line.charCodeAt(0) === 0x0a && /^\n+$/.test(line))) return true;
 	const indent = leadingSpacesUpTo4(line);
@@ -866,7 +879,53 @@ function isBlockStart(lines: string[], index: number): boolean {
 		if (line.includes("|") && next.includes("-") && splitTableRow(next).every(c => /^:?-{1,}:?$/.test(c)))
 			return true;
 	}
-	return false;
+	return lexer.extensions.block.length > 0 && extensionStartsAt(lexer, line);
+}
+
+/** The blockquote starting at line `index`: its source, its text without the `>` markers, and the line after it. */
+function scanBlockquote(
+	lines: string[],
+	index: number,
+	lexer: Lexer,
+	sourceLines?: string[],
+): { raw: string; text: string; sourceText?: string; end: number } {
+	let raw = "";
+	let text = "";
+	let sourceText = sourceLines ? "" : undefined;
+	let i = index;
+	while (i < lines.length) {
+		const next = lines[i]!;
+		if (isBlockquote(next)) {
+			raw += next;
+			text += next.replace(/^ {0,3}>[ \t]?/, "");
+			if (sourceText !== undefined) {
+				const prefix = /^ {0,3}>[ \t]?/.exec(next)![0].length;
+				sourceText += sliceNormalizedPrefix(sourceLines![i]!, prefix);
+			}
+			i++;
+			continue;
+		}
+		if (!isBlankNewline(next) && !isBlockStart(lines, i, lexer)) {
+			raw += next;
+			text += next;
+			if (sourceText !== undefined) sourceText += sourceLines![i]!;
+			i++;
+			continue;
+		}
+		break;
+	}
+	return { raw, text: stripFinalNewline(text), sourceText, end: i };
+}
+
+/**
+ * The blockquote `src` starts with, as the built-in rule reads it (lazy continuation lines included): its source and
+ * its text without the `>` markers. Undefined when `src` does not start with one.
+ */
+export function blockquoteAt(src: string, lexer: Lexer): { raw: string; text: string } | undefined {
+	const lines = lineArray(src);
+	if (lines.length === 0 || !isBlockquote(lines[0]!)) return undefined;
+	const { raw, text } = scanBlockquote(lines, 0, lexer);
+	return { raw, text };
 }
 
 // `[^\n]`, not `.`: `.` stops at U+2028 and U+2029, which end no Markdown line,
@@ -984,7 +1043,7 @@ function parseList(
 		while (cursor < lines.length) {
 			const next = lines[cursor]!;
 			const indent = /^ */.exec(next)![0].length;
-			if (!/^\s*\n?$/.test(next) && indent <= first[1]!.length && isBlockStart(lines, cursor)) break;
+			if (!/^\s*\n?$/.test(next) && indent <= first[1]!.length && isBlockStart(lines, cursor, lexer)) break;
 			if (!/^\s/.test(next) && !/^\n$/.test(next)) break;
 			if (/^\s*\n$/.test(next)) {
 				let lookahead = cursor + 1;
@@ -1186,36 +1245,13 @@ function blockTokens(src: string, lexer: Lexer, output: Token[], source?: string
 				continue;
 			}
 		} else if (ch === 0x3e) {
-			let raw = "";
-			let text = "";
-			let sourceText = sourceLines ? "" : undefined;
-			while (i < lines.length) {
-				const next = lines[i]!;
-				if (isBlockquote(next)) {
-					raw += next;
-					text += next.replace(/^ {0,3}>[ \t]?/, "");
-					if (sourceText !== undefined) {
-						const prefix = /^ {0,3}>[ \t]?/.exec(next)![0].length;
-						sourceText += sliceNormalizedPrefix(sourceLines![i]!, prefix);
-					}
-					i++;
-					continue;
-				}
-				if (!isBlankNewline(next) && !isBlockStart(lines, i)) {
-					raw += next;
-					text += next;
-					if (sourceText !== undefined) sourceText += sourceLines![i]!;
-					i++;
-					continue;
-				}
-				break;
-			}
-			text = stripFinalNewline(text);
+			const quote = scanBlockquote(lines, i, lexer, sourceLines);
+			i = quote.end;
 			output.push({
 				type: "blockquote",
-				raw,
-				tokens: lexer.blockTokens(text, [], sourceText),
-				text: sourceText === undefined ? text : sourceText.replace(/(?:\r\n|\r|\n)$/, ""),
+				raw: quote.raw,
+				tokens: lexer.blockTokens(quote.text, [], quote.sourceText),
+				text: quote.sourceText === undefined ? quote.text : quote.sourceText.replace(/(?:\r\n|\r|\n)$/, ""),
 			});
 			continue;
 		} else if (ch === 0x3c) {
@@ -1309,7 +1345,7 @@ function blockTokens(src: string, lexer: Lexer, output: Token[], source?: string
 			const next = lines[i]!;
 			const blank = isBlankLine(next);
 			const indented = !blank && leadingSpacesUpTo4(next) === 4;
-			if (indented ? prevBlankish : isBlockStart(lines, i)) break;
+			if (indented ? prevBlankish : isBlockStart(lines, i, lexer)) break;
 			prevBlankish = blank;
 			raw += next;
 			i++;
@@ -1691,7 +1727,8 @@ function walkTokenTree(
 	for (const token of tokens) {
 		values.push(callback(token));
 		const children: Token[][] = [];
-		if ("tokens" in token && token.tokens) children.push(token.tokens);
+		const childKeys = registry.childTokens[token.type];
+		if (!childKeys && "tokens" in token && token.tokens) children.push(token.tokens);
 		if (isKnownToken(token)) {
 			if (token.type === "list") for (const item of token.items) children.push([item]);
 			if (token.type === "table") {
@@ -1699,7 +1736,7 @@ function walkTokenTree(
 				for (const row of token.rows) for (const cell of row) children.push(cell.tokens);
 			}
 		}
-		for (const key of registry.childTokens[token.type] ?? []) {
+		for (const key of childKeys ?? []) {
 			const value: unknown = Reflect.get(token, key);
 			if (Array.isArray(value)) children.push(value);
 		}

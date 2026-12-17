@@ -87,10 +87,8 @@ export interface SessionSelectorProps {
 	readonly pinnedIds?: ReadonlySet<string>;
 	/** The folder named in the search placeholder (default: the project directory's name). */
 	readonly scopeLabel?: string;
-	/** Heading in place of `Resume Session (…)` (an import picker's). */
+	/** Heading in place of `Resume Session` (an import picker's); the scope still follows it. */
 	readonly title?: string;
-	/** Name each session's folder even without an All projects toggle (foreign imports). */
-	readonly showCwd?: boolean;
 	readonly projectName?: string;
 	/** Terminal rows: the list's row budget, and how far Page Up/Down jump. */
 	readonly terminalRows?: Reactive<number>;
@@ -105,6 +103,8 @@ export interface SessionSelectorProps {
 	readonly windowed?: () => boolean;
 	/** Host lock while a picked session resumes (input is ignored). */
 	readonly locked?: () => boolean;
+	/** Always show each row's working directory even in single-folder scope. */
+	readonly showCwd?: boolean;
 	/** Clock of ages (default `Date.now`). */
 	now?(): number;
 }
@@ -921,14 +921,19 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 						session.activity === null
 							? "Activity unknown"
 							: pickerAge((session.activity ?? session.modified).getTime(), at),
-					size: formatBytes(session.size),
+					...(session.size > 0 ? { size: formatBytes(session.size) } : {}),
 					...(session.model ? { model: session.model } : {}),
 				},
-				title: `${sessionFolder(session)} · ${session.id} · ${
+				title: [
+					sessionFolder(session),
+					session.id,
 					session.activity === null
 						? "Activity unknown"
-						: pickerDate((session.activity ?? session.modified).getTime())
-				} · ${formatBytes(session.size)}`,
+						: pickerDate((session.activity ?? session.modified).getTime()),
+					session.size > 0 ? formatBytes(session.size) : "",
+				]
+					.filter(Boolean)
+					.join(" · "),
 			};
 		});
 	});
@@ -1182,10 +1187,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const folder = props.scopeLabel ?? props.projectName;
 	const placeholder = (): string =>
 		message()?.kind === "loading" || scope() === "all"
-			? "Search name or UUID across this machine…"
-			: folder && !props.title
-				? `Search name or UUID in ${folder}…`
-				: "Search session name or UUID…";
+			? "Search all sessions…"
+			: folder
+				? `Search sessions in ${folder}…`
+				: "Search sessions…";
 	const state = (): "ready" | "loading" | "error" =>
 		message()?.kind === "loading" ? "loading" : errorOpen() && message()?.kind === "error" ? "error" : "ready";
 	/** The key hints under the list, naming only what this picker can do. */
@@ -1220,9 +1225,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const view = families();
 		return {
 			look: "omp.sessions",
-			title:
-				props.title ??
-				`Resume Session (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`,
+			title: `${props.title ?? "Resume Session"} (${props.scopeLabel ?? (scope() === "all" ? "all projects" : "current folder")})`,
 			field: search(),
 			sessions: visible(),
 			tokens: matches()?.tokens ?? [],
@@ -1256,7 +1259,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 						folder && passage ? `${folder}${FOLDER_SEPARATOR}${passage.text}` : folder || (passage?.text ?? ""),
 					detailHits: passage?.hits.map(([from, to]) => [from + shift, to + shift] as const) ?? [],
 					age: pickerAge(session.modified.getTime(), at),
-					size: formatBytes(session.size),
+					// An imported session's size is unknown (0), not empty.
+					size: session.size > 0 ? formatBytes(session.size) : "",
 					current: session.path === props.currentSessionPath,
 					pinned: pinned.has(session.id),
 					status: session.status,

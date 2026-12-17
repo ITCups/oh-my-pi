@@ -76,7 +76,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 			appendLabelChange: vi.fn(),
 			getSessionName: () => undefined,
 		},
-		shell: { size: () => ({ columns: 120, rows: 40 }) },
+		shell: { size: () => ({ columns: 120, rows: 40 }), focused: () => null },
 		showEditorAreaDialog: vi.fn((factory: () => JSXNode) => {
 			view = createRoot(() => factory() as UiNode);
 			return { node: view, closed: false, close: vi.fn() };
@@ -142,11 +142,12 @@ describe("SelectorController tree branch summaries", () => {
 		harness.press(key);
 		await harness.navigation;
 		if (prompts) {
-			expect(harness.showHookSelector).toHaveBeenCalledWith("Summarize branch?", [
-				"No summary",
-				"Summarize",
-				"Summarize with custom prompt",
-			]);
+			expect(harness.showHookSelector).toHaveBeenCalledWith(
+				"Summarize branch?",
+				["No summary", "Summarize", "Summarize with custom prompt"],
+				undefined,
+				{ kind: "user" },
+			);
 		} else {
 			expect(harness.showHookSelector).not.toHaveBeenCalled();
 		}

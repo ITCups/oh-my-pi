@@ -10,7 +10,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
-import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
+import { asGlobalFetch } from "./helpers/fetch-mock";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const SKILL = "pickup-watch";
@@ -20,6 +21,32 @@ const systemPrompt = (body: string) => JSON.stringify(wireMessages(body).filter(
 const noticeCount = (body: string) =>
 	wireMessages(body).filter(message => message.role !== "system" && JSON.stringify(message.content).includes(SKILL))
 		.length;
+
+/**
+ * Answers every `fetch` with an "ok" completion whose usage reads the prompt cache, so the session's
+ * cache stays warm and a mid-session skill change is announced instead of rewriting the system prompt.
+ */
+function captureCachedFetchBodies(): string[] {
+	const bodies: string[] = [];
+	const chunk = {
+		choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+		usage: {
+			prompt_tokens: 101,
+			completion_tokens: 1,
+			total_tokens: 102,
+			prompt_tokens_details: { cached_tokens: 100 },
+		},
+	};
+	spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((_input, init) => {
+			bodies.push(String(init?.body ?? ""));
+			return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		}),
+	);
+	return bodies;
+}
 
 describe("auto-learn skill notice", () => {
 	let kit: LeanSessionKit;
@@ -40,7 +67,7 @@ describe("auto-learn skill notice", () => {
 		fs.mkdirSync(cwd);
 		spyOn(os, "homedir").mockReturnValue(kit.dir.path());
 		setAgentDir(kit.dir.join(".omp", "agent"));
-		requests = captureFetchBodies();
+		requests = captureCachedFetchBodies();
 	});
 
 	afterEach(async () => {
@@ -128,7 +155,7 @@ describe("auto-learn skill notice", () => {
 	it("keeps the system prompt byte-identical and announces once, even across an unrelated rebuild", async () => {
 		const session = await startSession();
 		await learnBetweenTurns(session);
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await session.sendUserMessage("third");
 
 		const [first, second, third] = turns() as [string, string, string];
@@ -159,7 +186,7 @@ describe("auto-learn skill notice", () => {
 		for (const name of names) expect(systemPrompt(first)).toContain(name);
 
 		for (const name of names) await fs.promises.rm(path.join(root, name), { recursive: true });
-		await session.reloadSkills();
+		await session.refreshSkills();
 		await session.sendUserMessage("second");
 		const second = turns()[1] as string;
 		expect(systemPrompt(second)).toBe(systemPrompt(first));
@@ -170,7 +197,7 @@ describe("auto-learn skill notice", () => {
 
 		// Positive control: an explicit inventory refresh intentionally changes
 		// the rendered prefix. The same test distinguishes the two lifecycles.
-		await session.refreshSkills();
+		await session.reloadContext(false);
 		await session.sendUserMessage("third");
 		const third = turns()[2] as string;
 		expect(systemPrompt(third)).not.toBe(systemPrompt(first));
@@ -198,14 +225,14 @@ describe("auto-learn skill notice", () => {
 		expect(second.tools).toEqual(first.tools);
 		expect(systemPrompt(turns()[1] as string)).toBe(systemPrompt(turns()[0] as string));
 
-		await session.refreshBaseSystemPrompt();
+		await session.foldHead();
 		await session.sendUserMessage("third");
 		const third = JSON.parse(turns()[2] as string);
 		expect(taskDescription(third)).toContain(`${selector}:medium`);
 		expect(taskDescription(third)).not.toBe(taskDescription(first));
 	});
 
-	it("rebuilds the prefix when the settings watcher removes an installed skill source", async () => {
+	it("keeps the prefix stable when the settings watcher removes an installed skill source until explicit fold", async () => {
 		const root = path.join(kit.dir.path(), "installer-skills");
 		const directory = path.join(root, "retired-skill");
 		await fs.promises.mkdir(directory, { recursive: true });
@@ -234,8 +261,6 @@ describe("auto-learn skill notice", () => {
 		const refreshed = Promise.withResolvers<void>();
 		const unsubscribe = session.subscribeCommandMetadataChanged(() => refreshed.resolve());
 		try {
-			// Same effective configuration mutation as the Nov24 managed install.
-			// Do not call refreshSkills/refreshBaseSystemPrompt directly.
 			cfgSkillsCustomDirectories.override(settings, []);
 			await refreshed.promise;
 		} finally {
@@ -244,16 +269,21 @@ describe("auto-learn skill notice", () => {
 		await session.sendUserMessage("third");
 		const third = turns()[2] as string;
 		expect(session.skills.some(skill => skill.name === "retired-skill")).toBe(false);
-		expect(systemPrompt(third)).not.toContain("retired-skill");
-		expect(systemPrompt(third)).not.toBe(systemPrompt(first));
-		const thirdTask = JSON.parse(third).tools.find(
+		expect(systemPrompt(third)).toBe(systemPrompt(first));
+
+		await session.foldHead();
+		await session.sendUserMessage("fourth");
+		const fourth = turns()[3] as string;
+		expect(systemPrompt(fourth)).not.toContain("retired-skill");
+		expect(systemPrompt(fourth)).not.toBe(systemPrompt(first));
+		const fourthTask = JSON.parse(fourth).tools.find(
 			(tool: { function: { name: string } }) => tool.function.name === "task",
 		);
-		expect(thirdTask.function.description).toContain(`${selector}:medium`);
-		expect(JSON.parse(third).tools).not.toEqual(JSON.parse(first).tools);
+		expect(fourthTask.function.description).toContain(`${selector}:medium`);
+		expect(JSON.parse(fourth).tools).not.toEqual(JSON.parse(first).tools);
 	});
 
-	it("refreshes skill summaries when an installer changes configured extension sources", async () => {
+	it("keeps skill summaries stable when an installer changes configured extension sources until explicit fold", async () => {
 		const directory = path.join(cwd, ".omp", "skills", "investigation-docs");
 		await fs.promises.mkdir(directory, { recursive: true });
 		const file = path.join(directory, "SKILL.md");
@@ -264,8 +294,6 @@ describe("auto-learn skill notice", () => {
 		const first = turns()[0] as string;
 		expect(systemPrompt(first)).toContain("Previous investigation summary");
 
-		// The installer changes extension settings; its discovery refresh also
-		// picks up skill metadata changed on disk, without an owner /reload.
 		await Bun.write(file, "---\nname: investigation-docs\ndescription: Updated investigation summary\n---\n");
 		const extension = path.join(kit.dir.path(), "completion-extension.ts");
 		await Bun.write(extension, "export default function extension() {}\n");
@@ -279,9 +307,14 @@ describe("auto-learn skill notice", () => {
 		}
 		await session.sendUserMessage("second");
 		const second = turns()[1] as string;
-		expect(systemPrompt(second)).toContain("Updated investigation summary");
-		expect(systemPrompt(second)).not.toContain("Previous investigation summary");
-		expect(systemPrompt(second)).not.toBe(systemPrompt(first));
+		expect(systemPrompt(second)).toBe(systemPrompt(first));
+
+		await session.foldHead();
+		await session.sendUserMessage("third");
+		const third = turns()[2] as string;
+		expect(systemPrompt(third)).toContain("Updated investigation summary");
+		expect(systemPrompt(third)).not.toContain("Previous investigation summary");
+		expect(systemPrompt(third)).not.toBe(systemPrompt(first));
 	});
 
 	it("keeps a changed mounted-device summary out of the prefix until explicit refresh", async () => {
@@ -297,7 +330,7 @@ describe("auto-learn skill notice", () => {
 			},
 		};
 		await session.refreshRpcHostTools([device]);
-		await session.refreshBaseSystemPrompt();
+		await session.foldHead();
 		await session.sendUserMessage("first");
 		const first = turns()[0] as string;
 		expect(systemPrompt(first)).toContain(device.description);
@@ -309,7 +342,7 @@ describe("auto-learn skill notice", () => {
 		expect(systemPrompt(second)).toBe(systemPrompt(first));
 		expect(JSON.parse(second).tools).toEqual(JSON.parse(first).tools);
 
-		await session.refreshBaseSystemPrompt();
+		await session.foldHead();
 		await session.sendUserMessage("third");
 		const third = turns()[2] as string;
 		expect(systemPrompt(third)).toContain(updated.description);
@@ -325,9 +358,10 @@ describe("auto-learn skill notice", () => {
 		const resumed = await startSession(await SessionManager.open(sessionManager.getSessionFile()!));
 		await resumed.sendUserMessage("third");
 
-		const third = turns()[2]!;
-		// A resume rebuilds the prompt from disk, so the skill is listed there now (one cache miss, by design).
-		expect(systemPrompt(third)).toContain(SKILL);
+		const [first, , third] = turns() as [string, string, string];
+		// The cache is still warm, so the resume keeps the persisted head: the skill stays out of the prompt
+		// and the earlier notice is replayed, not repeated.
+		expect(systemPrompt(third)).toBe(systemPrompt(first));
 		expect(noticeCount(third)).toBe(1);
 	});
 });

@@ -31,7 +31,12 @@ import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgProvidersCacheRetention,
+	cfgTierAnthropic,
+	cfgTierGoogle,
+	cfgTierOpenai,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
@@ -349,6 +354,28 @@ describe("runSubprocess per-agent compaction threshold overrides", () => {
 	});
 });
 
+describe("runSubprocess per-agent cache retention overrides", () => {
+	it("applies the override to the named child only, not to agents that child spawns", async () => {
+		const spy = mockCreateAgentSession(yieldingSession().session);
+
+		await runSubprocess(
+			executorOptions({
+				settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+				cacheRetentionOverride: "short",
+			}),
+		);
+		const childSettings = spy.mock.calls[0]?.[0]?.settings;
+		if (!childSettings) throw new Error("Expected child settings");
+		expect(cfgProvidersCacheRetention.get(childSettings)).toBe("short");
+
+		// A grandchild without its own entry is spawned from the child's settings.
+		await runSubprocess(executorOptions({ settings: childSettings }));
+		const grandchildSettings = spy.mock.calls[1]?.[0]?.settings;
+		if (!grandchildSettings) throw new Error("Expected grandchild settings");
+		expect(cfgProvidersCacheRetention.get(grandchildSettings)).toBe("long");
+	});
+});
+
 describe("runSubprocess per-agent service-tier overrides", () => {
 	// The child session evaluates the resolver against its final model; so do the tests.
 	function childTiers(
@@ -445,6 +472,38 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 		expect(childTiers(forwarded, sonnet())).toEqual({ anthropic: "priority" });
 		expect(childTiers(forwarded, sol())).toEqual({ openai: "priority" });
 		expect(childTiers(forwarded, undefined)).toEqual({});
+	});
+});
+
+describe("runSubprocess user-tagged model agents", () => {
+	/** Spawns `m1`, tagged with the Anthropic model, under an OpenAI parent whose credentials always work. */
+	const spawnTagged = (available: Model[], taggedKey: string | undefined) =>
+		spawnWith({
+			agent: { ...taskAgent, name: "m1", model: [selectorOf(sonnet())] },
+			pinnedModel: true,
+			parentActiveModelPattern: selectorOf(sol()),
+			modelRegistry: fakeModelRegistry(available, async model =>
+				model.provider === "anthropic" ? taggedKey : "test-key",
+			),
+		});
+
+	it("runs the tagged model while its provider has credentials", async () => {
+		const { result, forwarded } = await spawnTagged([sonnet(), sol()], "test-key");
+
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.model?.provider).toBe("anthropic");
+	});
+
+	it.each([
+		["has no usable credentials", [sonnet(), sol()], "/login anthropic"],
+		["is no longer available", [sol()], "not an available model"],
+	])("refuses the spawn, never running the parent's model, when the model %s", async (_, available, reason) => {
+		const { result, spy } = await spawnTagged(available, undefined);
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain(selectorOf(sonnet()));
+		expect(result.stderr).toContain(reason);
+		expect(spy).not.toHaveBeenCalled();
 	});
 });
 
@@ -793,7 +852,6 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				"task.agentIdleTtlMs": 0,
 				// The child spawns the grandchild: the default depth (1) gives only the main session a `task` tool.
 				"task.maxRecursionDepth": 2,
-				"async.enabled": false,
 				"compaction.enabled": false,
 				"retry.enabled": false,
 				"todo.enabled": false,
@@ -843,6 +901,12 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 					});
 					await wakeRequested.promise;
 					await session.agent.waitForIdle();
+					const manager = session.asyncJobManager;
+					const job = manager?.getAllJobs({ ownerId: "Child" }).find(row => row.type === "task");
+					if (!manager || !job) throw new Error("The revived child did not schedule Grand");
+					manager.acknowledgeDeliveries([job.id]);
+					await job.promise;
+					expect(job.status, job.errorText).toBe("completed");
 				},
 				close: () => authStorage.close(),
 			};

@@ -45,6 +45,8 @@ export type WorkingVariant =
 			readonly reason?: string;
 			readonly recoveryElapsedMs?: number;
 			readonly recoveryRemainingMs?: number;
+			/** Epoch ms the account's usage limit resets: the reason ends with a live `resets in …`. */
+			readonly resetAt?: number;
 	  }
 	| { readonly kind: "compaction" };
 
@@ -96,15 +98,23 @@ function oneRow(text: string): string {
 	return end < 0 ? text : text.slice(0, end);
 }
 
-/** The intent the native row shows. */
-export function workingLabel(spec: WorkingSpec): string {
+/** A retry's reason at wall time `now`, its usage-limit reset counted down. */
+function retryReason(variant: Extract<WorkingVariant, { kind: "retry" }>, now: number): string | undefined {
+	if (variant.resetAt === undefined) return variant.reason;
+	const reset = `resets in ${formatDuration(Math.max(0, variant.resetAt - now))}`;
+	return variant.reason ? `${variant.reason}; ${reset}` : reset;
+}
+
+/** The intent the native row shows at wall time `now`. */
+export function workingLabel(spec: WorkingSpec, now: number): string {
 	const variant = spec.variant;
 	if (variant?.kind === "retry") {
 		const attempt =
 			variant.recoveryRemainingMs === undefined
 				? `Retrying · attempt ${variant.attempt} of ${variant.max}`
 				: `Reconnecting · attempt ${variant.attempt}`;
-		return variant.reason ? `${attempt} · ${variant.reason}` : attempt;
+		const reason = retryReason(variant, now);
+		return reason ? `${attempt} · ${reason}` : attempt;
 	}
 	return oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
 }
@@ -122,7 +132,8 @@ export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: s
 			variant.recoveryRemainingMs === undefined
 				? `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`
 				: `Reconnecting · attempt ${variant.attempt} in ${formatDuration(remaining)} · ${formatDuration((variant.recoveryElapsedMs ?? 0) + elapsed)} elapsed, ${formatDuration(Math.max(0, variant.recoveryRemainingMs - elapsed))} recovery left`;
-		return `${variant.reason ? `${wait} · ${variant.reason}` : `${wait}…`}${cancel}`;
+		const reason = retryReason(variant, now);
+		return `${reason ? `${wait} · ${reason}` : `${wait}…`}${cancel}`;
 	}
 	const label = oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
 	return variant?.kind === "compaction" ? `${label}${cancel}` : label;
@@ -144,7 +155,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 	}
 	const label = computed(() => {
 		tick();
-		return workingLabel(spec);
+		return workingLabel(spec, untrack(now));
 	});
 	const age = Math.max(0, untrack(now) - spec.startedAt);
 	const countdown: Accessor<number> = computed(() => {

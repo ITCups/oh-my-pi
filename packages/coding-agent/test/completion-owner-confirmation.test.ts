@@ -239,9 +239,9 @@ test("large before/after payloads are bounded in rendered form while full payloa
 		expect(decision.status).toBe("approved");
 		expect(f.api.consumeOwnerAction(decision.receiptId!, largeAction)).toBe("authorized");
 		expect((await f.api.verifyOwnerAction(decision.receiptId!, largeAction)).status).toBe("verified");
-		expect(
-			(await f.api.verifyOwnerAction(decision.receiptId!, { ...largeAction, after: `${huge} ` })).status,
-		).toBe("rejected");
+		expect((await f.api.verifyOwnerAction(decision.receiptId!, { ...largeAction, after: `${huge} ` })).status).toBe(
+			"rejected",
+		);
 	} finally {
 		dialog?.cancel();
 		await f.close();

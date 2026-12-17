@@ -66,7 +66,8 @@ export interface HybridAuthCredentialStoreOptions {
  * id-only calls (blocks, disables, refresh) route without a provider.
  *
  * Local providers use this machine's SQLite refresh leases. Broker-managed
- * credentials use the broker's own leases and usage reports; local providers report no usage.
+ * credentials use the broker's own leases and usage reports; `AuthStorage` probes local
+ * providers' usage on this machine ({@link HybridAuthCredentialStore.localUsageProviders}).
  */
 export class HybridAuthCredentialStore implements AuthCredentialStore, CredentialRefreshLeaseStore {
 	readonly #broker: RemoteAuthCredentialStore;
@@ -344,6 +345,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		return isLocalId(credentialId) ? false : this.#broker.prepareForRequest(credentialId, opts);
 	}
 
+	localUsageProviders(): ReadonlySet<Provider> {
+		return this.#localProviders;
+	}
+
 	async fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null> {
 		if (provider !== undefined && this.#localProviders.has(provider)) return [];
 		const reports = await this.#broker.fetchUsageReports(signal, provider);
@@ -356,6 +361,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		signal?: AbortSignal,
 	): Promise<UsageReport | null> {
 		return this.#localProviders.has(provider) ? null : this.#broker.getUsageReport(provider, credential, signal);
+	}
+
+	knownUsageReport(provider: Provider, credential: OAuthCredential): UsageReport | null {
+		return this.#localProviders.has(provider) ? null : this.#broker.knownUsageReport(provider, credential);
 	}
 
 	ingestUsageReport(provider: Provider, credential: OAuthCredential, report: UsageReport): boolean {
