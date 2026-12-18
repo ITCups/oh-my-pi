@@ -509,7 +509,11 @@ function runtimeFlagsForRespawn(execArgv: readonly string[]): string[] {
 }
 
 /** Whether this CLI route can enter the terminal UI and use `/restart`. */
-function canRestartFromTerminal(argv: string[]): boolean {
+export function canRestartFromTerminal(argv: string[], env: NodeJS.ProcessEnv = process.env): boolean {
+	// Atlas persistent hosts bind the direct ConPTY child's exact process identity
+	// and disallow automatic self-restarts; spawning a supervised grandchild causes
+	// broker bind() to reject the child with "Native identity rejected".
+	if (env.ATLAS_HOST_ROOT) return false;
 	const routed = resolveCliArgv(argv);
 	if ("error" in routed) return false;
 	const [command, ...rest] = routed.argv;

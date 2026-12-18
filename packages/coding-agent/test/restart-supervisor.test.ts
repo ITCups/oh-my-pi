@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as path from "node:path";
 import { Process, ProcessStatus, PtySession } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { canRestartFromTerminal } from "../src/cli";
 import { SessionManager } from "../src/session/session-manager";
 
 const answer = "Saved answer for the restart regression";
@@ -116,3 +117,11 @@ test("two terminal restarts reopen the journal without retaining either previous
 		await done;
 	}
 }, 25_000);
+
+test("canRestartFromTerminal disables Windows restart supervision under Atlas hosts only", () => {
+	expect(canRestartFromTerminal([], {})).toBe(true);
+	expect(
+		canRestartFromTerminal([], { TERMINAL_NATIVE_ACCESS: "C:\\Users\\test\\AppData\\Local\\terminal-broker\\native-access.json" }),
+	).toBe(true);
+	expect(canRestartFromTerminal([], { ATLAS_HOST_ROOT: "C:\\Users\\test\\.atlas\\hosts\\abc" })).toBe(false);
+});
