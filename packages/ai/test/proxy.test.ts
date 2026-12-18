@@ -6,6 +6,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { agyProxyFetch } from "@oh-my-pi/pi-ai/providers/antigravity-cli/proxy";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
+import { GoogleTokenEndpoint } from "@oh-my-pi/pi-ai/registry/oauth/google-ai-ultra";
 import { loginOpenAICodexDevice } from "@oh-my-pi/pi-ai/registry/oauth/openai-codex";
 import {
 	__resetGlobalProxyFetch,
@@ -514,6 +515,7 @@ describe("end-to-end dual mock proxy routing (Kazakhstan split vs Slovakia OpenA
 		"PI_PROXY",
 		"PI_PROXY_ANTIGRAVITY_CLI",
 		"PI_PROXY_GOOGLE_ANTIGRAVITY",
+		"PI_PROXY_GOOGLE_AI_ULTRA",
 		"PI_PROXY_OPENAI_CODEX",
 		"PI_PROXY_OPENAI",
 	];
@@ -548,6 +550,7 @@ describe("end-to-end dual mock proxy routing (Kazakhstan split vs Slovakia OpenA
 			Bun.env.PI_PROXY = kzProxy.url;
 			Bun.env.PI_PROXY_ANTIGRAVITY_CLI = kzProxy.url;
 			Bun.env.PI_PROXY_GOOGLE_ANTIGRAVITY = kzProxy.url;
+			Bun.env.PI_PROXY_GOOGLE_AI_ULTRA = skProxy.url;
 			Bun.env.PI_PROXY_OPENAI_CODEX = skProxy.url;
 			Bun.env.PI_PROXY_OPENAI = skProxy.url;
 
@@ -566,6 +569,11 @@ describe("end-to-end dual mock proxy routing (Kazakhstan split vs Slovakia OpenA
 			await loginOpenAICodexDevice({}).catch(() => {});
 			// 4. OpenAI API -> SK proxy
 			await wrapFetchForProxy(globalThis.fetch, "openai")("https://api.openai.com/v1/responses").catch(() => {});
+			// 4b. Google AI Ultra OAuth token endpoint + Interactions API -> SK proxy
+			await new GoogleTokenEndpoint().revoke("rt-test").catch(() => {});
+			await wrapFetchForProxy(globalThis.fetch, "google-ai-ultra")(
+				"https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+			).catch(() => {});
 
 			// 5. Google Antigravity -> KZ proxy
 			await wrapFetchForProxy(globalThis.fetch, "google-antigravity")(
@@ -581,6 +589,8 @@ describe("end-to-end dual mock proxy routing (Kazakhstan split vs Slovakia OpenA
 				"auth.openai.com:443",
 				"auth.openai.com:443",
 				"api.openai.com:443",
+				"oauth2.googleapis.com:443",
+				"generativelanguage.googleapis.com:443",
 			]);
 			expect(kzProxy.targets).toEqual([
 				"cloudcode-pa.googleapis.com:443",

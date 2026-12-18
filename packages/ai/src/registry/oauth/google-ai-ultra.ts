@@ -18,6 +18,7 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
+import { wrapFetchForProxy } from "../../utils/proxy";
 import { OAuthCallbackFlow } from "./callback-server";
 import {
 	clearGoogleAiUltraReconsent,
@@ -164,7 +165,8 @@ export class GoogleTokenEndpoint {
 
 	async #post(body: URLSearchParams, signal?: AbortSignal, proof?: string): Promise<Response> {
 		const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-		return (this.#fetch ?? fetch)(proof === undefined ? REVOKE_URL : GOOGLE_TOKEN_URL, {
+		const fetchImpl = this.#fetch ?? wrapFetchForProxy(fetch, PROVIDER);
+		return fetchImpl(proof === undefined ? REVOKE_URL : GOOGLE_TOKEN_URL, {
 			method: "POST",
 			headers: {
 				...(proof === undefined ? {} : { DPoP: proof }),
