@@ -6,6 +6,7 @@
 import type { CompiledAuthProvider, CompiledRefresh } from "@oh-my-pi/pi-catalog/compat/types";
 import * as AIError from "../../error";
 import { claudeCodeAxiosVersion } from "../../providers/claude-code-fingerprint";
+import { wrapFetchForProxy } from "../../utils/proxy";
 import type { OAuthRefreshReason } from "../../auth/types";
 import type { OAuthCredentials } from "../oauth/types";
 import {
@@ -76,7 +77,13 @@ function createRequestRefresh(rule: RequestRefresh, policy: CompiledAuthProvider
 		throwIfCancelled(signal);
 		const client = await loginClient(policy, signal);
 		const hookHeaders = rule.headersHook ? (await loadHeadersHook(rule.headersHook))() : undefined;
-		const context = { provider, fetch, signal, headers: hookHeaders, deadGrant: rule.deadGrant };
+		const context = {
+			provider,
+			fetch: wrapFetchForProxy(fetch, provider),
+			signal,
+			headers: hookHeaders,
+			deadGrant: rule.deadGrant,
+		};
 		const vars: TemplateVars = {
 			refresh_token: credentials.refresh,
 			client_id: client.clientId,
@@ -120,7 +127,7 @@ function createRequestRefresh(rule: RequestRefresh, policy: CompiledAuthProvider
 			provider,
 			phase: "refresh",
 			raw: body,
-			fetch,
+			fetch: context.fetch,
 			signal,
 			stored: credentials,
 		});

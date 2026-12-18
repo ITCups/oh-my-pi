@@ -10,6 +10,7 @@ import type {
 	UsageReport,
 } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
+import { wrapFetchForProxy } from "../utils/proxy";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
 import { credentialBlockScopesForRequest, providerTypeKey } from "./blocks";
@@ -378,7 +379,10 @@ export class CredentialHealth implements HealthApi {
 				base.reason = `usage probe for ${row.provider} does not validate credentials`;
 			} else {
 				try {
-					const report = await providerImpl.fetchUsage(params, ctx);
+					const report = await providerImpl.fetchUsage(params, {
+						...ctx,
+						fetch: wrapFetchForProxy(ctx.fetch, row.provider),
+					});
 					if (report === null) {
 						base.reason = "usage probe returned no data for this credential";
 					} else {

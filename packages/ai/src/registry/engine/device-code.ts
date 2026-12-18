@@ -5,6 +5,7 @@
  */
 import type { CompiledDeviceCodeLogin } from "@oh-my-pi/pi-catalog/compat/types";
 import * as AIError from "../../error";
+import { wrapFetchForProxy } from "../../utils/proxy";
 import { type OAuthDeviceCodePollResult, pollOAuthDeviceCodeFlow } from "../oauth/device-code";
 import type { OAuthController, OAuthCredentials } from "../oauth/types";
 import {
@@ -39,7 +40,7 @@ export function createDeviceCodeLogin(
 ): (ctrl: OAuthController) => Promise<OAuthCredentials> {
 	return async ctrl => {
 		const signal = ctrl.signal;
-		const fetchImpl = ctrl.fetch ?? fetch;
+		const fetchImpl = ctrl.fetch ?? wrapFetchForProxy(fetch, provider);
 		throwIfCancelled(signal);
 		const clientId = await resolveValue(rule.clientId, signal);
 		const base = rule.baseUrl ? await resolveValue(rule.baseUrl, signal) : undefined;

@@ -7,6 +7,7 @@ import type { CompiledAuthProvider, CompiledCallback, CompiledOAuthCodeLogin } f
 import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
+import { wrapFetchForProxy } from "../../utils/proxy";
 import { validateApiKeyAgainstModelsEndpoint } from "../api-key-validation";
 import { OAuthCallbackFlow, type OAuthCallbackFlowOptions } from "../oauth/callback-server";
 import { generatePKCE } from "../oauth/pkce";
@@ -134,7 +135,7 @@ export class DeclarativeOAuthCodeFlow extends OAuthCallbackFlow {
 		this.#rule = rule;
 		this.#provider = policy.id;
 		this.#label = policy.name;
-		this.#fetch = ctrl.fetch ?? fetch;
+		this.#fetch = ctrl.fetch ?? wrapFetchForProxy(fetch, policy.id);
 	}
 
 	override generateState(): string {

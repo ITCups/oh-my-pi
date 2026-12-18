@@ -4,6 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { agyProxyFetch } from "@oh-my-pi/pi-ai/providers/antigravity-cli/proxy";
+import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
+import { loginOpenAICodexDevice } from "@oh-my-pi/pi-ai/registry/oauth/openai-codex";
 import {
 	__resetGlobalProxyFetch,
 	__resetProxyCache,
@@ -365,6 +368,230 @@ describe("connectProxiedSocket", () => {
 			expect(socket.destroyed).toBe(true);
 		} finally {
 			await proxy.close();
+		}
+	});
+});
+
+describe("provider-scoped OAuth proxy routing", () => {
+	const nativeFetch = globalThis.fetch;
+	const savedProxy = Bun.env.PI_PROXY;
+	const savedCodexProxy = Bun.env.PI_PROXY_OPENAI_CODEX;
+
+	beforeEach(() => {
+		__resetProxyCache();
+		__resetGlobalProxyFetch();
+	});
+
+	afterEach(() => {
+		globalThis.fetch = nativeFetch;
+		__resetGlobalProxyFetch();
+		__resetProxyCache();
+		if (savedProxy === undefined) delete Bun.env.PI_PROXY;
+		else Bun.env.PI_PROXY = savedProxy;
+		if (savedCodexProxy === undefined) delete Bun.env.PI_PROXY_OPENAI_CODEX;
+		else Bun.env.PI_PROXY_OPENAI_CODEX = savedCodexProxy;
+	});
+
+	it("routes openai-codex OAuth token refresh through PI_PROXY_OPENAI_CODEX over PI_PROXY", async () => {
+		const calls: FetchCall[] = [];
+		const jwtPayload = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } }),
+		).toString("base64url");
+		const accessToken = `eyJ0eXAiOiJKV1QifQ.${jwtPayload}.sig`;
+		globalThis.fetch = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				calls.push({
+					url: input instanceof Request ? input.url : String(input),
+					proxy: (init as { proxy?: unknown } | undefined)?.proxy,
+				});
+				return new Response(
+					JSON.stringify({
+						access_token: accessToken,
+						refresh_token: "rt-new",
+						expires_in: 3600,
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			},
+			{ preconnect: nativeFetch.preconnect },
+		);
+
+		Bun.env.PI_PROXY = PROXY;
+		Bun.env.PI_PROXY_OPENAI_CODEX = "http://127.0.0.1:10808";
+		installGlobalProxyFetch();
+
+		const provider = getProviderDefinition("openai-codex");
+		expect(provider?.refreshToken).toBeDefined();
+		await provider!.refreshToken!({
+			access: accessToken,
+			refresh: "rt-old",
+			expires: 0,
+			accountId: "acct-1",
+		});
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0].url).toBe("https://auth.openai.com/oauth/token");
+		expect(calls[0].proxy).toBe("http://127.0.0.1:10808");
+	});
+
+	it("routes openai-codex device login initiation through PI_PROXY_OPENAI_CODEX over PI_PROXY", async () => {
+		const calls: FetchCall[] = [];
+		globalThis.fetch = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				calls.push({
+					url: input instanceof Request ? input.url : String(input),
+					proxy: (init as { proxy?: unknown } | undefined)?.proxy,
+				});
+				return new Response("blocked", { status: 503 });
+			},
+			{ preconnect: nativeFetch.preconnect },
+		);
+
+		Bun.env.PI_PROXY = PROXY;
+		Bun.env.PI_PROXY_OPENAI_CODEX = "http://127.0.0.1:10808";
+		installGlobalProxyFetch();
+
+		await expect(loginOpenAICodexDevice({})).rejects.toThrow("Device authorization initiation failed: 503");
+		expect(calls).toHaveLength(1);
+		expect(calls[0].url).toBe("https://auth.openai.com/api/accounts/deviceauth/usercode");
+		expect(calls[0].proxy).toBe("http://127.0.0.1:10808");
+	});
+});
+
+interface MockConnectProxy {
+	url: string;
+	targets: string[];
+	close(): Promise<void>;
+}
+
+async function createMockConnectProxy(): Promise<MockConnectProxy> {
+	const targets: string[] = [];
+	const sockets = new Set<net.Socket>();
+	const server = net.createServer(socket => {
+		sockets.add(socket);
+		socket.once("close", () => sockets.delete(socket));
+		let buf = "";
+		socket.on("data", chunk => {
+			buf += chunk.toString("latin1");
+			const headerEnd = buf.indexOf("\r\n\r\n");
+			if (headerEnd === -1) return;
+			const firstLine = buf.slice(0, buf.indexOf("\r\n"));
+			const match = /^CONNECT\s+(\S+)\s+HTTP\/1\.[01]$/i.exec(firstLine);
+			if (match) targets.push(match[1]);
+			socket.end("HTTP/1.1 502 Mock Proxy Intercepted\r\nConnection: close\r\n\r\n");
+		});
+	});
+	const listening = Promise.withResolvers<void>();
+	server.once("error", listening.reject);
+	server.listen(0, "127.0.0.1", listening.resolve);
+	await listening.promise;
+	const address = server.address();
+	if (!address || typeof address === "string") throw new Error("Expected TCP address");
+	return {
+		url: `http://127.0.0.1:${address.port}`,
+		targets,
+		async close() {
+			for (const s of sockets) s.destroy();
+			const closed = Promise.withResolvers<void>();
+			server.close(err => (err ? closed.reject(err) : closed.resolve()));
+			await closed.promise;
+		},
+	};
+}
+
+describe("end-to-end dual mock proxy routing (Kazakhstan split vs Slovakia OpenAI)", () => {
+	const nativeFetch = globalThis.fetch;
+	const savedEnv: Record<string, string | undefined> = {};
+	const envKeys = [
+		"HTTP_PROXY",
+		"HTTPS_PROXY",
+		"ALL_PROXY",
+		"NO_PROXY",
+		"http_proxy",
+		"https_proxy",
+		"all_proxy",
+		"no_proxy",
+		"PI_PROXY",
+		"PI_PROXY_ANTIGRAVITY_CLI",
+		"PI_PROXY_GOOGLE_ANTIGRAVITY",
+		"PI_PROXY_OPENAI_CODEX",
+		"PI_PROXY_OPENAI",
+	];
+
+	beforeEach(() => {
+		for (const key of envKeys) {
+			savedEnv[key] = Bun.env[key];
+			delete Bun.env[key];
+		}
+		globalThis.fetch = nativeFetch;
+		__resetGlobalProxyFetch();
+		__resetProxyCache();
+	});
+
+	afterEach(() => {
+		globalThis.fetch = nativeFetch;
+		__resetGlobalProxyFetch();
+		__resetProxyCache();
+		for (const key of envKeys) {
+			if (savedEnv[key] === undefined) delete Bun.env[key];
+			else Bun.env[key] = savedEnv[key];
+		}
+	});
+
+	it("sends Antigravity + default traffic to mock KZ proxy and OpenAI/Codex traffic to mock SK proxy", async () => {
+		const kzProxy = await createMockConnectProxy();
+		const skProxy = await createMockConnectProxy();
+		try {
+			// Exact env layout produced by AI-Agents oh-my-pi/launch.py
+			Bun.env.HTTP_PROXY = Bun.env.HTTPS_PROXY = Bun.env.ALL_PROXY = kzProxy.url;
+			Bun.env.NO_PROXY = "localhost,127.0.0.1,::1,kimi.com";
+			Bun.env.PI_PROXY = kzProxy.url;
+			Bun.env.PI_PROXY_ANTIGRAVITY_CLI = kzProxy.url;
+			Bun.env.PI_PROXY_GOOGLE_ANTIGRAVITY = kzProxy.url;
+			Bun.env.PI_PROXY_OPENAI_CODEX = skProxy.url;
+			Bun.env.PI_PROXY_OPENAI = skProxy.url;
+
+			installGlobalProxyFetch();
+
+			// 1. OpenAI Codex stream fetch -> SK proxy
+			await wrapFetchForProxy(globalThis.fetch, "openai-codex")("https://chatgpt.com/backend-api/codex/responses").catch(
+				() => {},
+			);
+			// 2. OpenAI Codex OAuth token refresh -> SK proxy
+			const codexProvider = getProviderDefinition("openai-codex");
+			await codexProvider!
+				.refreshToken!({ access: "a", refresh: "r", expires: 0, accountId: "acct" })
+				.catch(() => {});
+			// 3. OpenAI Codex device login -> SK proxy
+			await loginOpenAICodexDevice({}).catch(() => {});
+			// 4. OpenAI API -> SK proxy
+			await wrapFetchForProxy(globalThis.fetch, "openai")("https://api.openai.com/v1/responses").catch(() => {});
+
+			// 5. Google Antigravity -> KZ proxy
+			await wrapFetchForProxy(globalThis.fetch, "google-antigravity")(
+				"https://cloudcode-pa.googleapis.com/v1internal",
+			).catch(() => {});
+			// 6. Antigravity CLI scoped fetch -> KZ proxy
+			await agyProxyFetch(globalThis.fetch)("https://www.googleapis.com/oauth2/v1/userinfo").catch(() => {});
+			// 7. Default/non-AI fetch -> KZ split proxy (which routes unmatched hosts direct)
+			await globalThis.fetch("https://example.com/").catch(() => {});
+
+			expect(skProxy.targets).toEqual([
+				"chatgpt.com:443",
+				"auth.openai.com:443",
+				"auth.openai.com:443",
+				"api.openai.com:443",
+			]);
+			expect(kzProxy.targets).toEqual([
+				"cloudcode-pa.googleapis.com:443",
+				"www.googleapis.com:443",
+				"example.com:443",
+			]);
+			// 8. Kimi bypasses both proxies
+			expect(shouldBypassProxy(new URL("https://api.kimi.com/coding/v1"))).toBe(true);
+		} finally {
+			await kzProxy.close();
+			await skProxy.close();
 		}
 	});
 });

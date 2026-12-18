@@ -27,6 +27,7 @@ import type {
 	ImageGenerationResult,
 } from "@oh-my-pi/pi-ai/images/types";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -4179,7 +4180,7 @@ export class ModelRegistry {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
-			fetch: this.#fetch,
+			fetch: wrapFetchForProxy(this.#fetch, descriptor.providerId),
 			region: identity?.region,
 			inferenceRegion: identity?.inferenceRegion,
 			orgId: identity?.orgId,
@@ -4219,7 +4220,7 @@ export class ModelRegistry {
 								})) ?? null
 							);
 						},
-						fetch: this.#fetch,
+						fetch: wrapFetchForProxy(this.#fetch, "kiro"),
 					}),
 			},
 			{
@@ -4233,6 +4234,7 @@ export class ModelRegistry {
 					// actually being sent: a runtime provider's command key is only a
 					// fallback behind a live OAuth token, which `peek` returns first.
 					const configuredBaseUrl = this.#descriptorBaseUrl("openai-codex");
+					const codexFetch = wrapFetchForProxy(this.#fetch, "openai-codex");
 					const officialCredential =
 						accessToken === getEnvApiKey("openai-codex") ||
 						getOAuthCredentialsForProvider(this.authStorage, "openai-codex").some(
@@ -4243,13 +4245,13 @@ export class ModelRegistry {
 							baseUrl: officialCredential ? undefined : configuredBaseUrl,
 							resolveAccounts: () =>
 								resolveOAuthDiscoveryAccounts(this.authStorage, "openai-codex", accessToken),
-							fetch: this.#fetch,
+							fetch: codexFetch,
 						});
 					}
 					return openaiCodexModelManagerOptions({
 						baseUrl: configuredBaseUrl,
 						resolveAccounts: async () => [{ accessToken }],
-						fetch: this.#fetch,
+						fetch: codexFetch,
 					});
 				},
 			},
