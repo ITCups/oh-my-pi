@@ -2057,7 +2057,7 @@ async function openCodexSseTransport(
 			requestSetup.firstEventTimeoutMs,
 			options?.codexSseMaxAttempts,
 			codexRawEventObserver(options, model),
-			wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+			options?.fetch,
 			options?.onResponse
 				? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 				: undefined,

@@ -3753,6 +3753,7 @@ describe("Codex durable request evidence", () => {
 					return id;
 				});
 				const sends: { attemptId: string; encoding: string | null }[] = [];
+				let resendBody: unknown;
 				const model = createCodexTestModel("https://chatgpt.com/backend-api");
 				const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
 					apiKey: createCodexTestToken(),
@@ -3770,12 +3771,14 @@ describe("Codex durable request evidence", () => {
 							attemptId: generated.at(-1) ?? "",
 							encoding: new Headers(init?.headers).get("content-encoding"),
 						});
+						if (sends.length === 2) resendBody = init?.body;
 						return sends.length === 1
 							? new Response("unsupported content encoding", { status: 415 })
 							: response("resp_compression_resend");
 					}) as FetchImpl,
 				}).result();
 				expect(sends.map(send => send.encoding)).toEqual(["zstd", null]);
+				expect(JSON.parse(String(resendBody)).instructions).toBe("Compression fixture. ".repeat(100));
 				expect(sends[0]?.attemptId).not.toBe(sends[1]?.attemptId);
 				expect(expectEvidence(result, "http", "resp_compression_resend", "low").attemptId).toBe(
 					sends[1]?.attemptId,
