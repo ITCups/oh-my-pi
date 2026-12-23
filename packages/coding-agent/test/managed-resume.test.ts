@@ -60,4 +60,4 @@ try { await reader.route(process.env.ID,process.env.FILE); console.log('cold'); 
 	expect(run([row], false).stdout.toString()).toContain("Cannot apply startup actions");
 	expect(run([]).stdout.toString()).toContain("--takeover requires");
 	expect(run([], true, false).stdout.toString()).toContain("cold");
-}, 15000);
+}, process.platform === "win32" ? 60000 : 15000);
