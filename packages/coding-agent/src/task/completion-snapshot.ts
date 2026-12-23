@@ -3,13 +3,11 @@ import * as path from "node:path";
 import * as fsNative from "node:fs";
 import { createHash } from "node:crypto";
 import type { CompletionValidationSnapshot } from "../extensibility/extensions/types";
+import { windowsSnapshotAccess } from "./completion-snapshot-windows";
 
 /** Validate the complete private snapshot, including files not named by the caller. */
 export async function assertCompletionSnapshot(snapshot: CompletionValidationSnapshot): Promise<void> {
-	if (process.platform === "win32")
-		throw new Error(
-			"Completion validation snapshots are unsupported on Windows: POSIX ownership and permissions are required.",
-		);
+	const windows = process.platform === "win32";
 	const fail = (): never => {
 		throw new Error("Invalid completion validation snapshot");
 	};
@@ -32,8 +30,9 @@ export async function assertCompletionSnapshot(snapshot: CompletionValidationSna
 	if (
 		!rootStat.isDirectory() ||
 		rootStat.isSymbolicLink() ||
-		(rootStat.mode & 0o777) !== 0o500 ||
-		rootStat.uid !== process.getuid?.() ||
+		(windows
+			? !windowsSnapshotAccess(snapshot.path, true)
+			: (rootStat.mode & 0o777) !== 0o500 || rootStat.uid !== process.getuid?.()) ||
 		(await fs.realpath(snapshot.path)) !== snapshot.path
 	)
 		fail();
@@ -42,7 +41,7 @@ export async function assertCompletionSnapshot(snapshot: CompletionValidationSna
 	if (
 		!markerStat.isFile() ||
 		markerStat.nlink !== 1 ||
-		(markerStat.mode & 0o777) !== 0o400 ||
+		(windows ? !windowsSnapshotAccess(marker, false) : (markerStat.mode & 0o777) !== 0o400) ||
 		(await fs.readFile(marker, "utf8")) !== snapshot.id
 	)
 		fail();
@@ -69,14 +68,25 @@ export async function assertCompletionSnapshot(snapshot: CompletionValidationSna
 		fail();
 	const visit = async (dir: string, key: string): Promise<void> => {
 		const stat = await fs.lstat(dir);
-		if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o777) !== 0o500) fail();
+		if (
+			!stat.isDirectory() ||
+			stat.isSymbolicLink() ||
+			(windows ? !windowsSnapshotAccess(dir, true) : (stat.mode & 0o777) !== 0o500)
+		)
+			fail();
 		for (const name of await fs.readdir(dir)) {
 			const file = path.join(dir, name),
 				logical = `${key}/${name}`;
 			const item = await fs.lstat(file);
 			if (item.isDirectory() && !item.isSymbolicLink()) await visit(file, logical);
 			else {
-				if (!item.isFile() || item.isSymbolicLink() || item.nlink !== 1 || (item.mode & 0o666) !== 0o400) fail();
+				if (
+					!item.isFile() ||
+					item.isSymbolicLink() ||
+					item.nlink !== 1 ||
+					(windows ? !windowsSnapshotAccess(file, false) : (item.mode & 0o666) !== 0o400)
+				)
+					fail();
 				const hash = createHash("sha256");
 				for await (const chunk of fsNative.createReadStream(file)) hash.update(chunk);
 				if (expected.get(logical) !== hash.digest("hex")) fail();

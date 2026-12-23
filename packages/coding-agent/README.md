@@ -72,8 +72,11 @@ the trusted user `completion_validator` role, the exact approved same-provider
 model/effort, existing model allowlists, and no child spawning. Local models require
 an explicit grant; being the active parent does not grant an exemption.
 
-Immutable-v2 snapshots retain the existing POSIX-only ownership and read-only
-permission contract; Windows rejects this snapshot mode rather than weakening it.
+Immutable-v2 snapshots require private read-only access. POSIX uses ownership and
+mode bits. On Windows, use an adapter that seals each entry with a protected,
+current-user-only read ACL (plus traversal for directories). The runtime verifies
+each ACL and file digest before and after the audit. Missing Windows security APIs,
+unverifiable permissions, reparse points and linked files prevent acceptance.
 Native scoped owner confirmations require explicit Submit. Signed journal records
 can verify past consumption, but reloading them never restores live approval authority.
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Allow Windows completion audits with a compatible adapter that seals snapshots using private, read-only Windows permissions.
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes
