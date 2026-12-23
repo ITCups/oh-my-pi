@@ -9,6 +9,7 @@ interface BrokerNativeAccess {
 
 export interface BrokerBridgeOptions {
 	accessPath?: string;
+	getResumeTarget?: () => { sessionId: string; sessionFile?: string };
 	onDetachedChange: (detached: boolean) => void;
 }
 
@@ -26,10 +27,12 @@ export class BrokerSessionBridge {
 	#lastBusy: boolean | undefined;
 	#lastDetached: boolean | undefined;
 	#onDetachedChange: (detached: boolean) => void;
+	#getResumeTarget: BrokerBridgeOptions["getResumeTarget"];
 	#reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(options: BrokerBridgeOptions) {
 		this.#onDetachedChange = options.onDetachedChange;
+		this.#getResumeTarget = options.getResumeTarget;
 		const accessPath = options.accessPath ?? process.env.TERMINAL_NATIVE_ACCESS;
 		if (!accessPath) return;
 		try {
@@ -58,6 +61,11 @@ export class BrokerSessionBridge {
 		});
 	}
 
+	/** Refresh discovery even with tracker extensions disabled. Never a proof of ownership. */
+	publishSession(): void {
+		if (this.#getResumeTarget) this.#send({ action: "resume-session", sessionId: this.#getResumeTarget().sessionId });
+	}
+
 	dispose(): void {
 		this.#disposed = true;
 		if (this.#reconnectTimer) {
@@ -83,7 +91,8 @@ export class BrokerSessionBridge {
 		socket.setEncoding("utf8");
 		socket.on("connect", () => {
 			if (this.#disposed || this.#socket !== socket) return;
-			this.#send({ action: "subscribe-attendance" });
+			this.#send({ action: "subscribe-attendance", resumeProtocol: this.#getResumeTarget ? 1 : undefined });
+			this.publishSession();
 			if (this.#lastBusy !== undefined) {
 				this.#send({ action: "activity-state", busy: this.#lastBusy });
 			}
@@ -126,7 +135,17 @@ export class BrokerSessionBridge {
 	#handleMessage(line: string): void {
 		if (!line.trim()) return;
 		try {
-			const msg = JSON.parse(line) as { attendance?: unknown };
+			const msg = JSON.parse(line) as { attendance?: unknown; event?: string; challenge?: string };
+			if (msg.event === "verify-resume" && typeof msg.challenge === "string" && this.#getResumeTarget) {
+				const target = this.#getResumeTarget();
+				this.#send({
+					action: "verify-resume",
+					challenge: msg.challenge,
+					sessionId: target?.sessionId ?? null,
+					sessionFile: target?.sessionFile ?? null,
+				});
+				return;
+			}
 			if (typeof msg.attendance === "number" && Number.isFinite(msg.attendance)) {
 				const detached = msg.attendance <= 0;
 				if (detached !== this.#lastDetached) {

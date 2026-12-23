@@ -2,6 +2,7 @@
  * Interactive mode for the coding agent.
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
+import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { BrokerSessionBridge } from "./broker-bridge";
@@ -2249,6 +2250,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
 		this.#brokerBridge?.dispose();
 		this.#brokerBridge = new BrokerSessionBridge({
+			getResumeTarget: process.env.TERMINAL_BROKER_SESSION_ID && !process.env.ATLAS_HOST_ROOT
+				? () => {
+						const manager = this.session.sessionManager;
+						const sessionId = manager.getSessionId();
+						const file = manager.getSessionFile();
+						if (!file || this.session.isSessionTransitioning || !manager.isSessionOnDisk()) return { sessionId };
+						try {
+							return { sessionId, sessionFile: realpathSync(file) };
+						} catch {
+							return { sessionId };
+						}
+					}
+				: undefined,
 			onDetachedChange: detached => {
 				this.shell.host?.setDetached(detached);
 			},
@@ -2720,7 +2734,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#liveCommandController.stop();
 			await this.#quiesceVibeForSessionSwitch();
 		});
-		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
+		this.session.setSessionSwitchReconciler?.(async () => {
+			await this.#reconcileModeFromSession({ preserveActiveGoal: true });
+			this.#brokerBridge?.publishSession();
+		});
 		{
 			// Readiness precedes the restored modes' broadcast: a `mode_changed` handler may act on them.
 			using _hold = this.#holdModeChanges();

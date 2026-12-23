@@ -4,6 +4,8 @@
 
 ### Added
 
+- Let the managed launcher attach `omp -r` to a verified running background terminal without opening another history writer.
+
 - Allow Windows completion audits with a compatible adapter that seals snapshots using private, read-only Windows permissions.
 
 ### Fixed

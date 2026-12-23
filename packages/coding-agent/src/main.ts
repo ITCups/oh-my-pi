@@ -149,6 +149,8 @@ import {
 import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { withNativeHistoryOwnership } from "./local-control/native-history";
+import { type ManagedResume, managedResume } from "./cli/managed-resume";
+import { readSessionHeaderIdSync } from "./session/session-header-id";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "./system-prompt";
@@ -229,7 +231,7 @@ type SessionPicker = (
 ) => Promise<SessionInfo | null>;
 
 /** Resume/import-only graph boundary; ordinary launches never construct a picker. */
-async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionPicker> {
+async function loadSessionPicker(init?: { foreign?: boolean; background?: ManagedResume }): Promise<SessionPicker> {
 	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
 		await Promise.all([
 			import("./cli/session-picker"),
@@ -259,7 +261,10 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
 						loadFamilyTree: paths => readFamilyTree(paths, storage),
-						loadAllSessions: () => SessionManager.listAllForPicker(storage),
+						loadAllSessions: async () => {
+							const listing = await SessionManager.listAllForPicker(storage);
+							return init?.background?.listing(listing) ?? listing;
+						},
 					}),
 		});
 	};
@@ -1356,6 +1361,7 @@ export async function createSessionManager(
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
 		exclusiveOwnership?: boolean;
+		background?: ManagedResume;
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
@@ -1396,6 +1402,11 @@ export async function createSessionManager(
 			// The conversation may have gone on in a sibling file while another process held this one.
 			const continuation = await findSessionContinuation(sessionArg);
 			if (continuation) options.onSessionContinuation?.(continuation);
+			if (options.background) {
+				const id = readSessionHeaderIdSync(sessionArg);
+				if (!id) throw sessionNotFound(sessionArg);
+				await options.background.route(continuation?.session.id ?? id, continuation?.session.path ?? sessionArg, id);
+			}
 			let manager: SessionManager;
 			try {
 				manager = await SessionManager.open(continuation?.session.path ?? sessionArg, sessionDir, undefined, {
@@ -1412,6 +1423,11 @@ export async function createSessionManager(
 		const target = await resolveResumeTarget(sessionArg, cwd, sessionDir);
 		if (!target) throw sessionNotFound(sessionArg);
 		if (target.continuation) options.onSessionContinuation?.(target.continuation);
+		await options.background?.route(
+			target.session.id,
+			target.session.path,
+			target.continuation ? readSessionHeaderIdSync(target.continuation.from) : undefined,
+		);
 		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
 		return manager && (await forkIfMovedAway(manager, sessionDir));
 	}
@@ -2097,6 +2113,9 @@ export async function runRootCommand(
 			}
 		};
 		const foreignSource = await exitOnSessionResolutionError(() => resolveForeignSessionSource(parsedArgs));
+		const background = await exitOnSessionResolutionError(() =>
+			managedResume(isInteractive && !!parsedArgs.resume && !foreignSource && !parsedArgs.fork && !parsedArgs.noSession, pauseStartupWatchdog),
+		);
 		let sessionManager = await exitOnSessionResolutionError(() =>
 			foreignSource
 				? importForeignSession(foreignSource)
@@ -2112,6 +2131,7 @@ export async function runRootCommand(
 						{
 							nativeFlagOwnership: "preliminary",
 							exclusiveOwnership: isInteractive && !!process.env.ATLAS_HOST_ROOT,
+							background,
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
 						},
 					),
@@ -2174,10 +2194,11 @@ export async function runRootCommand(
 			}
 			if (outputSchema !== undefined) throw schemaLaunchPickerError("--resume");
 			pauseStartupWatchdog();
-			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
-			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
-				completeSessions: folder.complete,
-				allSessions: preloadedAllSessions,
+			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker({ background }));
+			const listing = background?.listing(folder) ?? folder;
+			const picked = await logger.time("selectSession", selectSessionImpl, listing.sessions, {
+				completeSessions: listing.complete,
+				allSessions: background && preloadedAllSessions ? background.listing(preloadedAllSessions) : preloadedAllSessions,
 			});
 			resumeStartupWatchdog();
 			if (!picked) exitWithNotice(parsedArgs, "No session selected");
@@ -2192,6 +2213,7 @@ export async function runRootCommand(
 				const continuation = await findSessionContinuation(selected.path);
 				if (continuation) resumedContinuations.push(continuation);
 				const chosen = continuation?.session ?? selected;
+				await background?.route(chosen.id, chosen.path, selected.id);
 				return withNativeHistoryOwnership(
 					async () =>
 						forkIfMovedAway(
