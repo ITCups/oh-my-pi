@@ -1690,6 +1690,8 @@ export interface MessageUpdateEvent {
 export interface MessageEndEvent {
 	type: "message_end";
 	message: AgentMessage;
+	/** Exact local assistant journal link after append, not a disk flush or proof of provider dispatch. */
+	getJournalReceipt?: () => Promise<{ sessionId: string; entryId: string; timestamp: string } | undefined>;
 }
 
 /**

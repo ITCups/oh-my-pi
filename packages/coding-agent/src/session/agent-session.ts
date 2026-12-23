@@ -6162,7 +6162,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
+	async #emitSessionEvent(
+		event: AgentSessionEvent,
+		options: { detachExtensions?: boolean; persistence?: Promise<void> } = {},
+	): Promise<void> {
 		if (event.type === "tool_execution_update") {
 			// Returned background calls have no later tool result to persist their
 			// terminal frame. Keep the latest update for future focus rebuilds;
@@ -6192,7 +6195,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// unrelated events, mid-turn maintenance, or queued steering. `agent_end` needs
 		// no deferral: #checkRun emits it only once no prompt is in flight.
 		this.#emit(event);
-		const extensionEmit = this.#emitExtensionEvent(event);
+		const extensionEmit = this.#emitExtensionEvent(event, options.persistence);
 		if (options.detachExtensions) {
 			void extensionEmit.catch(error => {
 				logger.warn("Detached session event extension emit failed", {
@@ -7011,7 +7014,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (event.type !== "agent_end") {
 			try {
-				await this.#emitSessionEvent(event);
+				await this.#emitSessionEvent(event, { persistence: messageEndPersistence });
 			} catch (error) {
 				if (event.type === "message_end") {
 					try {
@@ -8466,7 +8469,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Emit extension events based on session events */
-	async #emitExtensionEvent(event: AgentSessionEvent): Promise<void> {
+	async #emitExtensionEvent(event: AgentSessionEvent, persistence?: Promise<void>): Promise<void> {
 		if (!this.#extensionRunner) return;
 		if (event.type === "agent_start") {
 			this.#turnIndex = 0;
@@ -8481,6 +8484,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!this.#extensionRunner.hasHandlers(event.type)) return;
 		const mapped = extensionEventFromSessionEvent(event, this.#turnIndex);
 		if (!mapped) return;
+		if (
+			mapped.type === "message_end" &&
+			event.type === "message_end" &&
+			event.message.role === "assistant" &&
+			persistence
+		) {
+			const message = event.message as PersistedAssistantMessage;
+			const sessionId = this.sessionManager.getSessionId();
+			const generation = this.#promptGeneration;
+			// Keep the detached notification serializable for observers that clone it.
+			Object.defineProperty(mapped, "getJournalReceipt", {
+				value: async () => {
+					await persistence;
+					if (generation !== this.#promptGeneration || sessionId !== this.sessionManager.getSessionId()) return;
+					const entryId = message[kPersistedSessionEntryId];
+					const entry = entryId && this.sessionManager.getEntry(entryId);
+					if (!entry || entry.type !== "message" || entry.message !== message) return;
+					return { sessionId, entryId: entry.id, timestamp: entry.timestamp };
+				},
+			});
+		}
 		if (event.type === "turn_end") this.#turnIndex++;
 		await this.#extensionRunner.emit(mapped);
 	}

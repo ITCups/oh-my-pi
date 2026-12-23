@@ -152,6 +152,46 @@ describe("AgentSession.newSession boundary", () => {
 		expect(fs.existsSync(successorSessionFile!)).toBe(false);
 	});
 
+	it.each(["aborted", "error"] as const)(
+		"links detached %s callbacks to their own journal entry",
+		async stopReason => {
+			const receipts: Promise<{ sessionId: string; entryId: string; timestamp: string } | undefined>[] = [];
+			const { agent, session, sessionManager } = await createHarness(pi =>
+				pi.on("message_end", event => {
+					structuredClone(event);
+					if (event.getJournalReceipt) receipts.push(event.getJournalReceipt());
+				}),
+			);
+			const message = { ...assistantMsg("partial reply"), stopReason, errorMessage: "interrupted" };
+			agent.emitExternalEvent({ type: "message_end", message });
+			agent.emitExternalEvent({ type: "message_end", message: { ...message, timestamp: message.timestamp + 1 } });
+			await session.settleInFlightMessagePersistence();
+			const entries = sessionManager.getEntries().filter(entry => entry.type === "message");
+			expect(entries).toHaveLength(2);
+			expect(await Promise.all(receipts)).toEqual(
+				entries.map(entry => ({
+					sessionId: sessionManager.getSessionId(),
+					entryId: entry.id,
+					timestamp: entry.timestamp,
+				})),
+			);
+		},
+	);
+
+	it("does not return a previous session's receipt after replacement", async () => {
+		let readReceipt: (() => Promise<unknown>) | undefined;
+		const { agent, session } = await createHarness(pi =>
+			pi.on("message_end", event => {
+				readReceipt = event.getJournalReceipt;
+			}),
+		);
+		agent.emitExternalEvent({ type: "message_end", message: assistantMsg("previous answer") });
+		await session.settleInFlightMessagePersistence();
+		expect(await readReceipt?.()).toBeDefined();
+		expect(await session.newSession()).toBe(true);
+		expect(await readReceipt?.()).toBeUndefined();
+	});
+
 	it("keeps old-session messages out of the new session when notifications finish late", async () => {
 		const persisting = gate();
 		const { agent, session, sessionManager } = await createHarness(pi => pi.on("message_end", persisting.pass));
