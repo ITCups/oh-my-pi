@@ -169,11 +169,18 @@ const LEADING_THINKING_FENCE_RE = /^\s*```(?:thinking|reasoning)\b[\s\S]*?```\s*
 const LEADING_PROSE_THINKING_PREAMBLE_RE =
 	/^[ \t]*(?:(?:here(?:['’]s| is)[ \t]+(?:a|the|my)[ \t]+)|my[ \t]+)?(?:thinking|thought|reasoning)[ \t]+process[ \t]*:?[ \t]*(?:\r?\n|$)/i;
 
-function getTitleModels(registry: ModelRegistry, settings: Settings, currentModel?: Model<Api>): Model<Api>[] {
+type TitleModels = [Model<Api>, ...Model<Api>[]];
+
+/** Resolve title candidates without starting a request or assuming titling is required. */
+export function resolveTitleModels(
+	registry: ModelRegistry,
+	settings: Settings,
+	currentModel?: Model<Api>,
+): TitleModels | undefined {
 	const offline = cfgOffline.get(settings);
-	if (offline && !currentModel?.provider) return [];
+	if (offline && !currentModel?.provider) return undefined;
 	const availableModels = roleCandidatePool("tiny", settings, registry);
-	if (availableModels.length === 0) return [];
+	if (availableModels.length === 0) return undefined;
 
 	const models = collectOnlineTinyCandidates(["tiny", "commit", "smol"], settings, availableModels).map(
 		candidate => candidate.model,
@@ -205,7 +212,8 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 			models.push(model);
 		}
 	}
-	return offline ? models.filter(model => model.provider === currentModel?.provider) : models;
+	const candidates = offline ? models.filter(model => model.provider === currentModel?.provider) : models;
+	return candidates.length ? (candidates as TitleModels) : undefined;
 }
 
 /**
@@ -294,13 +302,45 @@ export async function generateSessionTitle(
 		return null;
 	}
 
-	const models = getTitleModels(registry, settings, currentModel);
-	const firstModel = models[0];
-	if (!firstModel) {
+	const models = resolveTitleModels(registry, settings, currentModel);
+	if (!models) {
 		logger.warn("title-generator: no title model found", { titleSessionId: sessionId, reason: "no-title-model" });
 		return null;
 	}
+	return generateTitleWithModels(firstMessage, models, registry, {
+		sessionId,
+		metadataResolver,
+		customSystemPrompt,
+		signal,
+		credentialSourceSessionId,
+		onUsage,
+	});
+}
 
+interface SelectedTitleOptions {
+	sessionId?: string;
+	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
+	customSystemPrompt?: string;
+	signal?: AbortSignal;
+	credentialSourceSessionId?: string;
+	onUsage?: TitleUsageReporter;
+}
+
+/** Generate from a caller-selected roster after checking the input is titleable. */
+export async function generateTitleWithModels(
+	firstMessage: string,
+	models: TitleModels,
+	registry: ModelRegistry,
+	{
+		sessionId,
+		metadataResolver,
+		customSystemPrompt,
+		signal,
+		credentialSourceSessionId,
+		onUsage,
+	}: SelectedTitleOptions,
+): Promise<string | null> {
+	const firstModel = models[0];
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
 	if (firstModel.api !== "local-inference") {
 		return generateTitleOnlineWithModels(

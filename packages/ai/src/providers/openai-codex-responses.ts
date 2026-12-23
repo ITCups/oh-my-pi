@@ -507,6 +507,8 @@ interface CodexMetadataSessionState {
 	compactionOperationId?: string;
 	reuseTurnForNextRequest?: boolean;
 	turnStates: Map<string, CodexTurnStateCell>;
+	/** Reported removals only, scoped to this conversation and transport lane. */
+	reportedReasoningDrops?: Map<string, { lastIds?: ReadonlySet<string> }>;
 }
 
 interface CodexCompatibilityIdentity {
@@ -1928,21 +1930,22 @@ async function openCodexWebSocketTransport(
 				: [...chainCarriedInput, ...(websocketRequest.input ?? [])];
 		}
 		recordCodexTurnRequestDiagnostics(websocketState, websocketRequest, "websocket", canAppendBeforeRequest);
-		const requestBodyForState = cloneJsonTree(requestContext.transformedBody);
-		// `onPayload` may rewrite the outgoing frame (e.g. drop `stream_options` or
-		// change `service_tier`); recorded state must reflect what was actually
-		// sent — the sequential-cutoff summary decoder and the served-tier
-		// fallback key off it.
-		if (websocketRequest.stream_options === undefined) {
-			delete requestBodyForState.stream_options;
-		} else {
-			requestBodyForState.stream_options = websocketRequest.stream_options;
-		}
-		if (websocketRequest.service_tier === undefined) {
-			delete requestBodyForState.service_tier;
-		} else {
-			requestBodyForState.service_tier = websocketRequest.service_tier;
-		}
+		// Chaining compares against what the server actually received. A hook can
+		// edit the delta (or the full input); recording the unmodified transcript
+		// would silently continue the wrong conversation on the next request.
+		const snapshot = (frame: Partial<RequestBody>, copyCarriedInput = false) => {
+			const { type, previous_response_id: responseAnchor, ...sentBody } = frame;
+			if (type !== "response.create") sentBody.input = undefined;
+			else if (responseAnchor) {
+				sentBody.input =
+					responseAnchor === chainedBody.previous_response_id && Array.isArray(sentBody.input)
+						? [...(copyCarriedInput ? cloneJsonTree(chainCarriedInput) : chainCarriedInput), ...sentBody.input]
+						: undefined;
+			}
+			return sentBody;
+		};
+		const requestBodyForState: RequestBody = { model: websocketRequest.model };
+		if (!options?.onPayload) Object.assign(requestBodyForState, cloneJsonTree(snapshot(websocketRequest)));
 		requestContext.rawRequestDump.body = websocketRequest;
 		CODEX_DEBUG &&
 			logger.debug("[codex] codex websocket request", {
@@ -1959,7 +1962,17 @@ async function openCodexWebSocketTransport(
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
 		const eventStream = websocketConnection.streamRequest(
-			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
+			{
+				send: withCodexRoutingFieldsFirst(websocketRequest),
+				onSerialized: options?.onPayload
+					? payload => {
+							const frame = asRecord(JSON.parse(payload));
+							if (!frame) return;
+							// The parsed frame is private; only the carried prefix still needs a copy.
+							Object.assign(requestBodyForState, snapshot(frame, true));
+						}
+					: undefined,
+			},
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -2737,9 +2750,18 @@ class CodexStreamProcessor {
 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
 
 		populateResponsesUsageFromResponse(output, usage);
-		if (response && "input_transformations" in response) {
-			recordResponsesInputTransformations(output, response.input_transformations);
-		}
+		const transformations =
+			response && "input_transformations" in response ? response.input_transformations : undefined;
+		recordResponsesInputTransformations(
+			output,
+			transformations,
+			getCodexReportedReasoningDrops(
+				this.requestContext,
+				this.options,
+				model,
+				Array.isArray(transformations) && transformations.length > 0,
+			),
+		);
 		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
 		delete output.requestEvidence;
 		if (responseId) {
@@ -2787,14 +2809,19 @@ class CodexStreamProcessor {
 					cloneJsonTree(nativeOutputItems),
 					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal, keepItemStatus: true },
 				);
-				if (responseId && replayableResponseItems && replayableResponseItems.length === nativeOutputItems.length) {
+				if (
+					responseId &&
+					Array.isArray(state.lastRequest?.input) &&
+					replayableResponseItems &&
+					replayableResponseItems.length === nativeOutputItems.length
+				) {
 					state.lastResponseId = responseId;
 					state.lastResponseItems = replayableResponseItems;
 					state.canAppend = rawEvent.type === "response.done" || rawEvent.type === "response.completed" || steered;
 				} else {
-					// No response id, or replay sanitization dropped an item the server
-					// still holds. Sanitization is 1:1-or-fewer, so either case makes the
-					// append baseline untrustworthy; next turn must replay in full.
+					// No response id, unknown input after a payload hook, or replay
+					// sanitization dropped something the server still holds. The append
+					// baseline is untrustworthy; next turn must replay in full.
 					resetCodexWebSocketAppendState(state);
 				}
 			}
@@ -3570,6 +3597,39 @@ function getCodexWebSocketSessionKey(
 	return `${credentialKey}:${baseUrl}:${model.id}:${normalizedSessionId}${liteSuffix}`;
 }
 
+function getCodexReportedReasoningDrops(
+	request: CodexRequestContext,
+	options: OpenAICodexResponsesOptions | undefined,
+	model: Model<"openai-codex-responses">,
+	create: boolean,
+): { lastIds?: ReadonlySet<string> } | undefined {
+	const parent = normalizeOpenAIPromptCacheKey(options?.parentSessionId);
+	const sessionId = parent ?? request.transportSessionId;
+	const providerState =
+		parent && options?.parentProviderSessionState
+			? peekCodexProviderSessionState(options.parentProviderSessionState)
+			: request.providerSessionState;
+	if (!sessionId || !providerState) return undefined;
+	const session =
+		providerState.metadataSessions.get(sessionId) ??
+		(create ? getOrCreateCodexMetadataSessionState(sessionId, providerState) : undefined);
+	if (!session || (!create && !session.reportedReasoningDrops)) return undefined;
+	const lane = getCodexWebSocketSessionKey(
+		sessionId,
+		model,
+		request.accountId,
+		request.apiKey,
+		request.baseUrl,
+		request.responsesLite,
+	);
+	if (!lane) return undefined;
+	const scope = JSON.stringify([model.provider, lane, parent !== undefined && parent !== request.transportSessionId]);
+	const lanes = (session.reportedReasoningDrops ??= new Map());
+	let state = lanes.get(scope);
+	if (!state && create) lanes.set(scope, (state = {}));
+	return state;
+}
+
 function getCodexWebSocketSessionState(
 	sessionKey: string,
 	sessionId: string,
@@ -3906,7 +3966,8 @@ function buildCodexChainedRequestBody(
 				state.lastRequest,
 				state.lastResponseItems,
 				requestBody,
-				CODEX_CHAIN_TOP_LEVEL_EXCLUDE_MAP,
+				// Codex preserves lifecycle fields on replay; GPT-6 binds reasoning to them.
+				{ additionalTopLevelExcludeMap: CODEX_CHAIN_TOP_LEVEL_EXCLUDE_MAP, exactItems: true },
 			)
 		: null;
 	if (appendInput && appendInput.length > 0 && state?.lastResponseId) {
@@ -3940,7 +4001,7 @@ interface CodexWebSocketRequestTimeouts {
 
 /** What {@link CodexWebSocketConnection.streamRequest} puts on the wire before reading a response. */
 type CodexWebSocketExchange =
-	| { send: Record<string, unknown> }
+	| { send: Record<string, unknown>; onSerialized?: (payload: string) => void }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
 
@@ -4151,6 +4212,7 @@ class CodexWebSocketConnection {
 				{
 					serialize: frame => {
 						const serialized = serializeCodexRequest(frame);
+						if ("send" in exchange) exchange.onSerialized?.(serialized.payload);
 						evidenceBinding = new CodexRequestEvidenceBinding(serialized, "websocket", provider ?? "");
 						return serialized.payload;
 					},

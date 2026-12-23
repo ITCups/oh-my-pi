@@ -133,7 +133,7 @@ import {
 	discoverLlamaCppModelRuntimeMetadata,
 	discoverLmStudioModelRuntimeMetadata,
 	discoverModelsByProviderType,
-	getImplicitOllamaBaseUrl,
+	getImplicitOllamaEndpoint,
 	getOllamaContextLengthOverride,
 	isDiscoveryAuthRejection,
 	LLAMA_CPP_DEFAULT_BASE_URLS,
@@ -3011,22 +3011,18 @@ export class ModelRegistry {
 		for (const provider of ["local", "web"]) {
 			if (!disabledProviders.has(provider)) this.#keylessProviders.add(provider);
 		}
-		const ollamaEndpointEnv = Bun.env.OLLAMA_BASE_URL?.trim()
-			? "OLLAMA_BASE_URL"
-			: Bun.env.OLLAMA_HOST?.trim()
-				? "OLLAMA_HOST"
-				: undefined;
 		if (!configuredProviders.has("ollama") && !disabledProviders.has("ollama")) {
+			const { baseUrl, endpointEnv, optional } = getImplicitOllamaEndpoint();
 			this.#discoverableProviders.push({
 				provider: "ollama",
 				api: "openai-responses",
-				baseUrl: getImplicitOllamaBaseUrl(),
+				baseUrl,
 				discovery: { type: "ollama" },
-				optional: ollamaEndpointEnv === undefined,
+				optional,
 			});
 			this.#keylessProviders.add("ollama");
 			this.#implicitLocalProviders.add("ollama");
-			if (ollamaEndpointEnv) this.#implicitProviderEndpointEnv.set("ollama", ollamaEndpointEnv);
+			if (endpointEnv) this.#implicitProviderEndpointEnv.set("ollama", endpointEnv);
 		}
 		if (!configuredProviders.has("llama.cpp") && !disabledProviders.has("llama.cpp")) {
 			this.#discoverableProviders.push({

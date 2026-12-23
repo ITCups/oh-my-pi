@@ -33,7 +33,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
-import { sessionHeaderFromPrefix } from "./session-header-id";
+import { readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -214,6 +214,14 @@ export class SessionMoveRefusedError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "SessionMoveRefusedError";
+	}
+}
+
+/** An explicit resume cannot use the journal the user selected. */
+export class SessionResumeRefusedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionResumeRefusedError";
 	}
 }
 
@@ -1099,12 +1107,24 @@ interface SessionManagerStateSnapshot {
 	hasTitleSlot: boolean;
 	onDisk: boolean;
 	needsRewrite: boolean;
+	hasAppendedEntries: boolean;
+	pendingActivationAt: string | undefined;
 	draftOnlySessionCleanupArmed: boolean;
 	fallbackRuntimeOnly: boolean;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
 	entries: SessionEntry[];
+}
+
+interface SessionOpenOptions {
+	initialCwd?: string;
+	parentSession?: string;
+	forkTrigger?: SessionForkTrigger;
+	suppressBreadcrumb?: boolean;
+	throwIfMissing?: boolean;
+	/** Reserve an existing journal for explicit resume, optionally matching a selected id. */
+	resumeSession?: true | string;
 }
 
 interface DiskQueueOptions {
@@ -1373,6 +1393,8 @@ export class SessionManager {
 	 * in-memory (pre-blob-externalization) entry, so inline images survive.
 	 */
 	onEntryAppended?: (entry: SessionEntry) => void;
+	#hasAppendedEntries = false;
+	#pendingActivationAt: string | undefined;
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -2739,6 +2761,7 @@ export class SessionManager {
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
+		this.#hasAppendedEntries = true;
 		const callback = this.onEntryAppended;
 		if (callback) {
 			try {
@@ -2796,6 +2819,8 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 
 		this.#entries = [];
+		this.#hasAppendedEntries = false;
+		this.#pendingActivationAt = undefined;
 		this.#index.clear();
 		this.#cold = undefined;
 		this.#fileIsCurrent = false;
@@ -2838,6 +2863,16 @@ export class SessionManager {
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
+		const activationAt = this.#pendingActivationAt;
+		if (activationAt !== undefined && !this.#released) {
+			this.#pendingActivationAt = undefined;
+			this.#recordEntry({
+				type: "custom",
+				customType: SESSION_ACTIVATION_CUSTOM_TYPE,
+				...this.#freshEntryFields(),
+				timestamp: activationAt,
+			});
+		}
 		return {
 			id: generateId(this.#index),
 			parentId: this.#index.leafId(),
@@ -3013,6 +3048,8 @@ export class SessionManager {
 			expectedDiskSize: this.#expectedDiskSize,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
+			hasAppendedEntries: this.#hasAppendedEntries,
+			pendingActivationAt: this.#pendingActivationAt,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
@@ -3061,6 +3098,8 @@ export class SessionManager {
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
 		this.#forceFileCreation = snapshot.onDisk;
+		this.#hasAppendedEntries = snapshot.hasAppendedEntries;
+		this.#pendingActivationAt = snapshot.pendingActivationAt;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
 		// A completed moveTo drops the stash, so a rollback restores it here.
@@ -3250,10 +3289,97 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 		}
 	}
+	/**
+	 * Reserve an existing journal before a UI switch can interrupt the outgoing
+	 * session. The switch adopts its own reference after rechecking the loaded id.
+	 */
+	async reserveSessionForResume(sessionFile: string, expectedId?: string): Promise<{ id: string } & Disposable> {
+		const id = await readSessionHeaderId(sessionFile);
+		if (!id || (expectedId !== undefined && id !== expectedId)) {
+			throw new SessionResumeRefusedError("The selected history is no longer available. Open the picker again.");
+		}
+		const release = this.#persist
+			? SessionManager.#claimResumeSession(this.#storage, this.#exclusiveOwnership, id, sessionFile)
+			: undefined;
+		return { id, [Symbol.dispose]: () => release?.() };
+	}
+
+	static #claimResumeSession(
+		storage: SessionStorage,
+		exclusive: boolean,
+		sessionId: string,
+		sessionFile: string,
+	): (() => void) | undefined {
+		const acquire = exclusive ? storage.claimExclusiveSession : storage.claimSession;
+		const release = acquire?.call(storage, sessionId, sessionFile, { managed: true });
+		if (release === null || (exclusive && !release)) {
+			throw new SessionResumeRefusedError(
+				"The selected history is open in another omp process or has changed. Close it there before resuming, or explicitly fork it.",
+			);
+		}
+		return release;
+	}
+
+	/** Read once under the writer lease, not from a snapshot of the previous writer's uncommitted tail. */
+	static async #loadForResume(
+		file: string,
+		storage: SessionStorage,
+		exclusive: boolean,
+		requestedId: string | true,
+		throwIfMissing?: boolean,
+	): Promise<{ loaded: SessionLoadResult; claim?: OwnedSessionClaim }> {
+		// File-backed pickers can validate identity without parsing the entire transcript.
+		let id: string | undefined;
+		if (storage instanceof FileSessionStorage) {
+			id = throwIfMissing ? (await readSessionHeaderPrefix(file))?.header.id : await readSessionHeaderId(file);
+		} else {
+			const probed = await loadSessionFile(file, storage, { throwIfMissing });
+			const header = probed.entries[0];
+			if (!probed.invalidHeader && header?.type === "session") id = header.id;
+		}
+		if (!id) throw new SessionResumeRefusedError("The selected history is missing or has an invalid session header.");
+		if (requestedId !== true && requestedId !== id) {
+			throw new SessionResumeRefusedError("The selected history has changed. Open the picker again.");
+		}
+		const release = SessionManager.#claimResumeSession(storage, exclusive, id, file);
+		try {
+			const loaded = await loadSessionFile(file, storage);
+			const fresh = loaded.entries[0];
+			if (loaded.invalidHeader || fresh?.type !== "session" || fresh.id !== id) {
+				throw new SessionResumeRefusedError("The selected history changed while it was being opened.");
+			}
+			if (exclusive && lastSessionTransfer(loaded.entries)?.kind === "departed") {
+				throw new Error("Native history moved away; automatic fork fallback is forbidden");
+			}
+			return { loaded, claim: release ? { sessionId: id, release, refs: 1 } : undefined };
+		} catch (error) {
+			release?.();
+			throw error;
+		}
+	}
+
 	/** Switch to a different session file (resume / branch). */
-	async setSessionFile(sessionFile: string): Promise<void> {
+	async setSessionFile(sessionFile: string, resumeSessionId?: string): Promise<void> {
 		using _writer = this.#moveWriter.enter();
-		await this.#setSessionFile(sessionFile);
+		if (resumeSessionId !== undefined && this.#persist) {
+			await this.#drainAndCloseWriter();
+			const { loaded, claim } = await SessionManager.#loadForResume(
+				sessionFile,
+				this.#storage,
+				this.#exclusiveOwnership,
+				resumeSessionId,
+			);
+			try {
+				await this.#adoptSessionFile(sessionFile, loaded, undefined, claim);
+				this.#updateOwner(this.#sessionFile, this.#cwd, this.#additionalDirectories);
+			} catch (error) {
+				if (claim && this.#sessionClaim === claim) this.#sessionClaim = undefined;
+				SessionManager.#releaseClaimRef(claim);
+				throw error;
+			}
+			return;
+		}
+		await this.#setSessionFile(sessionFile, undefined, { throwIfMissing: resumeSessionId !== undefined });
 	}
 
 	async #setSessionFile(
@@ -3381,6 +3507,10 @@ export class SessionManager {
 			this.#fallbackRuntimeOnly = false;
 		}
 
+		if (this.#sessionId !== header.id) {
+			this.#hasAppendedEntries = false;
+			this.#pendingActivationAt = undefined;
+		}
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
@@ -4475,6 +4605,16 @@ export class SessionManager {
 		const storage = this.#storage;
 		if (storage.existsConfirmedSync) return storage.existsConfirmedSync(sessionFile);
 		return !storage.defersSyncPublish && storage.existsSync(sessionFile);
+	}
+
+	/** A view-only activation must not alter the journal; persist the boundary with the next entry. */
+	deferSessionActivation(): void {
+		if (this.#sessionFile) this.#pendingActivationAt = nowIso();
+	}
+
+	/** Whether this manager added entries, rather than only loading this history. */
+	hasAppendedEntries(): boolean {
+		return this.#hasAppendedEntries;
 	}
 
 	/**
@@ -5889,16 +6029,35 @@ export class SessionManager {
 		filePath: string,
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		options?: {
-			initialCwd?: string;
-			parentSession?: string;
-			/** What created a new session at a missing path from `parentSession`. */
-			forkTrigger?: SessionForkTrigger;
-			suppressBreadcrumb?: boolean;
-			throwIfMissing?: boolean;
-		},
+		options?: SessionOpenOptions,
 	): Promise<SessionManager> {
-		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
+		const reserved = options?.resumeSession
+			? await SessionManager.#loadForResume(
+					filePath,
+					storage,
+					nativeHistoryOwnershipRequired(),
+					options.resumeSession,
+					options.throwIfMissing,
+				)
+			: undefined;
+		try {
+			const probed =
+				reserved?.loaded ?? (await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing }));
+			return await SessionManager.#openLoaded(filePath, sessionDir, storage, probed, options, reserved?.claim);
+		} catch (error) {
+			SessionManager.#releaseClaimRef(reserved?.claim);
+			throw error;
+		}
+	}
+
+	static async #openLoaded(
+		filePath: string,
+		sessionDir: string | undefined,
+		storage: SessionStorage,
+		probed: SessionLoadResult,
+		options: SessionOpenOptions | undefined,
+		resumeClaim: OwnedSessionClaim | undefined,
+	): Promise<SessionManager> {
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project
@@ -5916,6 +6075,11 @@ export class SessionManager {
 				: path.dirname(path.resolve(filePath)));
 		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+		if (options?.resumeSession) {
+			await manager.#adoptSessionFile(filePath, probed, undefined, resumeClaim);
+			manager.#updateOwner(manager.#sessionFile, manager.#cwd, manager.#additionalDirectories);
+			return manager;
+		}
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
 		// yields, so re-read after it and adopt only the fresh snapshot. A
 		// transcript deleted, truncated, or replaced mid-probe then fails
@@ -5966,12 +6130,17 @@ export class SessionManager {
 		recordedCwd: string,
 		cwd: string,
 		sessionDir?: string,
+		resumeSessionId?: string,
 	): Promise<SessionManager> {
 		// Anchor at the missing recorded cwd: `open` otherwise falls back to the
 		// launch cwd, which would make the `moveTo` below a no-op whenever the move
 		// target equals it. moveTo never chdirs, so the stale cwd is only the
 		// relocation source, not a directory we enter.
-		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, { initialCwd: recordedCwd });
+		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, {
+			initialCwd: recordedCwd,
+			throwIfMissing: true,
+			resumeSession: resumeSessionId,
+		});
 		try {
 			await manager.moveTo(cwd, sessionDir);
 		} catch (error) {

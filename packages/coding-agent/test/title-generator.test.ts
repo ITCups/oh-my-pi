@@ -447,12 +447,17 @@ describe("title generator", () => {
 		}
 	});
 
-	it("does not attempt the current model when no registry models are available", async () => {
+	it("reports a missing model for requested session titles without attempting a provider", async () => {
 		const model = sonnet();
 		const complete = mockComplete("<title>Unexpected</title>");
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 
-		expect(await generateSessionTitle("Investigate", registry([]), tinySettings(model), undefined, model)).toBeNull();
+		expect(await generateSessionTitle("Investigate", registry([]), tinySettings(model), "s-1", model)).toBeNull();
 		expect(complete).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith(
+			"title-generator: no title model found",
+			expect.objectContaining({ titleSessionId: "s-1", reason: "no-title-model" }),
+		);
 	});
 
 	it("preserves routed current-model title fallback for distinct @upstream routes", async () => {

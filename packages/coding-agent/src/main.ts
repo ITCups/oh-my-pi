@@ -140,7 +140,12 @@ import {
 	SessionIdError,
 	type SessionInfo,
 } from "./session/session-listing";
-import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
+import {
+	ForkSourceNotFoundError,
+	SessionManager,
+	SessionMoveRefusedError,
+	SessionResumeRefusedError,
+} from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { withNativeHistoryOwnership } from "./local-control/native-history";
@@ -987,9 +992,9 @@ async function exitOnSessionResolutionError<T>(fn: () => T | Promise<T>): Promis
 	try {
 		return await fn();
 	} catch (error: unknown) {
-		if (!(error instanceof SessionResolutionError)) throw error;
+		if (!(error instanceof SessionResolutionError || error instanceof SessionResumeRefusedError)) throw error;
 		process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
-		if (error.hint) process.stderr.write(`${chalk.dim(error.hint)}\n`);
+		if (error instanceof SessionResolutionError && error.hint) process.stderr.write(`${chalk.dim(error.hint)}\n`);
 		process.exit(1);
 	}
 }
@@ -1081,11 +1086,12 @@ async function openResumeTarget(
 	askToMoveSession: SessionPrompt,
 ): Promise<SessionManager | undefined> {
 	const sourceCwd = session.cwd;
-	if (!sourceCwd || fsSync.existsSync(sourceCwd)) return SessionManager.open(session.path, sessionDir);
+	const openInPlace = () => SessionManager.open(session.path, sessionDir, undefined, { resumeSession: session.id });
+	if (!sourceCwd || fsSync.existsSync(sourceCwd)) return openInPlace();
 	// Filed under this folder (or a removed worktree of it): the session belongs here, no question to ask.
 	if (!(await SessionManager.isStrandedIn(session, cwd, sessionDir))) {
 		const answer = await askToMoveSession(session);
-		if (answer === "keep") return SessionManager.open(session.path, sessionDir);
+		if (answer === "keep") return openInPlace();
 		if (answer === "unavailable") {
 			throw new SessionResolutionError(
 				`Session "${sessionArg}" belongs to a directory that no longer exists (${sourceCwd}); run interactively to move it into the current project.`,
@@ -1103,7 +1109,7 @@ async function openRelocatedSession(
 	sessionDir: string | undefined,
 ): Promise<SessionManager> {
 	try {
-		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir);
+		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir, session.id);
 	} catch (err) {
 		if (!(err instanceof SessionMoveRefusedError)) throw err;
 		// Its directory is gone, so it cannot be resumed in place either.
@@ -1389,6 +1395,7 @@ export async function createSessionManager(
 			try {
 				manager = await SessionManager.open(continuation?.session.path ?? sessionArg, sessionDir, undefined, {
 					throwIfMissing: true,
+					resumeSession: continuation?.session.id ?? true,
 				});
 			} catch (err) {
 				if (isEnoent(err) || isEnotdir(err)) throw sessionNotFound(sessionArg);
@@ -2166,26 +2173,32 @@ export async function runRootCommand(
 			});
 			resumeStartupWatchdog();
 			if (!picked) exitWithNotice(parsedArgs, "No session selected");
-			// A preliminary row (indexed title, no content read) lacks the recorded cwd the stranded check needs.
-			const selected = (await readSessionInfo(picked.path)) ?? picked;
-			const continuation = await findSessionContinuation(selected.path);
-			if (continuation) resumedContinuations.push(continuation);
-			const chosen = continuation?.session ?? selected;
-			const manager = await exitOnSessionResolutionError(() =>
-				withNativeHistoryOwnership(
+			const manager = await exitOnSessionResolutionError(async () => {
+				// A preliminary row lacks the recorded cwd, but its identity must still match.
+				const selected = await readSessionInfo(picked.path);
+				if (!selected || selected.id !== picked.id) {
+					throw new SessionResumeRefusedError(
+						"The selected history is no longer available. Open the picker again.",
+					);
+				}
+				const continuation = await findSessionContinuation(selected.path);
+				if (continuation) resumedContinuations.push(continuation);
+				const chosen = continuation?.session ?? selected;
+				return withNativeHistoryOwnership(
 					async () =>
 						forkIfMovedAway(
 							(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
 								? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-								: await SessionManager.open(chosen.path),
+								: await SessionManager.open(chosen.path, parsedArgs.sessionDir, undefined, {
+										resumeSession: chosen.id,
+									}),
 							parsedArgs.sessionDir,
 						),
 					isInteractive && !!process.env.ATLAS_HOST_ROOT,
-				),
-			);
+				);
+			});
 			sessionManager = manager;
-			// A relocated session's `chosen.cwd` is its gone directory: missing, so the launch cwd stays.
-			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
+			await adoptResumedProject(manager, manager.getRecordedCwd() || manager.getCwd());
 		}
 
 		const startupNotice = (message: string, options?: { plainNewline?: boolean }): void => {
@@ -2550,7 +2563,10 @@ export async function runRootCommand(
 			}
 			throw error;
 		}
-		recordSessionActivation(session.sessionManager);
+		// Restore needs its new activation boundary before looking for work from
+		// the previous process. A plain resume may only view the journal.
+		if (resuming && !parsedArgs.restore) session.sessionManager.deferSessionActivation();
+		else recordSessionActivation(session.sessionManager);
 		scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 		// Cold revive: a `parked` subagent restored from disk has no in-memory reviver, so install one bound to

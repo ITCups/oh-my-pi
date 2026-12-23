@@ -6,6 +6,12 @@
 
 - Allow Windows completion audits with a compatible adapter that seals snapshots using private, read-only Windows permissions.
 
+### Fixed
+
+- Refuse writable resume of a session in use instead of silently forking it. Leave an idle resumed transcript unchanged.
+- Keep Windows Forge startup off the interactive thread.
+- Resolve wildcard Ollama listeners locally and use task previews when no label model is configured.
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

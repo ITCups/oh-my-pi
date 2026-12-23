@@ -198,6 +198,22 @@ describe("session exit diagnostics", () => {
 		).toBe(false);
 	});
 
+	it("leaves an idle resumed transcript byte-for-byte unchanged on exit", async () => {
+		const { dir, modelRegistry } = await setup("pi-idle-resume-exit-");
+		const original = SessionManager.create(dir.path(), dir.path());
+		original.appendMessage({ role: "user", content: "already answered", timestamp: Date.now() });
+		original.appendMessage({ ...pendingAssistant, content: [{ type: "text", text: "done" }], stopReason: "stop" });
+		await original.close();
+		const file = original.getSessionFile()!;
+		const before = await Bun.file(file).text();
+		createSession(await SessionManager.open(file, dir.path()), modelRegistry);
+
+		await session!.dispose();
+		session = undefined;
+
+		expect(await Bun.file(file).text()).toBe(before);
+	});
+
 	it("does not fork a session another live process owns when this process only loaded it", async () => {
 		await using _daemon = await IsolatedDaemon.running();
 		const { dir, modelRegistry } = await setup("pi-unowned-session-exit-");

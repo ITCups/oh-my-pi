@@ -7,7 +7,8 @@ import type { ModelRegistry } from "../config/model-registry";
 import { resolveModelOverride } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import taskLabelSystemPrompt from "../prompts/system/task-label.md" with { type: "text" };
-import { generateSessionTitle, type TitleUsageReporter } from "../utils/title-generator";
+import { isLowSignalTitleInput } from "../tiny/text";
+import { generateTitleWithModels, resolveTitleModels, type TitleUsageReporter } from "../utils/title-generator";
 import { labelEchoesHandle } from "./task-details";
 
 const TASK_LABEL_SYSTEM_PROMPT = prompt.render(taskLabelSystemPrompt);
@@ -24,7 +25,7 @@ export async function generateTaskLabel(
 	onUsage?: TitleUsageReporter,
 ): Promise<string | null> {
 	const text = assignment.trim();
-	if (!text) return null;
+	if (signal?.aborted || isLowSignalTitleInput(text)) return null;
 	try {
 		const resolvedModel =
 			cfgOffline.get(settings) && parentActiveModelPattern
@@ -34,18 +35,16 @@ export async function generateTaskLabel(
 			resolvedModel && (!parentActiveProvider || resolvedModel.provider === parentActiveProvider)
 				? resolvedModel
 				: undefined;
-		const label = await generateSessionTitle(
-			text,
-			registry,
-			settings,
+		const models = resolveTitleModels(registry, settings, currentModel);
+		// Task labels are optional: without an eligible title model, the task UI
+		// already displays a deterministic preview of the assignment.
+		if (!models) return null;
+		const label = await generateTitleWithModels(text, models, registry, {
 			sessionId,
-			currentModel,
-			undefined,
-			TASK_LABEL_SYSTEM_PROMPT,
+			customSystemPrompt: TASK_LABEL_SYSTEM_PROMPT,
 			signal,
-			undefined,
 			onUsage,
-		);
+		});
 		if (!label || labelEchoesHandle(sessionId, label)) return null;
 		return label;
 	} catch (err) {

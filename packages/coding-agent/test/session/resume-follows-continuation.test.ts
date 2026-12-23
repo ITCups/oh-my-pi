@@ -425,33 +425,32 @@ describe("--resume of a session that continued in a sibling file", () => {
 		30_000,
 	);
 
-	it("moves off again when the continuation is itself open in another live process", async () => {
+	it("requires the live continuation to close rather than starting another copy from --resume", async () => {
 		const { original, continuation } = await moveOff();
-		const continuationId = await readSessionHeaderId(continuation);
 		const holder = await holdElsewhere(continuation);
 		try {
 			await holder.send("append holder on the continuation");
-			let savedTo = "";
-			await startup({ resume: original }, async manager => {
-				const notices: SessionPersistenceNotice[] = [];
-				manager.onPersistenceNotice(notice => notices.push(notice));
-				turn("after resume")(manager);
-				await manager.flush();
-				savedTo = manager.getSessionFile() ?? "";
-				expect(notices).toEqual([{ reason: "open-elsewhere", from: continuation, to: savedTo }]);
-				expect(manager.getHeader()?.continuationOf).toBe(continuationId);
-			});
-			expect(await userTurnsIn(savedTo)).toEqual([
-				"before",
-				"holder turn",
-				"continued turn",
-				"holder on the continuation",
-				"after resume",
-			]);
+			const before = await Bun.file(continuation).text();
+			await expect(startup({ resume: original })).rejects.toThrow(/open in another omp process/);
+			expect(await Bun.file(continuation).text()).toBe(before);
+			expect((await fs.readdir(tempDir.path())).filter(file => file.endsWith(".jsonl")).sort()).toEqual(
+				[original, continuation].map(file => path.basename(file)).sort(),
+			);
 		} finally {
 			await holder.exit();
 		}
-		expect(await userTurnsIn(continuation)).not.toContain("after resume");
+		const reopened = await startup({ resume: original }, async manager => {
+			turn("after resume")(manager);
+			await manager.flush();
+		});
+		expect(reopened.file).toBe(continuation);
+		expect(await userTurnsIn(continuation)).toEqual([
+			"before",
+			"holder turn",
+			"continued turn",
+			"holder on the continuation",
+			"after resume",
+		]);
 	}, 30_000);
 
 	it("opens the continuation from SessionManager.continueRecent itself, for SDK callers", async () => {

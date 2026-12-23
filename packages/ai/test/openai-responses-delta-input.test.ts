@@ -37,7 +37,7 @@ function delta(
 		{ input: [user("hello")], ...previousOptions },
 		[fnCall(1)],
 		{ input: [user("hello"), liveCall, appended], ...currentOptions },
-		exclude,
+		{ additionalTopLevelExcludeMap: exclude },
 	);
 }
 

@@ -319,7 +319,7 @@ describe("one-shot side request state", () => {
 
 	it("attributes an ephemeral provider warning to the child session, not the caller", async () => {
 		const { session: parent } = harness.create();
-		const removed = { type: "remove", id: "rs_completion_probe", reason: "prefix_mismatch" };
+		const removed = { action: "removed", type: "reasoning", id: "rs_completion_probe", reason: "prefix_mismatch" };
 		const { session: child } = rig(() => response("resp_probe", [removed]));
 		const warnings: logger.LogEvent[] = [];
 		const unregister = logger.registerLogSink(event => {

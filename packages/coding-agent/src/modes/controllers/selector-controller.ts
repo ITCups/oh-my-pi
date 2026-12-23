@@ -80,7 +80,7 @@ import {
 	type SessionInfo,
 } from "../../session/session-listing";
 import { sessionLeafCounts } from "../../session/conversation-tree";
-import { SessionManager } from "../../session/session-manager";
+import { SessionManager, SessionResumeRefusedError } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
@@ -2199,7 +2199,8 @@ export class SelectorController {
 				? (query: string, sessionIds?: ReadonlySet<string>) =>
 						historyStorage.matchingSessionExcerpts(query, 200, sessionIds)
 				: undefined;
-			onSelectSession = session => this.handleResumeSession(session.path, { followContinuation: true });
+			onSelectSession = session =>
+				this.handleResumeSession(session.path, { followContinuation: true, selectedSessionId: session.id });
 			selectorOptions = {
 				onDelete: async session => {
 					if (!(await this.#detachActiveSessionBeforeDeletion(session.path))) {
@@ -2354,7 +2355,7 @@ export class SelectorController {
 
 	async handleResumeSession(
 		sessionPath: string,
-		options?: ResumeSessionOptions & { settingsFlushed?: boolean },
+		options?: ResumeSessionOptions & { settingsFlushed?: boolean; selectedSessionId?: string },
 	): Promise<boolean> {
 		const previousCwd = this.ctx.sessionManager.getCwd();
 		// Flush pending settings writes before switching sessions so a save
@@ -2368,11 +2369,25 @@ export class SelectorController {
 				return false;
 			}
 		}
+		const selectedId = options?.selectedSessionId;
+		if (selectedId !== undefined && (await readSessionInfo(sessionPath))?.id !== selectedId) {
+			this.ctx.showError("The selected history is no longer available. Open the picker again.");
+			return false;
+		}
 		// The conversation may have gone on in a sibling file while another process held this one.
 		const continuation =
 			options?.continuation ??
 			(options?.followContinuation ? await findSessionContinuation(sessionPath) : undefined);
-		const target = await this.#relocateStranded(continuation?.session.path ?? sessionPath);
+		const resumePath = continuation?.session.path ?? sessionPath;
+		using reservation = await this.ctx.sessionManager
+			.reserveSessionForResume(resumePath, continuation?.session.id ?? selectedId)
+			.catch(error => {
+				if (!(error instanceof SessionResumeRefusedError)) throw error;
+				this.ctx.showError(error.message);
+				return undefined;
+			});
+		if (!reservation) return false;
+		const target = await this.#relocateStranded(resumePath, reservation.id);
 		await this.ctx.prepareSessionSwitch();
 		// AgentSession owns the transaction. It restores the complete source state
 		// if applying the target project's cwd fails, including in-memory sessions.
@@ -2384,6 +2399,7 @@ export class SelectorController {
 		let switched = false;
 		try {
 			switched = await this.ctx.session.switchSession(target.sessionPath, {
+				resumeSessionId: reservation.id,
 				onCwdChange: async (newCwd, sourceCwd) => {
 					memoryWarning = undefined;
 					if (normalizePathForComparison(newCwd) === normalizePathForComparison(sourceCwd)) return true;
@@ -2399,6 +2415,10 @@ export class SelectorController {
 					modelFallbackWarning = warning;
 				},
 			});
+		} catch (error) {
+			if (!(error instanceof SessionResumeRefusedError)) throw error;
+			this.ctx.showError(error.message);
+			return false;
 		} finally {
 			if (!switched && memoryWarning) this.ctx.showWarning(memoryWarning);
 		}
@@ -2445,7 +2465,10 @@ export class SelectorController {
 	 * Returns the session file to switch to.
 	 * @throws when the move fails, e.g. another omp process writes the session.
 	 */
-	async #relocateStranded(sessionPath: string): Promise<{ sessionPath: string; movedFrom?: string }> {
+	async #relocateStranded(
+		sessionPath: string,
+		sessionId: string,
+	): Promise<{ sessionPath: string; movedFrom?: string }> {
 		const sessionManager = this.ctx.sessionManager;
 		// Never move the live session out from under its own writer.
 		if (sessionManager.getSessionFile() === sessionPath) return { sessionPath };
@@ -2455,7 +2478,7 @@ export class SelectorController {
 		if (!info || !(await SessionManager.isStrandedIn(info, cwd, sessionDir, this.ctx.settings)))
 			return { sessionPath };
 		try {
-			const relocated = await SessionManager.openRelocated(sessionPath, info.cwd, cwd, sessionDir);
+			const relocated = await SessionManager.openRelocated(sessionPath, info.cwd, cwd, sessionDir, sessionId);
 			const movedPath = relocated.getSessionFile() ?? sessionPath;
 			await relocated.close();
 			return { sessionPath: movedPath, movedFrom: info.cwd };

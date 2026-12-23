@@ -196,6 +196,40 @@ describe("Anthropic inference proxy", () => {
 	});
 });
 
+it.each([
+	["ollama", undefined],
+	["local-models", "ollama"],
+] as const)(
+	"keeps %s Ollama loopback inference direct while preserving explicit and remote proxies",
+	async (provider, providerType) => {
+		const ollama = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("direct") });
+		const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("proxied") });
+		try {
+			Bun.env.HTTP_PROXY = proxy.url.href;
+			const model = buildModel({
+				id: "phi4-mini",
+				name: "Phi 4 Mini",
+				provider,
+				providerType,
+				api: "openai-responses",
+				baseUrl: new URL("/v1", ollama.url).href,
+				input: ["text"],
+				contextWindow: 4096,
+				maxTokens: 256,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+			const inference = transportFetch(model, undefined);
+			const endpoint = new URL("/v1/responses", ollama.url);
+			const request = { method: "POST", body: "{}", signal: AbortSignal.timeout(1500) };
+			expect(await (await inference(endpoint, request)).text()).toBe("direct");
+			expect(await (await inference(endpoint, { ...request, proxy: proxy.url.href })).text()).toBe("proxied");
+			expect(await (await inference("http://remote-ollama.invalid/v1/responses", request)).text()).toBe("proxied");
+		} finally {
+			await Promise.all([ollama.stop(true), proxy.stop(true)]);
+		}
+	},
+);
+
 describe("proxy bypass rules", () => {
 	const local = [
 		"localhost",
@@ -557,28 +591,31 @@ describe("end-to-end dual mock proxy routing (Kazakhstan split vs Slovakia OpenA
 			installGlobalProxyFetch();
 
 			// 1. OpenAI Codex stream fetch -> SK proxy
-			await wrapFetchForProxy(globalThis.fetch, "openai-codex")("https://chatgpt.com/backend-api/codex/responses").catch(
-				() => {},
-			);
+			await wrapFetchForProxy(
+				globalThis.fetch,
+				"openai-codex",
+			)("https://chatgpt.com/backend-api/codex/responses").catch(() => {});
 			// 2. OpenAI Codex OAuth token refresh -> SK proxy
 			const codexProvider = getProviderDefinition("openai-codex");
-			await codexProvider!
-				.refreshToken!({ access: "a", refresh: "r", expires: 0, accountId: "acct" })
-				.catch(() => {});
+			await codexProvider!.refreshToken!({ access: "a", refresh: "r", expires: 0, accountId: "acct" }).catch(
+				() => {},
+			);
 			// 3. OpenAI Codex device login -> SK proxy
 			await loginOpenAICodexDevice({}).catch(() => {});
 			// 4. OpenAI API -> SK proxy
 			await wrapFetchForProxy(globalThis.fetch, "openai")("https://api.openai.com/v1/responses").catch(() => {});
 			// 4b. Google AI Ultra OAuth token endpoint + Interactions API -> SK proxy
 			await new GoogleTokenEndpoint().revoke("rt-test").catch(() => {});
-			await wrapFetchForProxy(globalThis.fetch, "google-ai-ultra")(
-				"https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
-			).catch(() => {});
+			await wrapFetchForProxy(
+				globalThis.fetch,
+				"google-ai-ultra",
+			)("https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota").catch(() => {});
 
 			// 5. Google Antigravity -> KZ proxy
-			await wrapFetchForProxy(globalThis.fetch, "google-antigravity")(
-				"https://cloudcode-pa.googleapis.com/v1internal",
-			).catch(() => {});
+			await wrapFetchForProxy(
+				globalThis.fetch,
+				"google-antigravity",
+			)("https://cloudcode-pa.googleapis.com/v1internal").catch(() => {});
 			// 6. Antigravity CLI scoped fetch -> KZ proxy
 			await agyProxyFetch(globalThis.fetch)("https://www.googleapis.com/oauth2/v1/userinfo").catch(() => {});
 			// 7. Default/non-AI fetch -> KZ split proxy (which routes unmatched hosts direct)

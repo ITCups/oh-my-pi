@@ -4,6 +4,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { generateTaskLabel } from "@oh-my-pi/pi-coding-agent/task/label";
 import { labelEchoesHandle } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { logger } from "@oh-my-pi/pi-utils";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const settings = Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
@@ -47,6 +48,29 @@ describe("task label generation", () => {
 		expect(await generateTaskLabel("Sleep forty seconds then reply done", registry, settings, "AuthLoader")).toBe(
 			expected,
 		);
+	});
+
+	it("uses the existing assignment preview rather than guessing a title provider when smol is unavailable", async () => {
+		const codex = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		const active = `${codex.provider}/${codex.id}`;
+		const settings = Settings.isolated({ modelRoles: { default: active, smol: "kimi-code/k3.1-pro" } });
+		const roster = { getAvailable: () => [codex] } as never;
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(titleReply("<title>Unexpected</title>"));
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+		const label = await generateTaskLabel(
+			"Inspect the resolver startup path",
+			roster,
+			settings,
+			"Discovery",
+			undefined,
+			active,
+			codex.provider,
+		);
+
+		expect(label).toBeNull();
+		expect(complete).not.toHaveBeenCalled();
+		expect(warn.mock.calls).toEqual([]);
 	});
 
 	it("treats a case-insensitive Name-N collision as an echoed handle", () => {

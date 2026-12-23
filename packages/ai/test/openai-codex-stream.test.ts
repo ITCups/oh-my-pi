@@ -35,7 +35,7 @@ import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import {
 	CHATGPT_BACKEND,
@@ -113,6 +113,87 @@ async function runCodexSseEvents(events: unknown[], context = createCodexTestCon
 	for await (const event of stream) emitted.push(event);
 	return { result: await stream.result(), emitted, requests: fetchImpl.requests };
 }
+
+it("reports newly dropped Codex reasoning without stripping previously reported items from replay", async () => {
+	const reasoning = (id: string) => ({ type: "reasoning", id, summary: [], encrypted_content: `encrypted_${id}` });
+	const removed = (id: string) => ({ action: "removed", type: "reasoning", id, reason: "prefix_mismatch" });
+	const firstDrop = removed("rs_1");
+	const secondDrop = removed("rs_2");
+	const otherMismatch = { action: "replaced", type: "message", id: "msg_1", reason: "prefix_mismatch" };
+	const reports = [
+		[],
+		[firstDrop],
+		[firstDrop, secondDrop],
+		[secondDrop, firstDrop],
+		[firstDrop],
+		[],
+		[firstDrop],
+		[firstDrop, otherMismatch],
+	];
+
+	const fetchImpl = captureFetch((_request, index) => {
+		const responseId = `resp_${index + 1}`;
+		const events = codexResponseEvents({
+			text: `Reply ${index + 1}`,
+			responseId,
+			response: { input_transformations: reports[index] },
+		});
+		const item = reasoning(`rs_${index + 1}`);
+		events.splice(1, 0, itemAdded(item), itemDone(item));
+		return sseResponse(toSse(events));
+	});
+
+	const warnings: logger.LogEvent[] = [];
+	const otherWarnings: logger.LogEvent[] = [];
+	const unregister = logger.registerLogSink(event => {
+		if (event.level !== "warn") return;
+		if (event.message.includes("API removed reasoning items")) warnings.push(event);
+		if (event.message.includes("API reported other conversation prefix mismatches")) otherWarnings.push(event);
+	});
+	const model = createSseTestModel();
+	using options = wsSession("codex-prefix-drops", { fetch: fetchImpl });
+	try {
+		const first = createCodexTestContext("Original");
+		const one = await runCodex(model, first, options);
+		const second = nextTurn({ ...first, messages: createCodexTestContext("Edited").messages }, one, "Next");
+		const two = await runCodex(model, second, options);
+		const third = nextTurn(second, two, "Continue");
+		const three = await runCodex(model, third, options);
+		const four = await runCodex(model, nextTurn(third, three, "Finish"), options);
+		const fifth = nextTurn(third, three, "Different branches can lose a different set");
+		const five = await runCodex(model, fifth, options);
+		const sixth = nextTurn(fifth, five, "No reported loss");
+		const six = await runCodex(model, sixth, options);
+		const seven = await runCodex(model, nextTurn(sixth, six, "The same drop recurs"), options);
+		const other = await runCodex(model, second, { ...options, sessionId: "other-codex-prefix-drops" });
+
+		expect(two.inputTransformations).toEqual(reports[1]);
+		expect(three.inputTransformations).toEqual(reports[2]);
+		expect(four.inputTransformations).toEqual(reports[3]);
+		expect(five.inputTransformations).toEqual(reports[4]);
+		expect(six.inputTransformations).toBeUndefined();
+		expect(seven.inputTransformations).toEqual(reports[6]);
+		expect(other.inputTransformations).toEqual(reports[7]);
+		expect(warnings).toMatchObject([
+			{ context: { count: 1, transformations: [firstDrop] } },
+			{ context: { count: 2, transformations: [firstDrop, secondDrop] } },
+			{ context: { count: 1, transformations: [firstDrop] } },
+			{ context: { count: 1, transformations: [firstDrop] } },
+			{ context: { count: 1, transformations: [firstDrop] } },
+		]);
+		expect(otherWarnings).toMatchObject([{ context: { count: 1, transformations: [otherMismatch] } }]);
+		const replay = fetchImpl.requests[3]?.body.input;
+		expect(replay).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ type: "reasoning", encrypted_content: "encrypted_rs_1" }),
+				expect.objectContaining({ type: "reasoning", encrypted_content: "encrypted_rs_2" }),
+				expect.objectContaining({ type: "reasoning", encrypted_content: "encrypted_rs_3" }),
+			]),
+		);
+	} finally {
+		unregister();
+	}
+});
 
 /** Streams one Codex request over a websocket that answers it with `event`. */
 async function runCodexWebSocketEvent(event: Json) {
@@ -2280,33 +2361,104 @@ describe("openai-codex streaming", () => {
 		expect(replies[1]?.content).toEqual([expect.objectContaining({ type: "text", text: "Answer 2" })]);
 	});
 
-	it("applies onPayload to the final chained websocket frame", async () => {
-		const ws = installScriptedWebSocket();
-		const replaced = [{ role: "user", content: [{ type: "input_text", text: "replaced by hook" }] }];
-		const observed: Array<Record<string, unknown>> = [];
-		const onPayload = async (payload: unknown) => {
-			const request = requireRecord(payload, "payload");
-			observed.push(request);
-			return { ...request, input: replaced };
-		};
-		using options = wsSession("ws-hook-session");
-		await runTurns(
-			createCodexTestModel(CHATGPT_BACKEND),
-			options,
-			["First question", "Second question", "Third question"],
-			turn => (turn === 1 ? { onPayload } : {}),
-		);
+	it.each(["replacement", "toJSON"] as const)(
+		"applies a payload-hook %s to the websocket delta and does not chain a later, different prefix",
+		async method => {
+			const ws = installScriptedWebSocket();
+			const replaced = [{ role: "user", content: [{ type: "input_text", text: "replaced by hook" }] }];
+			const observed: Array<Record<string, unknown>> = [];
+			const onPayload = async (payload: unknown) => {
+				const request = requireRecord(payload, "payload");
+				observed.push(request);
+				if (!Array.isArray(request.input)) throw new Error("Missing Codex delta input");
+				const input =
+					method === "replacement" ? replaced : Object.assign([...request.input], { toJSON: () => replaced });
+				return { ...request, input };
+			};
+			using options = wsSession("ws-hook-session");
+			await runTurns(
+				createCodexTestModel(CHATGPT_BACKEND),
+				options,
+				["First question", "Second question", "Third question"],
+				turn => (turn === 1 ? { onPayload } : {}),
+			);
 
-		// The hook sees the chained delta frame and its replacement is what goes out.
-		expect(observed).toHaveLength(1);
-		expect(observed[0]).toMatchObject({ type: "response.create", previous_response_id: "resp_1" });
-		expect(observed[0]?.input).toHaveLength(1);
-		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
-		expect(ws.requests[1]?.input).toEqual(replaced);
-		const thirdInput = JSON.stringify(ws.requests[2]?.input);
-		expect(ws.requests[2]?.input).toHaveLength(1);
-		expect(thirdInput).toContain("Third question");
-		expect(thirdInput).not.toContain("First question");
+			// The hook sees the chained delta frame and its replacement is what goes out.
+			expect(observed).toHaveLength(1);
+			expect(observed[0]).toMatchObject({ type: "response.create", previous_response_id: "resp_1" });
+			expect(observed[0]?.input).toHaveLength(1);
+			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", undefined]);
+			expect(ws.requests[1]?.input).toEqual(replaced);
+			const thirdInput = JSON.stringify(ws.requests[2]?.input);
+			expect(thirdInput).toContain("First question");
+			expect(thirdInput).toContain("Second question");
+			expect(thirdInput).toContain("Third question");
+			expect(thirdInput).not.toContain("replaced by hook");
+		},
+	);
+
+	it("keeps a bound prefix chained when the next request matches the preceding request's final wire effort", async () => {
+		const reasoning = { type: "reasoning", id: "rs_bound", summary: [], encrypted_content: "encrypted_bound" };
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index > 0) return replyWithAnswer(socket, request, index);
+			const events = codexResponseEvents({ text: "First answer", responseId: "resp_1" });
+			events.splice(1, 0, itemAdded(reasoning), itemDone(reasoning));
+			for (const event of events) socket.sendJson(event);
+		});
+		const model = createCodexTestModel(CHATGPT_BACKEND, {
+			id: "gpt-6.3-astra",
+			compat: { supportsConfigurationUpdate: false },
+		});
+		using options = wsSession("ws-hook-effort-matches");
+		const context = createCodexTestContext("First question");
+		const first = await runCodex(model, context, {
+			...options,
+			reasoning: "high",
+			onPayload: payload => ({
+				...requireRecord(payload, "payload"),
+				reasoning: { effort: "low", summary: "auto" },
+			}),
+		});
+		await runCodex(model, nextTurn(context, first, "Second question"), { ...options, reasoning: "low" });
+
+		expect(first.providerPayload).toMatchObject({ items: [reasoning, expect.objectContaining({ type: "message" })] });
+		expect(ws.requests.map(request => request.reasoning)).toEqual([
+			{ effort: "low", summary: "auto" },
+			{ effort: "low", summary: "auto" },
+		]);
+		expect(ws.requests[1]?.previous_response_id).toBe("resp_1");
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Second question");
+		expect(JSON.stringify(ws.requests[1]?.input)).not.toContain("encrypted_bound");
+	});
+
+	it("continues intact bound history and replays the full prefix when only a bound item's status changes", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-status-edit");
+		const context = createCodexTestContext("First question");
+		const one = await runCodex(model, context, options);
+		const second = nextTurn(context, one, "Second question");
+		const two = await runCodex(model, second, options);
+		const payload = one.providerPayload;
+		if (payload?.type !== "openaiResponsesHistory") throw new Error("Missing native replay");
+		const edited = {
+			...one,
+			providerPayload: {
+				...payload,
+				items: payload.items.map(item => (item.type === "message" ? { ...item, status: "incomplete" } : item)),
+			},
+		};
+		const third = nextTurn(
+			{ ...second, messages: [context.messages[0]!, edited, second.messages.at(-1)!] },
+			two,
+			"Third question",
+		);
+		await runCodex(model, third, options);
+
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", undefined]);
+		expect(ws.requests[2]?.input).toEqual(
+			expect.arrayContaining([expect.objectContaining({ type: "message", status: "incomplete" })]),
+		);
 	});
 
 	it("preserves turn-state when append matching falls back to full context", async () => {

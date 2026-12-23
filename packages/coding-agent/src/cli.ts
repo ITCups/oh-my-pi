@@ -343,6 +343,11 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await import("./stats/activity-worker");
 		return true;
 	}
+	if (arg === "__omp_worker_forge_cli") {
+		// Bind before Bun flushes messages posted during the worker's startup.
+		require("./utils/forge-cli").startForgeCliWorker();
+		return true;
+	}
 	if (arg === SESSION_LEASE_WORKER_ARG) {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);

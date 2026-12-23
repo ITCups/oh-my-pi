@@ -9,6 +9,7 @@ import { type ApiKey, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
+import { isLoopbackUrlHostname } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
@@ -151,9 +152,15 @@ export function discoveryProbeTimeoutMs(baseUrl: string, loopbackMs: number, cus
 const DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
 const OLLAMA_HOST_DEFAULT_PORT = "11434";
 
-function normalizeOllamaHostEnv(value: string | undefined): string | undefined {
-	const trimmed = value?.trim();
-	if (!trimmed) return undefined;
+/** Converts a server bind address to a usable client destination, if necessary. */
+function useOllamaClientHostname(endpoint: URL): boolean {
+	if (endpoint.hostname === "0.0.0.0") endpoint.hostname = "127.0.0.1";
+	else if (endpoint.hostname === "[::]") endpoint.hostname = "[::1]";
+	else return false;
+	return true;
+}
+
+function parseOllamaHostEnv(trimmed: string): URL | undefined {
 	const candidate = trimmed.includes("://")
 		? trimmed
 		: trimmed.startsWith("//")
@@ -169,15 +176,28 @@ function normalizeOllamaHostEnv(value: string | undefined): string | undefined {
 		if (!parsed.port && parsed.protocol === "http:") {
 			parsed.port = OLLAMA_HOST_DEFAULT_PORT;
 		}
-		return `${parsed.protocol}//${parsed.host}`;
+		return parsed;
 	} catch {
 		return undefined;
 	}
 }
 
-export function getImplicitOllamaBaseUrl(): string {
+export function getImplicitOllamaEndpoint(): { baseUrl: string; endpointEnv?: string; optional: boolean } {
 	const baseUrl = Bun.env.OLLAMA_BASE_URL?.trim();
-	return baseUrl || normalizeOllamaHostEnv(Bun.env.OLLAMA_HOST) || DEFAULT_OLLAMA_BASE_URL;
+	if (baseUrl) return { baseUrl, endpointEnv: "OLLAMA_BASE_URL", optional: false };
+
+	const host = Bun.env.OLLAMA_HOST?.trim();
+	if (!host) return { baseUrl: DEFAULT_OLLAMA_BASE_URL, optional: true };
+
+	const parsed = parseOllamaHostEnv(host);
+	// A wildcard OLLAMA_HOST is a server bind setting, not evidence that the
+	// user expects an already-running endpoint. Handle absence like default discovery.
+	const optional = parsed ? useOllamaClientHostname(parsed) : false;
+	return {
+		baseUrl: parsed ? `${parsed.protocol}//${parsed.host}` : DEFAULT_OLLAMA_BASE_URL,
+		endpointEnv: "OLLAMA_HOST",
+		optional,
+	};
 }
 
 export function getOllamaContextLengthOverride(): number | undefined {
@@ -272,13 +292,13 @@ async function readDiscoveryJson(response: Response, url: string): Promise<unkno
 async function fetchLocalDiscoveryJson(
 	ctx: DiscoveryContext,
 	url: string,
-	headers: Record<string, string>,
+	init: RequestInit,
 	timeoutMs: number,
 ): Promise<unknown> {
 	let answered = false;
 	try {
 		return await withTimeoutSignal(timeoutMs, async signal => {
-			const response = await ctx.fetch(url, { headers, signal });
+			const response = await ctx.fetch(url, { ...init, signal });
 			answered = true;
 			return readDiscoveryJson(response, url);
 		});
@@ -668,17 +688,15 @@ async function discoverAppleFoundationModels(providerConfig: DiscoveryProviderCo
 
 async function discoverOllamaModelMetadata(
 	ctx: DiscoveryContext,
-	endpoint: string,
+	showUrl: string,
 	modelId: string,
-	headers: Record<string, string> | undefined,
-	customTimeoutMs?: number,
+	init: RequestInit,
+	timeoutMs: number,
 ): Promise<OllamaDiscoveredModelMetadata | null> {
-	const showUrl = `${endpoint}/api/show`;
 	try {
-		const payload = await withTimeoutSignal(discoveryProbeTimeoutMs(endpoint, 150, customTimeoutMs), async signal => {
+		const payload = await withTimeoutSignal(timeoutMs, async signal => {
 			const response = await ctx.fetch(showUrl, {
-				method: "POST",
-				headers: { ...headers, "Content-Type": "application/json" },
+				...init,
 				body: JSON.stringify({ model: modelId }),
 				signal,
 			});
@@ -726,14 +744,17 @@ export async function discoverOllamaModels(
 	providerConfig: DiscoveryProviderConfig,
 	ctx: DiscoveryContext,
 ): Promise<Model<Api>[]> {
-	const endpoint = normalizeOllamaBaseUrl(providerConfig.baseUrl);
+	const url = normalizeOllamaBaseUrl(providerConfig.baseUrl);
+	const endpoint = `${url.protocol}//${url.host}`;
 	const tagsUrl = `${endpoint}/api/tags`;
 	const headers = { ...providerConfig.headers };
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
+	// Bun can send loopback requests to HTTP_PROXY even when OMP skips PI_PROXY.
+	const proxy = isLoopbackUrlHostname(url.hostname) ? false : undefined;
 	const payload = await fetchLocalDiscoveryJson(
 		ctx,
 		tagsUrl,
-		headers,
+		{ headers, proxy },
 		discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs),
 	);
 	const entries = requireLocalRoster(payload, "models", tagsUrl).flatMap(item => {
@@ -742,14 +763,14 @@ export async function discoverOllamaModels(
 		const id = (typeof item.model === "string" && item.model) || name;
 		return id ? [{ id, name: name || id }] : [];
 	});
+	const showUrl = `${endpoint}/api/show`;
+	const showTimeoutMs = discoveryProbeTimeoutMs(endpoint, 150, customTimeoutMs);
+	const showInit: RequestInit = { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, proxy };
 	const metadataById = new Map(
 		await Promise.all(
 			entries.map(
 				async entry =>
-					[
-						entry.id,
-						await discoverOllamaModelMetadata(ctx, endpoint, entry.id, headers, customTimeoutMs),
-					] as const,
+					[entry.id, await discoverOllamaModelMetadata(ctx, showUrl, entry.id, showInit, showTimeoutMs)] as const,
 			),
 		),
 	);
@@ -846,7 +867,12 @@ async function discoverLlamaCppModelsAt(
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
 	const attempt = async (h: Record<string, string>) => {
 		const [payload, metadata] = await Promise.all([
-			fetchLocalDiscoveryJson(ctx, modelsUrl, h, discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs)),
+			fetchLocalDiscoveryJson(
+				ctx,
+				modelsUrl,
+				{ headers: h },
+				discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs),
+			),
 			discoverLlamaCppServerMetadata(ctx, baseUrl, h, customTimeoutMs),
 		]);
 		return [payload, metadata] as const;
@@ -1264,7 +1290,7 @@ export async function discoverOpenAIModelsList(
 		const [payload, nativeMetadata] = await Promise.all([
 			(async () => {
 				const payload = lmStudio
-					? await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs)
+					? await fetchLocalDiscoveryJson(ctx, modelsUrl, { headers: h }, timeoutMs)
 					: await withTimeoutSignal(timeoutMs, signal => fetchDiscoveryJson(ctx, modelsUrl, h, signal));
 				if (lmStudio) requireLocalRoster(payload, "data", modelsUrl);
 				return payload as {
@@ -1757,12 +1783,8 @@ function appendModelsPath(baseUrl: string): string {
 	}
 }
 
-function normalizeOllamaBaseUrl(baseUrl?: string): string {
-	const raw = baseUrl || DEFAULT_OLLAMA_BASE_URL;
-	try {
-		const parsed = new URL(raw);
-		return `${parsed.protocol}//${parsed.host}`;
-	} catch {
-		return DEFAULT_OLLAMA_BASE_URL;
-	}
+function normalizeOllamaBaseUrl(baseUrl?: string): URL {
+	const url = URL.parse(baseUrl || DEFAULT_OLLAMA_BASE_URL) ?? new URL(DEFAULT_OLLAMA_BASE_URL);
+	useOllamaClientHostname(url);
+	return url;
 }

@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { SESSION_ACTIVATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -42,6 +43,7 @@ async function resumeElsewhere(sessionFile: string) {
 	const child = Bun.spawn([process.execPath, "-e", OTHER_PROCESS_SCRIPT, sessionFile], {
 		stderr: "pipe",
 		env: process.env,
+		windowsHide: true,
 		ipc: state => next.resolve(state),
 	});
 	void child.exited.then(async () =>
@@ -149,6 +151,76 @@ describe("SessionManager on a session file another omp process writes", () => {
 		// Neither process's entries leak into the other's file.
 		expect(await userTurnsIn(original)).toEqual(["before", "owner 1", "owner 2"]);
 		expect(await userTurnsIn(sibling)).toEqual(["before", "owner 1", "other 1", "other 2"]);
+	});
+
+	it("writes the deferred activation only when work is appended, as that work's parent", async () => {
+		const before = await Bun.file(original).text();
+		const viewer = await open(original);
+		viewer.deferSessionActivation();
+		await viewer.close();
+		expect(await Bun.file(original).text()).toBe(before);
+
+		const resumed = await open(original);
+		resumed.deferSessionActivation();
+		resumed.appendMessage(userTurn("new work"));
+		await resumed.close();
+
+		const reloaded = await open(original);
+		const [activation, work] = reloaded.getBranch().slice(-2);
+		if (!activation) throw new Error("Missing activation marker before new work");
+		expect(activation).toMatchObject({ type: "custom", customType: SESSION_ACTIVATION_CUSTOM_TYPE });
+		expect(work).toMatchObject({
+			parentId: activation.id,
+			message: { role: "user", content: "new work" },
+		});
+		await reloaded.close();
+	});
+
+	it.each([false, true])("refuses writable resume until the owner exits (crash: %p)", async crashed => {
+		const id = (await readSessionHeaderId(original))!;
+		const other = await resumeElsewhere(original);
+		try {
+			await other.run("append theirs");
+			const before = await Bun.file(original).text();
+			await expect(
+				SessionManager.open(original, undefined, undefined, { resumeSession: id, suppressBreadcrumb: true }),
+			).rejects.toThrow(/open in another omp process/);
+			expect(await Bun.file(original).text()).toBe(before);
+			expect(fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(original),
+			]);
+		} finally {
+			await other.close(crashed);
+		}
+		const before = await Bun.file(original).text();
+		const resumed = await SessionManager.open(original, undefined, undefined, {
+			resumeSession: id,
+			suppressBreadcrumb: true,
+		});
+		expect(resumed.getSessionId()).toBe(id);
+		expect(resumed.getSessionFile()).toBe(original);
+		await resumed.close();
+		expect(await Bun.file(original).text()).toBe(before);
+		const afterClose = tryAcquireSessionLease(id);
+		afterClose?.release();
+		expect(afterClose).not.toBeNull();
+	});
+
+	it("does not create or adopt a different journal when a picker selection goes stale", async () => {
+		const selectedId = (await readSessionHeaderId(original))!;
+		const replacement = await createSession();
+		fs.rmSync(original);
+		await expect(
+			SessionManager.open(original, undefined, undefined, { resumeSession: selectedId, suppressBreadcrumb: true }),
+		).rejects.toThrow();
+		expect(fs.existsSync(original)).toBe(false);
+
+		fs.renameSync(replacement, original);
+		const before = await Bun.file(original).text();
+		await expect(
+			SessionManager.open(original, undefined, undefined, { resumeSession: selectedId, suppressBreadcrumb: true }),
+		).rejects.toThrow(/changed/);
+		expect(await Bun.file(original).text()).toBe(before);
 	});
 
 	// `omp share`, `--export`, and `render` open a session the same way and never write it; a crashed

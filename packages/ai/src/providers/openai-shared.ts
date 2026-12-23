@@ -4024,22 +4024,66 @@ export function finalizeCustomToolCallInputDone(
  * GPT-6.2 the API removes reasoning items that follow an edited or inserted
  * prefix and reports each removal with reason `prefix_mismatch`.
  */
-export function recordResponsesInputTransformations(output: AssistantMessage, value: unknown): void {
-	if (!Array.isArray(value)) return;
+export function recordResponsesInputTransformations(
+	output: AssistantMessage,
+	value: unknown,
+	reasoningDropState?: { lastIds?: ReadonlySet<string> },
+): void {
+	if (!Array.isArray(value) || value.length === 0) {
+		if (reasoningDropState) reasoningDropState.lastIds = undefined;
+		return;
+	}
 	const transformations: ProviderInputTransformation[] = [];
+	const removed: ProviderInputTransformation[] = [];
+	const otherMismatches: ProviderInputTransformation[] = [];
 	for (const entry of value) {
 		if (!isRecord(entry) || typeof entry.type !== "string") continue;
-		transformations.push({ ...entry, type: entry.type });
+		const transformation = { ...entry, type: entry.type };
+		transformations.push(transformation);
+		if (entry.reason === "prefix_mismatch") {
+			const matching = entry.action === "removed" && entry.type === "reasoning" ? removed : otherMismatches;
+			matching.push(transformation);
+		}
 	}
-	if (transformations.length === 0) return;
-	output.inputTransformations = transformations;
-	const removed = transformations.filter(transformation => transformation.reason === "prefix_mismatch");
-	if (removed.length === 0) return;
-	logger.warn(`${output.provider}: API removed reasoning items after conversation prefix changed`, {
-		model: output.model,
-		count: removed.length,
-		transformations: removed,
-	});
+	if (transformations.length > 0) output.inputTransformations = transformations;
+	if (otherMismatches.length > 0) {
+		logger.warn(`${output.provider}: API reported other conversation prefix mismatches`, {
+			model: output.model,
+			count: otherMismatches.length,
+			transformations: otherMismatches,
+		});
+	}
+	if (reasoningDropState) {
+		// Track only exact, identifiable server removals, never use these IDs
+		// to rewrite replay: omitting old blobs could invalidate newer reasoning.
+		let ids: Set<string> | undefined;
+		if (removed.length > 0 && removed.length <= 2048) {
+			ids = new Set();
+			for (const { id } of removed) {
+				if (typeof id !== "string" || !id) {
+					ids = undefined;
+					break;
+				}
+				ids.add(id);
+			}
+		}
+		const previous = reasoningDropState.lastIds;
+		if (ids && previous && ids.size === previous.size && ids.isSubsetOf(previous)) {
+			logger.debug(`${output.provider}: API removed the same reasoning items again`, {
+				model: output.model,
+				count: removed.length,
+			});
+			return;
+		}
+		reasoningDropState.lastIds = ids;
+	}
+	if (removed.length > 0) {
+		logger.warn(`${output.provider}: API removed reasoning items after conversation prefix changed`, {
+			model: output.model,
+			count: removed.length,
+			transformations: removed,
+		});
+	}
 }
 
 type OpenAIResponsesTerminalStreamEvent =
@@ -5278,17 +5322,18 @@ const REPLAY_SANITIZED_ITEM_EXCLUDE_MAP = {
  * request's input plus the previous response's output items, or null when the
  * request options differ or history mutated (the chain must break). Per-turn
  * `client_metadata` (e.g. rotating turn ids) is excluded from the option
- * comparison; codex-rs excludes it from the same check.
+ * comparison; codex-rs excludes it from the same check. `exactItems` is for
+ * already-canonical wire baselines whose lifecycle fields also bind reasoning.
  */
 export function buildResponsesDeltaInput<TItem extends ResponseInputItem | InputItem>(
 	previous: { input?: string | TItem[] | null } | undefined,
 	previousResponseItems: readonly TItem[] | undefined,
 	current: { input?: string | TItem[] | null },
-	additionalTopLevelExcludeMap?: Readonly<Record<string, boolean>>,
+	options?: { additionalTopLevelExcludeMap?: Readonly<Record<string, boolean>>; exactItems?: boolean },
 ): TItem[] | null {
 	if (!previous) return null;
 	if (!Array.isArray(previous.input) || !Array.isArray(current.input)) return null;
-	if (!deepEqualsWithout(previous, current, TOP_LEVEL_EXCLUDE_MAP, additionalTopLevelExcludeMap)) {
+	if (!deepEqualsWithout(previous, current, TOP_LEVEL_EXCLUDE_MAP, options?.additionalTopLevelExcludeMap)) {
 		return null;
 	}
 
@@ -5300,8 +5345,9 @@ export function buildResponsesDeltaInput<TItem extends ResponseInputItem | Input
 		if (!series) continue;
 		for (const item of series) {
 			const type = item.type;
-			const omitKeys =
-				type === "message" || type === "function_call" || type === "custom_tool_call"
+			const omitKeys = options?.exactItems
+				? undefined
+				: type === "message" || type === "function_call" || type === "custom_tool_call"
 					? REPLAY_SANITIZED_ITEM_EXCLUDE_MAP
 					: ITEM_LIFECYCLE_EXCLUDE_MAP;
 			if (deepEqualsWithout(item, current.input[index], omitKeys)) {

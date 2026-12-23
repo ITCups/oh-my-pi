@@ -9,6 +9,7 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import * as rpcInputModule from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
@@ -188,7 +189,11 @@ interface CliRun {
 }
 
 /** Real CLI startup in-process, up to the mode runner, with `isTTY` as stdin's terminal flag. */
-async function runCli(argv: string[], isTTY: boolean): Promise<CliRun> {
+async function runCli(
+	argv: string[],
+	isTTY: boolean,
+	selectSession?: (sessions: SessionInfo[]) => Promise<SessionInfo | null>,
+): Promise<CliRun> {
 	Object.defineProperty(process.stdin, "isTTY", { value: isTTY, configurable: true });
 	const rawArgs = [...argv, ...QUIET_FLAGS];
 	const parsed = parseArgs(rawArgs);
@@ -198,6 +203,7 @@ async function runCli(argv: string[], isTTY: boolean): Promise<CliRun> {
 		await runRootCommand(parsed, rawArgs, {
 			discoverAuthStorage: async () => authStorage,
 			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			selectSession,
 			createAgentSession: async options => {
 				run.manager = options?.sessionManager;
 				if (run.manager) managers.add(run.manager);
@@ -214,6 +220,27 @@ async function runCli(argv: string[], isTTY: boolean): Promise<CliRun> {
 	}
 	return run;
 }
+
+it("does not recreate a history deleted while the startup resume picker was open", async () => {
+	const cwd = path.join(root, "active-project");
+	await fs.promises.mkdir(cwd);
+	const stored = await answeredManager(cwd);
+	await stored.close();
+	const file = stored.getSessionFile()!;
+	setProjectDir(cwd);
+
+	const run = await runCli(["-r"], true, async sessions => {
+		const selected = sessions.find(session => normalized(session.path) === normalized(file));
+		if (!selected) throw new Error("Missing picker history fixture");
+		await fs.promises.unlink(file);
+		return selected;
+	});
+
+	expect(run.error).toBeInstanceOf(ProcessExitSignal);
+	expect(exitCodes).toEqual([1]);
+	expect(stderrWrites.join("")).toContain("no longer available");
+	expect(await sessionFiles(path.dirname(file))).toEqual([]);
+});
 
 describe("resume of a session whose directory is gone", () => {
 	let launchDir: string;

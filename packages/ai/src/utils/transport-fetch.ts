@@ -46,8 +46,14 @@ export function transportFetch(
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
-	// Cowork uses node:https, which does not read the standard proxy variables.
-	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
+	// Cowork's node:https ignores standard proxy variables, while Bun fetch
+	// observes them even for loopback. Keep local Ollama on a direct connection.
+	const proxyFallback =
+		base === lazyCoworkFetch
+			? "standard"
+			: (model.providerType ?? model.provider) === "ollama"
+				? "direct-loopback"
+				: undefined;
 
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing

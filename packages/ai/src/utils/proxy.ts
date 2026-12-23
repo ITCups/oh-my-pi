@@ -17,6 +17,16 @@ function proxyLogTarget(proxyUrl: string): string {
 	}
 }
 
+/** Tests a parsed URL hostname, without DNS resolution. */
+export function isLoopbackUrlHostname(hostname: string): boolean {
+	return (
+		hostname === "localhost" ||
+		hostname.endsWith(".localhost") ||
+		hostname === "[::1]" ||
+		/^127(?:\.\d{1,3}){3}$/.test(hostname)
+	);
+}
+
 /**
  * Checks if a host is local or cloud metadata, which should always bypass the proxy
  * (e.g. localhost, 127/8, ::1, 169.254.169.254, metadata.google.internal).
@@ -166,27 +176,28 @@ export function getProxyForUrl(provider: string, url: URL): string | undefined {
 }
 
 /**
- * Set `init.proxy` for a configured proxy, optionally falling back to standard
- * proxy environment variables for the request URL.
- * A caller-supplied `init.proxy` always wins (the innermost, most specific
- * decision); Unix sockets, local/metadata hosts, NO_PROXY matches, and
+ * Set `init.proxy` for a configured proxy or a transport-specific fallback.
+ * A caller-supplied `init.proxy` always wins, including `false`. A transport
+ * opting into `direct-loopback` disables Bun's ambient proxy for loopback.
+ * Otherwise Unix sockets, local/metadata hosts, NO_PROXY matches, and
  * unparseable URLs pass through unchanged.
  */
 export function withProxyInit(
 	input: string | URL | Request,
 	init: RequestInit | undefined,
 	proxyUrl: string | undefined,
-	fallback?: "standard",
+	fallback?: "standard" | "direct-loopback",
 ): RequestInit | undefined {
 	if (!proxyUrl && !fallback) return init;
-	if (init && (("unix" in init && init.unix) || ("proxy" in init && init.proxy))) return init;
+	if (init?.unix || init?.proxy === false || init?.proxy) return init;
 	let urlObj: URL;
 	try {
 		urlObj = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);
 	} catch {
 		return init;
 	}
-	const proxy = proxyUrl || getStandardProxyForUrl(urlObj);
+	if (fallback === "direct-loopback" && isLoopbackUrlHostname(urlObj.hostname)) return { ...init, proxy: false };
+	const proxy = proxyUrl || (fallback === "standard" ? getStandardProxyForUrl(urlObj) : undefined);
 	if (!proxy) return init;
 
 	if (shouldBypassProxy(urlObj)) {

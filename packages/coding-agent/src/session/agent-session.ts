@@ -5932,6 +5932,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
 		if (this.#exitRecorded) return;
 		this.#exitRecorded = true;
+		// Loading someone else's history (even after its writer has exited) does
+		// not make its unfinished work ours or justify changing its journal.
+		if (!this.sessionManager.hasAppendedEntries()) return;
 		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.getBranch());
 		if (
 			pendingToolCalls.length === 0 &&
@@ -5939,10 +5942,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		// Another live process owns the session, so this process wrote nothing to
-		// it (its first write would have moved it to a sibling it owns). Writing
-		// the marker would fork the conversation into an "open-elsewhere" copy
-		// just to say a reader exited, and any pending tool calls are the owner's.
+		// Teardown must not move a journal if its ownership changed; pending
+		// calls in a history we no longer own aren't ours to mark interrupted.
 		if (this.sessionManager.isOwnedElsewhere()) return;
 		const kind: SessionExitData["kind"] =
 			reason === "dispose" || reason === postmortem.Reason.MANUAL
@@ -18243,6 +18244,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
 			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
 			preserveLocalCwd?: boolean;
+			/** Require this existing journal identity when adopting a reserved picker selection. */
+			resumeSessionId?: string;
 			/**
 			 * Use this model instead of the target's saved one, like an explicit
 			 * `--model` at startup, and record it in the session when it differs.
@@ -18376,7 +18379,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// failure or refusal never leaves a window where another process can claim it.
 			previousSessionClaim = this.sessionManager.takeSessionClaim();
 			claimTaken = true;
-			await this.sessionManager.setSessionFile(sessionPath);
+			await this.sessionManager.setSessionFile(sessionPath, options?.resumeSessionId);
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -18602,7 +18605,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else this.emitNotice("warning", modelFallbackWarning);
 			}
 			if (switchingToDifferentSession) {
-				this.#recordActivation();
+				if (options?.resumeSessionId === undefined) this.#recordActivation();
+				else if (this.#agentKind === "main") this.sessionManager.deferSessionActivation();
 				this.#releasePersistedBrowserTabs();
 			}
 			this.#recordModelPreset();

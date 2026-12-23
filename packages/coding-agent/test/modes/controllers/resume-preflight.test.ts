@@ -6,7 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, SessionResumeRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import * as SessionSelectorScreen from "../../../src/ui/overlays/pickers/session-selector";
 import { initTheme } from "../../../src/ui/theme/service";
@@ -32,6 +32,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		resets: [] as (string | undefined)[],
 	};
 	const switchSession = vi.fn(async (_sessionPath: string, _options?: ResumeSwitchOptions) => true);
+	const reserveSessionForResume = vi.fn(async () => ({ id: "target", [Symbol.dispose]: () => {} }));
 	const applyCwdChange = vi.fn(async () => true);
 	const moveTo = vi.fn(async (cwd: string) => {
 		state.cwd = cwd;
@@ -55,6 +56,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 			getSessionDir: () => "/tmp",
 			getSessionFile: () => state.file,
 			moveTo,
+			reserveSessionForResume,
 		},
 		settings,
 		prepareSessionSwitch: vi.fn(async () => {}),
@@ -109,6 +111,7 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		flush,
 		switchesTo,
 		openPicker,
+		reserveSessionForResume,
 		resume: (sessionPath: string, options?: { settingsFlushed?: boolean }) =>
 			new SelectorController(ctx).handleResumeSession(sessionPath, options),
 	};
@@ -126,18 +129,15 @@ async function withDirs(body: (sourceCwd: string, targetCwd: string) => Promise<
 	}
 }
 
-const pickerSession = (id: string): SessionInfo => ({
-	path: `/tmp/${id}.jsonl`,
-	id,
-	cwd: "/tmp",
-	title: id,
-	created: new Date("2026-01-01T00:00:00Z"),
-	modified: new Date("2026-01-02T00:00:00Z"),
-	messageCount: 1,
-	size: 1,
-	firstMessage: "first",
-	allMessagesText: "first",
-});
+async function pickerSession(cwd: string): Promise<SessionInfo> {
+	const manager = SessionManager.create(cwd, cwd);
+	manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.close();
+	const [info] = await SessionManager.list(cwd, cwd);
+	if (!info) throw new Error("Missing picker history fixture");
+	return info;
+}
 
 describe("SelectorController.handleResumeSession preflight flush", () => {
 	it("aborts resume and returns false when flush fails, leaving session untouched", async () => {
@@ -154,6 +154,18 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 		]) {
 			expect(untouched).not.toHaveBeenCalled();
 		}
+	});
+
+	it("does not interrupt the current session when the history is open elsewhere", async () => {
+		const { ctx, state, switchSession, reserveSessionForResume, resume } = createResumeContext({
+			previousSessionFile: "/tmp/current-history.jsonl",
+		});
+		reserveSessionForResume.mockRejectedValueOnce(new SessionResumeRefusedError("History is open elsewhere."));
+		expect(await resume("/tmp/other-history.jsonl")).toBe(false);
+		expect(ctx.showError).toHaveBeenCalledWith("History is open elsewhere.");
+		expect(ctx.prepareSessionSwitch).not.toHaveBeenCalled();
+		expect(switchSession).not.toHaveBeenCalled();
+		expect(state.file).toBe("/tmp/current-history.jsonl");
 	});
 
 	it.each([false, true])(
@@ -222,43 +234,47 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 	});
 
 	it("keeps the selector open and unlocked for retry when the settings flush fails", async () => {
-		const session = pickerSession("canceled-picker-resume");
-		const { ctx, switchSession, close, flush, openPicker } = createResumeContext();
-		flush.mockRejectedValueOnce(new Error("disk full"));
-		const picker = await openPicker(session);
+		await withDirs(async (sourceCwd, targetCwd) => {
+			const session = await pickerSession(targetCwd);
+			const { ctx, switchSession, close, flush, openPicker } = createResumeContext({ sourceCwd });
+			flush.mockRejectedValueOnce(new Error("disk full"));
+			const picker = await openPicker(session);
 
-		const failed = nextCall(ctx.showError as never);
-		picker.onSelect(session);
-		expect(picker.locked?.()).toBe(true);
-		await failed;
-		// The failed resume settles before the picker unlocks.
-		await Promise.resolve();
-		expect(picker.locked?.()).toBe(false);
-		expect(close).not.toHaveBeenCalled();
-		expect(switchSession).not.toHaveBeenCalled();
+			const failed = nextCall(ctx.showError as never);
+			picker.onSelect(session);
+			expect(picker.locked?.()).toBe(true);
+			await failed;
+			// The failed resume settles before the picker unlocks.
+			await Promise.resolve();
+			expect(picker.locked?.()).toBe(false);
+			expect(close).not.toHaveBeenCalled();
+			expect(switchSession).not.toHaveBeenCalled();
 
-		const closed = nextCall(close);
-		picker.onSelect(session);
-		await closed;
-		expect(switchSession).toHaveBeenCalledTimes(1);
-		expect(close).toHaveBeenCalledTimes(1);
+			const closed = nextCall(close);
+			picker.onSelect(session);
+			await closed;
+			expect(switchSession).toHaveBeenCalledTimes(1);
+			expect(close).toHaveBeenCalledTimes(1);
+		});
 	});
 
 	it("closes the selector and reports the error when switching rejects after preflight", async () => {
-		const session = pickerSession("rejected-resume");
-		const { ctx, switchSession, close, openPicker } = createResumeContext();
-		switchSession.mockRejectedValue(new Error("switch failed"));
-		const picker = await openPicker(session);
+		await withDirs(async (sourceCwd, targetCwd) => {
+			const session = await pickerSession(targetCwd);
+			const { ctx, switchSession, close, openPicker } = createResumeContext({ sourceCwd });
+			switchSession.mockRejectedValue(new Error("switch failed"));
+			const picker = await openPicker(session);
 
-		const closed = nextCall(close);
-		picker.onSelect(session);
-		await closed;
-		expect(ctx.showError).toHaveBeenCalledWith("switch failed");
-		expect(ctx.settings.flush).toHaveBeenCalledTimes(1);
-		expect(switchSession).toHaveBeenCalledWith(
-			session.path,
-			expect.objectContaining({ onCwdChange: expect.any(Function) }),
-		);
-		expect(close).toHaveBeenCalledTimes(1);
+			const closed = nextCall(close);
+			picker.onSelect(session);
+			await closed;
+			expect(ctx.showError).toHaveBeenCalledWith("switch failed");
+			expect(ctx.settings.flush).toHaveBeenCalledTimes(1);
+			expect(switchSession).toHaveBeenCalledWith(
+				session.path,
+				expect.objectContaining({ onCwdChange: expect.any(Function) }),
+			);
+			expect(close).toHaveBeenCalledTimes(1);
+		});
 	});
 });

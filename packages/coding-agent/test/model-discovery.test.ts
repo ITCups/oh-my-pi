@@ -795,16 +795,92 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test.each([
-		[undefined, "ollama.lan:12345", "http://ollama.lan:12345"],
-		["http://omp-ollama.example:2222", "ollama-host.example:3333", "http://omp-ollama.example:2222"],
-	])("implicit ollama with OLLAMA_BASE_URL=%s OLLAMA_HOST=%s discovers %s", async (baseUrl, host, endpoint) => {
-		using _baseUrl = withEnv("OLLAMA_BASE_URL", baseUrl);
-		using _host = withEnv("OLLAMA_HOST", host);
-		const registry = newRegistry(routes(ollamaRoutes(["phi4-mini"], endpoint)));
+		[undefined, "ollama.lan:12345", "http://ollama.lan:12345", false],
+		[undefined, "[::]:12345", "http://[::1]:12345", true],
+		["http://omp-ollama.example:2222", "0.0.0.0", "http://omp-ollama.example:2222", false],
+	])(
+		"implicit ollama with OLLAMA_BASE_URL=%s OLLAMA_HOST=%s discovers %s",
+		async (baseUrl, host, endpoint, optional) => {
+			using _baseUrl = withEnv("OLLAMA_BASE_URL", baseUrl);
+			using _host = withEnv("OLLAMA_HOST", host);
+			const registry = newRegistry(routes(ollamaRoutes(["phi4-mini"], endpoint)));
+			await registry.refresh();
+
+			expect(registry.find("ollama", "phi4-mini")?.baseUrl).toBe(`${endpoint}/v1`);
+			expect(registry.getProviderDiscoveryState("ollama")?.optional).toBe(optional);
+		},
+	);
+
+	test("treats a refused wildcard bind probe as optional but reports a real Ollama HTTP failure", async () => {
+		using _host = withEnv("OLLAMA_HOST", "0.0.0.0");
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const tags = `${OLLAMA}/api/tags`;
+		let running = false;
+		const fetch = routes({
+			[tags]: () => {
+				if (running) return new Response(null, { status: 502 });
+				throw Object.assign(new TypeError("Connection refused"), { code: "ECONNREFUSED" });
+			},
+		});
+		const registry = newRegistry(fetch);
 		await registry.refresh();
 
-		expect(registry.find("ollama", "phi4-mini")?.baseUrl).toBe(`${endpoint}/v1`);
-		expect(registry.getProviderDiscoveryState("ollama")?.optional).toBe(false);
+		expect(registry.getProviderDiscoveryState("ollama")).toMatchObject({ status: "unavailable", optional: true });
+		expect(warn).not.toHaveBeenCalledWith(
+			"model discovery failed for provider",
+			expect.objectContaining({ provider: "ollama" }),
+		);
+		running = true;
+		await registry.refreshProvider("ollama", "online", { refreshCommandCredentials: true });
+
+		expect(registry.getProviderDiscoveryState("ollama")?.error).toContain("502");
+		expect(warn).toHaveBeenCalledWith(
+			"model discovery failed for provider",
+			expect.objectContaining({ provider: "ollama", error: expect.stringContaining("502") }),
+		);
+	});
+
+	test("discovers an Ollama wildcard listener directly even behind an ambient HTTP proxy", async () => {
+		const ollama = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				switch (new URL(request.url).pathname) {
+					case "/api/tags":
+						return Response.json({ models: [{ name: "phi4-mini" }] });
+					case "/api/show":
+						return Response.json({ capabilities: ["completion", "tools", "vision"] });
+					default:
+						return new Response(null, { status: 404 });
+				}
+			},
+		});
+		const proxy = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => new Response(null, { status: 502 }),
+		});
+		try {
+			using _host = withEnv("OLLAMA_HOST", `0.0.0.0:${ollama.port}`);
+			using _httpProxy = withEnv("HTTP_PROXY", proxy.url.href);
+			using _noProxy = withEnv("NO_PROXY", undefined);
+			using _noProxyLower = withEnv("no_proxy", undefined);
+			const registry = newRegistry((input, init) => {
+				// Only the two test servers are real; reject all other discovery traffic.
+				const url = new URL(String(input));
+				return url.port === String(ollama.port)
+					? fetch(input, init)
+					: Promise.reject(new Error("network disabled outside the Ollama fixture"));
+			});
+			await registry.refresh();
+
+			expect(registry.find("ollama", "phi4-mini")).toMatchObject({
+				baseUrl: new URL("/v1", ollama.url).href,
+				input: ["text", "image"],
+			});
+		} finally {
+			await Promise.all([ollama.stop(true), proxy.stop(true)]);
+		}
 	});
 
 	test("resolves a bare id shared with implicit ollama to the models.yml provider", async () => {

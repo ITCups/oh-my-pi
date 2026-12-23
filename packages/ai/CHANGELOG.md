@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep local Ollama discovery off ambient proxies while respecting explicit proxy settings.
+- Compare Codex continuation requests against the dispatched payload and suppress repeated identical reasoning-removal warnings without relaxing replay checks.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added
