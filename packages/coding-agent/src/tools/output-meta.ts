@@ -16,7 +16,13 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 
-import { type OutputSummary, type TruncationResult, truncateMiddle, truncateTail } from "./streaming-output";
+import {
+	type OutputSinkOptions,
+	type OutputSummary,
+	type TruncationResult,
+	truncateMiddle,
+	truncateTail,
+} from "./streaming-output";
 import { formatOutputNotice, type MinimizedMeta, type OutputMeta, type TruncationMeta } from "./output-meta-format";
 import { renderError } from "./tool-errors";
 import {
@@ -455,20 +461,24 @@ function getSpillConfig(s: Settings | undefined) {
 }
 
 /**
- * Resolve the OutputSink `headBytes` budget from session settings.
- * Exposed so streaming executors (bash/python/ssh/eval) can opt into
- * middle elision with the same per-user configuration.
+ * Resolve the OutputSink inline windows from session settings: the spill
+ * threshold and the head/tail windows kept once output exceeds it. Streaming
+ * executors (bash/python/ssh/eval) spread these into their sink so their
+ * inline result honors the same `tools.artifact*` settings as
+ * {@link spillLargeResultToArtifact}, which skips their self-spilled results.
  */
-export function resolveOutputSinkOptions(s: Settings | undefined) {
+export function resolveOutputSinkWindows(
+	s: Settings | undefined,
+): Pick<OutputSinkOptions, "spillThreshold" | "headBytes" | "tailBytes" | "tailLines"> {
 	const { threshold, headBytes, tailBytes, tailLines } = getSpillConfig(s);
 	return { spillThreshold: threshold, headBytes, tailBytes, tailLines };
 }
 
 /**
- * Slack on top of the configured spill threshold before the final-defense
- * inline byte cap fires. The OutputSink already bounds inline bodies to the
- * threshold; only notice slop (wall time, exit code, elision marker,
- * `[raw output: local://N.log]` footer) rides above it. The slack keeps the
+ * Slack above the spill threshold or configured preview windows, whichever
+ * is larger, before the final-defense inline byte cap fires. Only notices
+ * (wall time, exit code, elision marker, `[raw output: local://N.log]` footer)
+ * ride above it. The slack keeps the
  * cap a genuine last resort for paths that bypass the sink (e.g. ACP
  * client-bridge terminals) instead of re-truncating — and re-saving — every
  * sink-elided result (a second spill `N+1` while the footer still names

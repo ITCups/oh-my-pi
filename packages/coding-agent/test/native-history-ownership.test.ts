@@ -2,11 +2,11 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import * as fileLocks from "@oh-my-pi/pi-utils/file-lock";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { withNativeHistoryOwnership } from "../src/local-control/native-history";
 import * as sessionLoader from "../src/session/session-loader";
 import { SessionManager, SessionMoveRefusedError } from "../src/session/session-manager";
-import { FileSessionStorage } from "../src/session/session-storage";
+import { FileSessionStorage, tryAcquireSessionLease } from "../src/session/session-storage";
 
 async function savedHistory(cwd: string, directory: string) {
 	const manager = SessionManager.create(cwd, directory);
@@ -20,6 +20,7 @@ async function savedHistory(cwd: string, directory: string) {
 }
 
 test("native startup and in-process adoption reject a live history owner without forking", async () => {
+	await using _daemon = await IsolatedDaemon.running();
 	const directory = TempDir.createSync("native-history-ownership-");
 	const sessions = path.join(directory.path(), "sessions");
 	const history = await savedHistory(directory.path(), sessions);
@@ -101,16 +102,14 @@ try { await Bun.stdin.text(); } finally { await manager.close(); }
 	}
 }, 15000);
 
-test("native storage rejects unavailable OS lease evidence instead of returning an ownership no-op", () => {
-	const unavailable = spyOn(fileLocks, "tryAcquireFileLock").mockImplementation(() => {
-		throw new Error("Synthetic OS lock unavailable");
-	});
+test("native storage refuses a reserved lease instead of returning an ownership no-op", () => {
+	const id = crypto.randomUUID();
+	const reservation = tryAcquireSessionLease(id);
+	expect(reservation).not.toBeNull();
 	try {
-		expect(
-			new FileSessionStorage().claimExclusiveSession(crypto.randomUUID(), "/nonexistent-native-history.jsonl"),
-		).toBeNull();
+		expect(new FileSessionStorage().claimExclusiveSession(id, "/nonexistent-native-history.jsonl")).toBeNull();
 	} finally {
-		unavailable.mockRestore();
+		reservation?.release();
 	}
 });
 
@@ -177,6 +176,7 @@ test("native relocation refuses unknown destination ownership before touching ei
 });
 
 test("failed direct native adoption restores the original identity and ownership", async () => {
+	await using _daemon = await IsolatedDaemon.running();
 	const directory = TempDir.createSync("native-history-rollback-");
 	const sessions = path.join(directory.path(), "sessions");
 	const original = await savedHistory(directory.path(), sessions);

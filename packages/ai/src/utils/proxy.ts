@@ -184,10 +184,10 @@ export function getProxyForUrl(provider: string, url: URL): string | undefined {
  */
 export function withProxyInit(
 	input: string | URL | Request,
-	init: RequestInit | undefined,
+	init: BunFetchRequestInit | undefined,
 	proxyUrl: string | undefined,
 	fallback?: "standard" | "direct-loopback",
-): RequestInit | undefined {
+): BunFetchRequestInit | undefined {
 	if (!proxyUrl && !fallback) return init;
 	if (init?.unix || init?.proxy === false || init?.proxy) return init;
 	let urlObj: URL;

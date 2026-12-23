@@ -5,7 +5,7 @@ import { PAGE_ONLY_GLOBAL_RE } from "../../tools/browser/tab-protocol";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkOptions,
+	resolveOutputSinkWindows,
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
 import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
@@ -95,7 +95,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({
 		allocateArtifact: options.allocateArtifact,
-		...resolveOutputSinkOptions(options.session.settings),
+		...resolveOutputSinkWindows(options.session.settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(options.session.settings),
 		maxColumns: resolveOutputMaxColumns(options.session.settings),
 		onChunk: chunk => options.onChunk?.(chunk),

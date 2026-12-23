@@ -113,6 +113,7 @@ import {
 	runIsolatedSubprocess,
 } from "./isolation-runner";
 import { AgentOutputManager } from "./output-manager";
+import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
 import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
@@ -297,6 +298,8 @@ export interface EffectiveSubagentPolicy {
 	enableIrc: boolean;
 	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
 	effort?: TaskEffort;
+	/** The agent's level comes from the user's `^model:level` tag, which neither an `effort` hint nor the parent's effort lowers. */
+	userTaggedEffort?: boolean;
 }
 
 /** Settled child execution plus data needed by the frontends' own rendering. */
@@ -709,6 +712,7 @@ export async function resolveEffectiveSubagentPolicy(
 			!planMode &&
 			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
 		effort: userTaggedEffort ? undefined : request.effort,
+		userTaggedEffort,
 	};
 }
 
@@ -1060,6 +1064,7 @@ function buildExecutorOptions(
 			policy.modelOverride?.length === 1 &&
 			policy.modelOverride[0] === policy.taggedModel,
 		thinkingLevel: policy.effectiveAgent.thinkingLevel,
+		parentThinkingLevel: policy.userTaggedEffort ? undefined : session.getThinkingLevel?.(),
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,
 		...(policy.schema.source === "none"
@@ -1346,6 +1351,9 @@ async function runAdmittedStructuredSubagent(request: StructuredSubagentRequest)
 	// failure must carry the exit status and artifact the child produced.
 	let settled: SingleResult | undefined;
 	let retainSalvagedArtifact = false;
+	// Its first request writes the head it shares with siblings or waits for the one writing it; leaving
+	// releases siblings waiting on a head it was still writing.
+	let promptCacheMember: PromptCacheFanoutMember | undefined;
 	const onSubprocessResult =
 		request.invocationKind === "eval"
 			? (result: SingleResult) => request.session.recordEvalSubagentUsage?.(result.usage?.output ?? 0)
@@ -1364,6 +1372,8 @@ async function runAdmittedStructuredSubagent(request: StructuredSubagentRequest)
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
+		promptCacheMember = request.session.promptCacheFanout?.join();
+		baseOptions.promptCacheMember = promptCacheMember;
 		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
 		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
 		if (temporaryHolds) baseOptions.onRelease = temporaryHolds.releaseAgent;
@@ -1486,6 +1496,7 @@ async function runAdmittedStructuredSubagent(request: StructuredSubagentRequest)
 			{ cause: error, result: settled },
 		);
 	} finally {
+		promptCacheMember?.leave();
 		if (temporaryHolds) {
 			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
 			if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {

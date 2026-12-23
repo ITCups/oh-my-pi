@@ -18,6 +18,7 @@ import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { BINARY_SNIFF_BYTES, isEnoent, isProbablyBinaryHeader, ptree } from "@oh-my-pi/pi-utils";
+import { parseGitBool } from "../../utils/git-config";
 import { parseDirtyPathsWithStatus } from "../../autoresearch/git";
 import {
 	type Attribution,
@@ -46,6 +47,21 @@ import { formatTextPatch } from "./patch";
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
 /** Git mode of a symlink. */
 const SYMLINK_MODE = "120000";
+/** ASCII `\` and `/`; neither byte occurs inside a multi-byte UTF-8 sequence. */
+const BACKSLASH = 0x5c;
+const SLASH = 0x2f;
+
+/**
+ * A symlink target as git stores it. Windows reports targets with `\` separators; Git for
+ * Windows writes them with `/`, so a literal target would differ from HEAD's blob and break
+ * the link on every other platform.
+ */
+function linkTargetGitForm(target: Buffer): Buffer {
+	if (process.platform !== "win32") return target;
+	for (let i = 0; i < target.length; i++) if (target[i] === BACKSLASH) target[i] = SLASH;
+	return target;
+}
+
 /** Concurrent file reads while building a draft. */
 const READ_CONCURRENCY = 16;
 /** First-parent commits walked back from HEAD to find where it was when recording began. */
@@ -318,10 +334,17 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		else byPath.set(rel, [record]);
 	}
 
-	const [statusText, staged] = await Promise.all([
+	const [statusText, staged, fileModeValue, symlinksValue] = await Promise.all([
 		repo.statusPorcelain({ untracked: "all", nulTerminated: true }, source.signal),
 		repo.changedFiles({ cached: true }, source.signal),
+		repo.configGet("core.fileMode", source.signal),
+		repo.configGet("core.symlinks", source.signal),
 	]);
+	const worktree = {
+		root,
+		fileMode: parseGitBool(fileModeValue) ?? true,
+		symlinks: parseGitBool(symlinksValue) ?? true,
+	};
 	const dirty = parseDirtyPathsWithStatus(statusText);
 	const tracked = dirty.filter(entry => !entry.untracked).map(entry => entry.path);
 	const headModes = new Map(
@@ -330,16 +353,18 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 			: [],
 	);
 	const recent = head && byPath.size > 0 ? await recentCommits(repo, head, byPath, source.signal) : [];
+	const reachable = reachability(root);
 	const files: FileChange[] = [];
 	const skipped: string[] = [];
 	const load = (entry: { path: string }) =>
 		loadFile(
 			repo,
-			root,
+			worktree,
 			{ sha: head, mode: headModes.get(entry.path) ?? null, recent },
 			entry.path,
 			byPath.get(entry.path) ?? [],
 			source.journal,
+			reachable,
 			source.signal,
 		);
 	for (const chunk of await readChunks(root, dirty)) {
@@ -487,19 +512,50 @@ async function textBlob(
 }
 
 /**
+ * Memoized test that every directory above a repo-relative path is a real directory. Git does not
+ * follow a symlinked directory: a tracked path behind one is deleted, even though reading through
+ * the link may find a file there.
+ */
+function reachability(root: string): (file: string) => Promise<boolean> {
+	const dirs = new Map<string, Promise<boolean>>();
+	const isDir = (dir: string): Promise<boolean> => {
+		if (dir === ".") return Promise.resolve(true);
+		let result = dirs.get(dir);
+		if (result === undefined) {
+			result = isDir(path.posix.dirname(dir)).then(
+				async above =>
+					above &&
+					fs.lstat(path.join(root, dir)).then(
+						stat => stat.isDirectory(),
+						error => {
+							if (isEnoent(error)) return false;
+							throw error;
+						},
+					),
+			);
+			dirs.set(dir, result);
+		}
+		return result;
+	};
+	return file => isDir(path.posix.dirname(file));
+}
+
+/**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
  * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
- * for content compared in its git form.
+ * for content compared in its git form. A path `reachable` rejects is absent from the worktree.
  */
 async function loadFile(
 	repo: VcsGitRepo,
-	root: string,
+	worktree: { root: string; fileMode: boolean; symlinks: boolean },
 	head: { sha: string | null; mode: string | null; recent: readonly RecentCommit[] },
 	file: string,
 	records: readonly ChangeRecord[],
 	journal: ChangeJournal | null,
+	reachable: (file: string) => Promise<boolean>,
 	signal?: AbortSignal,
 ): Promise<FileChange | PendingFile | "skip" | undefined> {
+	const { root } = worktree;
 	const absolute = path.join(root, file);
 	if (head.mode === "160000") {
 		const stat = await fs.lstat(absolute).catch(error => {
@@ -528,40 +584,48 @@ async function loadFile(
 	let workBytes: Uint8Array | null | undefined = null;
 	let workBlob: string | undefined;
 	let mode: string | null = null;
-	try {
-		const stat = await fs.lstat(absolute);
-		if (stat.isSymbolicLink()) {
-			mode = SYMLINK_MODE;
-			workBytes = await fs.readlink(absolute, { encoding: "buffer" });
-		} else if (!stat.isFile()) return "skip";
-		else {
-			mode = stat.mode & 0o111 ? "100755" : "100644";
-			// A slice bounds the read even if the file grows after lstat; known large files
-			// go directly to Git without reading their prefix twice.
-			workBytes =
-				stat.size > MAX_TEXT_BYTES
-					? undefined
-					: new Uint8Array(
-							await Bun.file(absolute)
-								.slice(0, MAX_TEXT_BYTES + 1)
-								.arrayBuffer(),
-						);
-			if (workBytes === undefined || workBytes.length > MAX_TEXT_BYTES) {
-				// Git streams large unfiltered files into its object database. Keep clean filters,
-				// attributes and LFS semantics; never touch the shared index or pass bytes through JS.
-				const result = await ptree.exec(["git", "hash-object", "-w", `--path=${file}`, "--", absolute], {
-					cwd: root,
-					signal,
-					env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
-				});
-				workBlob = result.stdout.trim();
-				if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(workBlob))
-					throw new Error(`Could not capture ${file} for the draft.`);
-				workBytes = await textBlob(repo, root, workBlob, signal);
+	let isLink = false;
+	if (await reachable(file)) {
+		try {
+			const stat = await fs.lstat(absolute);
+			if (stat.isSymbolicLink()) {
+				isLink = true;
+				mode = SYMLINK_MODE;
+				workBytes = linkTargetGitForm(await fs.readlink(absolute, { encoding: "buffer" }));
+			} else if (!stat.isFile()) return "skip";
+			else {
+				// Git keeps the indexed mode for plain-file symlinks and, with fileMode off, ignores
+				// executable-bit changes to regular files. The draft uses HEAD as its base index.
+				if (!worktree.symlinks && head.mode === SYMLINK_MODE) mode = SYMLINK_MODE;
+				else if (worktree.fileMode) mode = stat.mode & 0o111 ? "100755" : "100644";
+				else mode = head.mode === "100755" ? "100755" : "100644";
+				// A slice bounds the read even if the file grows after lstat; known large files
+				// go directly to Git without reading their prefix twice.
+				workBytes =
+					stat.size > MAX_TEXT_BYTES
+						? undefined
+						: new Uint8Array(
+								await Bun.file(absolute)
+									.slice(0, MAX_TEXT_BYTES + 1)
+									.arrayBuffer(),
+							);
+				if (workBytes === undefined || workBytes.length > MAX_TEXT_BYTES) {
+					// Git streams large unfiltered files into its object database. Keep clean filters,
+					// attributes and LFS semantics; never touch the shared index or pass bytes through JS.
+					const result = await ptree.exec(["git", "hash-object", "-w", `--path=${file}`, "--", absolute], {
+						cwd: root,
+						signal,
+						env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+					});
+					workBlob = result.stdout.trim();
+					if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(workBlob))
+						throw new Error(`Could not capture ${file} for the draft.`);
+					workBytes = await textBlob(repo, root, workBlob, signal);
+				}
 			}
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
 		}
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
 	}
 	if (head.mode === null && mode === null) return undefined;
 	const base = {
@@ -595,10 +659,10 @@ async function loadFile(
 		return { ...base, head: null, work: null, whole: { reason, before, after } };
 	};
 	// Symlinks commit as their link target, whole; this also covers a file replaced by a link and back.
-	// The link target stays literal; a regular file that replaced a link is stored in its git form.
+	// A link's target stays literal; a regular file, even one standing in for a link, is stored in its git form.
 	if (head.mode === SYMLINK_MODE || mode === SYMLINK_MODE) {
 		const stored =
-			mode === SYMLINK_MODE || workBytes == null || workBlob !== undefined
+			isLink || workBytes == null || workBlob !== undefined
 				? workBytes
 				: (await repo.worktreeToGit([{ path: file, data: workBytes }], signal))[0];
 		return whole("symlink", stored);

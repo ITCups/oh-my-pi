@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { OutputSink, enforceInlineByteCap } from "../src/tools/streaming-output";
 import { Settings } from "../src/config/settings";
-import { resolveInlineByteCapBudget, resolveOutputSinkOptions } from "../src/tools/output-meta";
+import { resolveInlineByteCapBudget, resolveOutputSinkWindows } from "../src/tools/output-meta";
 
 const raw = Array.from({ length: 700 }, (_, i) => `ROW_${String(i + 1).padStart(4, "0")} ${"x".repeat(34)}\n`).join("");
 
@@ -51,7 +51,7 @@ test("sub-threshold output remains complete even above the preview window sum", 
 test("configured line limits apply to both retained windows", async () => {
 	const { result, artifact } = await capture(raw, 4096, 3);
 	const rows = [...result.output.matchAll(/ROW_(\d{4})/g)].map(match => Number(match[1]));
-	expect(rows).toEqual([1, 2, 3, 699, 700]);
+	expect(rows).toEqual([1, 2, 3, 698, 699, 700]);
 	expect(artifact).toBe(raw);
 });
 
@@ -59,7 +59,7 @@ test("head disabled retains only bounded tail with a complete artifact", async (
 	const { result, artifact } = await capture(raw, 0, 4);
 	expect(result.output).not.toContain("ROW_0001");
 	expect(result.output).toContain("ROW_0700");
-	expect([...result.output.matchAll(/ROW_\d{4}/g)]).toHaveLength(3);
+	expect([...result.output.matchAll(/ROW_\d{4}/g)]).toHaveLength(4);
 	expect(artifact).toBe(raw);
 });
 
@@ -112,8 +112,7 @@ test("tail-only line clipping reports truncation before the byte buffer overflow
 		sink.push(text);
 		const result = await sink.dump();
 		expect(result.truncated).toBe(true);
-		expect(result.output.split("\n")).toHaveLength(3);
-		expect(result.output).not.toContain("ROW_0001");
+		expect(result.output).toBe(`${text.trimEnd().split("\n").slice(-3).join("\n")}\n`);
 		expect(await Bun.file(artifactPath).text()).toBe(text);
 	} finally {
 		await sink.dispose();
@@ -131,7 +130,7 @@ test("the final tool-result cap preserves configured windows larger than the spi
 	});
 	const sink = new OutputSink({
 		allocateArtifact: async () => ({ id: "wide", path: path.join(dir, "output.log") }),
-		...resolveOutputSinkOptions(settings),
+		...resolveOutputSinkWindows(settings),
 	});
 	try {
 		sink.push(raw.repeat(5));

@@ -120,7 +120,7 @@ function assistantText(entry: TranscriptEntryLike): string {
 	if (message?.role !== "assistant") return "";
 	let text = "";
 	for (const part of message.content) if (part.type === "text") text += (part as { text: string }).text;
-	return text.trim();
+	return text.trim() ? text : "";
 }
 
 function toolResultText(entry: TranscriptEntryLike): string {
