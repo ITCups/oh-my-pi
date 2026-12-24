@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { once } from "node:events";
+import * as fs from "node:fs/promises";
+import { createServer } from "node:net";
 import * as path from "node:path";
+import { createInterface } from "node:readline";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -23,11 +27,13 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { withEnv } from "./helpers/Ucodingagen4";
 import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 import {
@@ -350,6 +356,45 @@ describe("startup prepaint frame", () => {
 	}
 
 	const screen = (): string => term.screen().join("\n");
+
+	it("lets a background terminal verify the saved session after adopting the prepaint frame", async () => {
+		const { mode, sessionManager, tempDir } = await adopt(await prepaint(), { inMemory: false });
+		sessionManager.appendMessage(userMsg("saved question"));
+		sessionManager.appendMessage(assistantMsg("saved answer"));
+		await sessionManager.flush();
+		const pipe =
+			process.platform === "win32" ? `\\\\.\\pipe\\omp-${crypto.randomUUID()}` : path.join(tempDir, "broker.sock");
+		const access = path.join(tempDir, "native-access.json");
+		const secret = crypto.randomUUID();
+		const challenge = crypto.randomUUID();
+		await Bun.write(access, JSON.stringify({ pipe, secret }));
+		const verified = Promise.withResolvers<unknown>();
+		const server = createServer(socket => {
+			createInterface({ input: socket }).on("line", line => {
+				const frame = JSON.parse(line);
+				if (frame.nativeSecret !== secret) return;
+				if (frame.action === "resume-session" && frame.sessionId === sessionManager.getSessionId()) {
+					socket.write(`${JSON.stringify({ event: "verify-resume", challenge })}\n`);
+				}
+				if (frame.action === "verify-resume") verified.resolve(frame);
+			});
+		});
+		try {
+			server.listen(pipe);
+			await once(server, "listening");
+			await withEnv(
+				{ TERMINAL_NATIVE_ACCESS: access, TERMINAL_BROKER_SESSION_ID: "123456abcdef", ATLAS_HOST_ROOT: undefined },
+				() => mode.init({ suppressWelcomeIntro: true }),
+			);
+			expect(await withTimeout(verified.promise, 2000, "No live resume response")).toMatchObject({
+				challenge,
+				sessionId: sessionManager.getSessionId(),
+				sessionFile: await fs.realpath(sessionManager.getSessionFile()!),
+			});
+		} finally {
+			server.close();
+		}
+	});
 
 	it("holds Enter until adoption and keeps the live draft and terminal while applying final preferences", async () => {
 		const lease = await prepaint();

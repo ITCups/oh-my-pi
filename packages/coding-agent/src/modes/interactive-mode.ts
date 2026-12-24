@@ -2246,9 +2246,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
-	async #startShell(clearHistory: boolean): Promise<void> {
-		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
-		this.#brokerBridge?.dispose();
+	#connectBroker(): void {
 		this.#brokerBridge = new BrokerSessionBridge({
 			getResumeTarget: process.env.TERMINAL_BROKER_SESSION_ID && !process.env.ATLAS_HOST_ROOT
 				? () => {
@@ -2626,12 +2624,17 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#syncFrameSettings();
 		if (!this.#ownsStartedUi) {
-			await this.#startShell(options.clearInitialTerminalHistory === true);
+			await this.#frame.start({
+				clearHistory: options.clearInitialTerminalHistory === true,
+				resizeScrollback: cfgTuiResizeScrollback.get(this.settings),
+			});
 			this.#ownsStartedUi = true;
 			// The keys were wired before the terminal started: it takes enhanced paste now.
 			this.#inputController.enableEnhancedPaste();
 		}
 		this.#bindShellHost();
+		// A prepainted frame already owns the terminal, but only the session can verify live resume.
+		this.#connectBroker();
 		pushTerminalTitle();
 		this.#ownsTerminalChrome = true;
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.

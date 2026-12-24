@@ -368,7 +368,7 @@ Slash commands shift how a whole session runs:
 - `/vibe` — enter [Vibe mode](docs/vibe-mode.md): act as a director driving persistent `fast`/`good` worker sessions with a `read`-only toolset.
 - `/fresh` — reset the provider stream state (stale prompt cache, wedged stream) without changing the local transcript. See [Session operations](docs/session-operations-export-share-fork-resume.md#fresh).
 - `/resume` or `omp -r` — find saved sessions in this exact checkout; press **Tab** for all projects and readable profiles on this machine. Search by name or full/partial UUID. Rows show checkout, profile and last known conversation activity; unavailable activity is shown as unknown. Other profiles expose native names and identity, not request previews. Selecting history uses the active runtime profile; use `omp --profile <name> -r <id>` when that profile's settings and credentials are required.
-- With the managed Linux/Windows launcher, `omp -r <id>` or an **Attach** row reconnects to a compatible running `omp-bg` terminal. If input is taken, view read-only or explicitly add `--takeover`. Press `Ctrl+\\`, then `d`, to detach without exiting. For older hosts use `asess attach <broker-id>`.
+- With the managed Linux/Windows launcher, `omp -r <id>` or an **Attach** row reconnects to a compatible running `omp-bg` terminal. If input is taken, view read-only or explicitly add `--takeover`. Press `Ctrl+\\`, then `d`, to detach without exiting. If a terminal started before the fix reports “Live resume target could not be verified”, use `asess list` to identify the running terminal and `asess attach <broker-id>` to reconnect without restarting it.
 
 ## Sixty-plus providers, a thousand models, _one /model away_.
 
