@@ -760,4 +760,89 @@ describe("held session inference boundary", () => {
 			dir.removeSync();
 		}
 	});
+
+	test("automatic session switching in one session does not change model or effort in a parallel session", async () => {
+		const dir = TempDir.createSync("parallel-switch-isolation-");
+		const auth = await AuthStorage.create(":memory:");
+		auth.keys.setRuntime("cursor", "test-key");
+		const settings = Settings.isolated({ "compaction.enabled": false });
+		const registry = new ModelRegistry(auth);
+		const modelA = buildModel({
+			id: "model-base",
+			name: "Base",
+			provider: "cursor",
+			api: "cursor-agent",
+			baseUrl: "https://example.invalid",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 16384,
+			maxTokens: 2048,
+		});
+		const modelB = buildModel({
+			id: "model-target",
+			name: "Target",
+			provider: "cursor",
+			api: "cursor-agent",
+			baseUrl: "https://example.invalid",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 16384,
+			maxTokens: 2048,
+		});
+		vi.spyOn(registry, "getAvailable").mockReturnValue([modelA, modelB]);
+		const agentA = new Agent({ initialState: { model: modelA, systemPrompt: ["system"], tools: [] } });
+		const agentB = new Agent({ initialState: { model: modelA, systemPrompt: ["system"], tools: [] } });
+		const sessionA = new AgentSession({
+			agent: agentA,
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions-a")),
+			settings,
+			modelRegistry: registry,
+		});
+		const sessionB = new AgentSession({
+			agent: agentB,
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions-b")),
+			settings,
+			modelRegistry: registry,
+		});
+		try {
+			const switchingA = sessionA.sessionSwitching!;
+			const switchingB = sessionB.sessionSwitching!;
+			const snapA = switchingA.snapshot();
+			const snapB = switchingB.snapshot();
+			expect(snapA.model).toBe("model-base");
+			expect(snapB.model).toBe("model-base");
+
+			const receiptsA: string[] = [];
+			const receiptsB: string[] = [];
+			switchingA.onReceipt(receipt => receiptsA.push(receipt.status));
+			switchingB.onReceipt(receipt => receiptsB.push(receipt.status));
+			switchingA.onBoundary(async current => {
+				await switchingA.queue({
+					id: "sw-parallel-1",
+					expected: current,
+					target: { provider: modelB.provider, model: modelB.id, effort: "low" },
+					maxContextFraction: 1,
+				});
+			});
+
+			await agentA.inferenceBoundary?.({ systemPrompt: ["system"], tools: [], messages: [] });
+			expect(receiptsA).toContain("applied");
+			expect(receiptsB).toEqual([]);
+			expect(sessionA.model?.id).toBe("model-target");
+			expect(switchingA.snapshot().model).toBe("model-target");
+			expect(switchingA.snapshot().configuredEffort).toBe("low");
+			expect(sessionB.model?.id).toBe("model-base");
+			expect(switchingB.snapshot().model).toBe("model-base");
+			expect(switchingB.snapshot().configuredEffort).toBe(snapB.configuredEffort);
+			expect(sessionB.thinkingLevel).toBeUndefined();
+		} finally {
+			await sessionA.dispose();
+			await sessionB.dispose();
+			auth.close();
+			dir.removeSync();
+			vi.restoreAllMocks();
+		}
+	});
 });
