@@ -345,9 +345,15 @@ type DiscoveredModelRuntimeMetadata = {
 
 type LlamaCppModelListEntry = {
 	id: string;
+	name?: string;
 	decision: boolean;
 	input?: ("text" | "image")[];
 	runtimeContextWindow?: number;
+	gatewayContextWindow?: number;
+	supportsTools?: boolean;
+	reasoning?: boolean;
+	task?: { kind: KindApiKind; api: Api };
+	unsupported?: boolean;
 	/**
 	 * `--ctx-size` extracted from the entry's `status.args` (rendered CLI arg
 	 * vector) or `status.preset` INI. Populated for llama-server router-mode
@@ -538,14 +544,61 @@ function parseLlamaCppModelList(payload: unknown): LlamaCppModelListEntry[] {
 			return [];
 		}
 		const architecture = isRecord(item.architecture) ? item.architecture : undefined;
+		const gateway = isRecord(item.gateway) ? item.gateway : undefined;
+		const metadata = isRecord(item.metadata) ? item.metadata : undefined;
+		const gwCaps = isRecord(gateway?.capabilities) ? gateway.capabilities : undefined;
+		const decision =
+			Array.isArray(architecture?.output_modalities) && architecture.output_modalities.includes("decisions");
+		const outputTask = decision ? undefined : extractOpenAIModelsListOutputTask(item);
+		let task: { kind: KindApiKind; api: Api } | undefined = outputTask;
+		let unsupported = false;
+		if (Array.isArray(gwCaps?.api_modes)) {
+			const modes = new Set(
+				gwCaps.api_modes.flatMap(mode => (typeof mode === "string" ? [mode.toLowerCase()] : [])),
+			);
+			if (modes.has("chat_completions") || modes.has("completions")) {
+				task = undefined;
+			} else if (modes.has("embeddings") || modes.has("embedding")) {
+				task = { kind: "embedding", api: "openai-embeddings" };
+			} else if (modes.has("images") || modes.has("image")) {
+				task = { kind: "image", api: "openai-images" };
+			} else if (!decision && !outputTask) {
+				unsupported = true;
+			}
+		}
+		const input =
+			extractLlamaCppModelInputCapabilities(architecture) ??
+			(typeof gateway?.supports_images === "boolean"
+				? gateway.supports_images
+					? ["text", "image"]
+					: ["text"]
+				: undefined);
+		const supportsTools =
+			typeof gateway?.supports_tools === "boolean"
+				? gateway.supports_tools
+				: typeof gwCaps?.supports_tools === "boolean"
+					? gwCaps.supports_tools
+					: undefined;
+		const reasoning = typeof gateway?.supports_reasoning === "boolean" ? gateway.supports_reasoning : undefined;
+		const gatewayContextWindow =
+			toPositiveNumberOrUndefined(gateway?.context_length) ?? toPositiveNumberOrUndefined(item.context_length);
+		const name =
+			typeof metadata?.display_name === "string" && metadata.display_name.trim()
+				? metadata.display_name.trim()
+				: undefined;
 		return [
 			{
 				id: item.id,
-				decision:
-					Array.isArray(architecture?.output_modalities) && architecture.output_modalities.includes("decisions"),
-				input: extractLlamaCppModelInputCapabilities(architecture),
+				name,
+				decision,
+				input,
 				...extractLlamaCppModelContextWindows(item),
 				configuredContextWindow: extractLlamaCppConfiguredContextWindow(item),
+				gatewayContextWindow,
+				supportsTools,
+				reasoning,
+				task,
+				unsupported,
 			},
 		];
 	});
@@ -770,7 +823,11 @@ export async function discoverOllamaModels(
 	});
 	const showUrl = `${endpoint}/api/show`;
 	const showTimeoutMs = discoveryProbeTimeoutMs(endpoint, 150, customTimeoutMs);
-	const showInit: BunFetchRequestInit = { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, proxy };
+	const showInit: BunFetchRequestInit = {
+		method: "POST",
+		headers: { ...headers, "Content-Type": "application/json" },
+		proxy,
+	};
 	const metadataById = new Map(
 		await Promise.all(
 			entries.map(
@@ -894,24 +951,57 @@ async function discoverLlamaCppModelsAt(
 		throw new Error(`Invalid model list from ${modelsUrl}: no model IDs`);
 	}
 	const discovered: Model<Api>[] = [];
+	const requestBaseUrl = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
 	for (const item of models) {
+		if (item.unsupported) continue;
 		const { id, decision } = item;
+		if (item.task) {
+			const runnerContextWindow =
+				item.task.kind === "image"
+					? null
+					: (item.runtimeContextWindow ??
+						item.configuredContextWindow ??
+						item.gatewayContextWindow ??
+						serverMetadata?.contextWindow ??
+						item.trainingContextWindow ??
+						null);
+			discovered.push(
+				buildModel({
+					id,
+					name: item.name || id,
+					api: item.task.api,
+					kind: item.task.kind,
+					provider: providerConfig.provider,
+					providerType: "llama.cpp",
+					baseUrl: requestBaseUrl,
+					reasoning: false,
+					input: item.input ?? ["text"],
+					supportsTools: false,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: runnerContextWindow,
+					maxTokens: null,
+					headers: baseHeaders,
+				} as ModelSpec<Api>),
+			);
+			continue;
+		}
 		const contextWindow =
 			item.runtimeContextWindow ??
 			item.configuredContextWindow ??
+			item.gatewayContextWindow ??
 			serverMetadata?.contextWindow ??
 			item.trainingContextWindow ??
 			DISCOVERY_DEFAULT_CONTEXT_WINDOW;
 		discovered.push(
 			buildLlamaCppModel({
 				id,
-				name: id,
+				name: item.name || id,
 				api: decision ? "typesafe" : providerConfig.api,
 				kind: decision ? "judge" : undefined,
 				provider: providerConfig.provider,
 				baseUrl,
-				reasoning: decision ? false : undefined,
-				supportsTools: decision ? false : undefined,
+				reasoning: decision ? false : item.reasoning,
+				supportsTools: decision ? false : item.supportsTools,
 				input: item.input ?? serverMetadata?.input ?? ["text"],
 				imageInputDecoder: "stb",
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
