@@ -7,6 +7,7 @@
  * connection-bound: after a reconnect they are gone and `onReconnect` sinks
  * retake them.
  */
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,7 +25,7 @@ import {
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
-import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
+import { resolveCliEntryCmd, resolveWorkerSpawnCmd, type WorkerSpawnCommand } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -232,15 +233,151 @@ function dial(): Promise<IpcConnection> {
  * it breaks away from this process's job objects where they permit it (issue
  * #20722), and it has no console, so its units spawn hidden.
  */
-function spawnDaemon(): void {
-	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
-	const cwd = spawn.cwd ?? daemonDir();
-	const env = filterChildShellEnv(Bun.env, getDotenvProjectDir());
-	if (process.platform === "linux") {
-		const systemdRun = Bun.which("systemd-run");
-		const systemctl = Bun.which("systemctl");
+const SESSION_LAUNCHER_TIMEOUT_MS = 3_000;
+const SESSION_LAUNCHER_PROFILE = "omp-worker-daemon";
+
+interface SessionLauncherReceipt {
+	schema?: unknown;
+	daemon?: { image?: unknown };
+}
+
+/** @internal Dependency overrides for deterministic unit tests of {@link spawnDaemonWith}. */
+export interface SpawnDaemonDeps {
+	platform?: NodeJS.Platform;
+	spawnCmd?: WorkerSpawnCommand;
+	cwd?: string;
+	env?: Record<string, string>;
+	homedir?: string;
+	existsSync?: (filePath: string) => boolean;
+	readFileSync?: (filePath: string, encoding: "utf8") => string;
+	spawnSync?: typeof Bun.spawnSync;
+	spawn?: typeof Bun.spawn;
+	which?: typeof Bun.which;
+	breakaway?: typeof spawnBreakaway;
+}
+
+function resolveSessionLauncherPython(
+	image: string,
+	existsSync: (filePath: string) => boolean,
+	pathApi: typeof path.win32 | typeof path.posix,
+): string | null {
+	const trimmed = image.trim();
+	if (!trimmed) return null;
+	// Prefer sibling python.exe when present (still hidden via windowsHide: true)
+	// so debug stderr is captured on failure; fall back to pythonw.exe from receipt.
+	if (trimmed.toLowerCase().endsWith("pythonw.exe")) {
+		const sibling = pathApi.join(pathApi.dirname(trimmed), "python.exe");
+		if (existsSync(sibling)) return sibling;
+	}
+	return existsSync(trimmed) ? trimmed : null;
+}
+
+function trySpawnViaSessionLauncher(options: {
+	spawnCmd: string[];
+	cwd: string;
+	env: Record<string, string>;
+	homedir: string;
+	existsSync: (filePath: string) => boolean;
+	readFileSync: (filePath: string, encoding: "utf8") => string;
+	spawnSync: typeof Bun.spawnSync;
+	pathApi: typeof path.win32 | typeof path.posix;
+}): boolean {
+	const { spawnCmd, cwd, env, homedir, existsSync, readFileSync, spawnSync, pathApi } = options;
+	const localAppData = env.LOCALAPPDATA?.trim() || pathApi.join(homedir, "AppData", "Local");
+	const stateDir = env.SESSION_LAUNCHER_DIR?.trim() || pathApi.join(localAppData, "session-launcher");
+	const receiptPath = pathApi.join(stateDir, "launcher.json");
+	if (!existsSync(receiptPath)) return false;
+
+	let receipt: SessionLauncherReceipt;
+	try {
+		receipt = JSON.parse(readFileSync(receiptPath, "utf8")) as SessionLauncherReceipt;
+	} catch {
+		return false;
+	}
+	if (receipt?.schema !== 1 || typeof receipt.daemon?.image !== "string") return false;
+
+	const pythonExe = resolveSessionLauncherPython(receipt.daemon.image, existsSync, pathApi);
+	if (!pythonExe) return false;
+
+	const cliPath =
+		env.SESSION_LAUNCHER_CLI?.trim() ||
+		pathApi.join(localAppData, "ai-agents", "terminal", "session-launcher", "cli.py");
+	if (!existsSync(cliPath)) return false;
+
+	let application: string;
+	let script: string | undefined;
+	if (spawnCmd.length === 2 && spawnCmd[1] === DAEMON_WORKER_ARG) {
+		application = spawnCmd[0];
+	} else if (spawnCmd.length === 3 && spawnCmd[2] === DAEMON_WORKER_ARG) {
+		application = spawnCmd[0];
+		script = pathApi.isAbsolute(spawnCmd[1]) ? spawnCmd[1] : pathApi.resolve(cwd, spawnCmd[1]);
+	} else {
+		return false;
+	}
+
+	const argv = [
+		pythonExe,
+		"-I",
+		cliPath,
+		"spawn",
+		"--state-dir",
+		stateDir,
+		"--profile",
+		SESSION_LAUNCHER_PROFILE,
+		"--executable",
+		application,
+		...(script ? ["--script", script] : []),
+		"--subcommand",
+		DAEMON_WORKER_ARG,
+		"--cwd",
+		cwd,
+		"--inherit-env",
+		"--timeout",
+		String(Math.ceil(SESSION_LAUNCHER_TIMEOUT_MS / 1000)),
+		"--json",
+	];
+
+	try {
+		const result = spawnSync(argv, {
+			cwd,
+			env,
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+			timeout: SESSION_LAUNCHER_TIMEOUT_MS,
+			windowsHide: true,
+		});
+		if (result.exitCode === 0) return true;
+		const stderr = result.stderr ? new TextDecoder().decode(result.stderr).trim() : "";
+		logger.debug("session-launcher omp-worker-daemon spawn fell back to spawnBreakaway", {
+			exitCode: result.exitCode,
+			stderr: stderr.slice(0, 500),
+		});
+		return false;
+	} catch (error) {
+		logger.debug("session-launcher omp-worker-daemon spawn threw; falling back to spawnBreakaway", {
+			error: toError(error).message,
+		});
+		return false;
+	}
+}
+
+/** @internal Exposed for unit tests. */
+export function spawnDaemonWith(deps?: SpawnDaemonDeps): void {
+	const platform = deps?.platform ?? process.platform;
+	const spawn = deps?.spawnCmd ?? resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
+	const cwd = deps?.cwd ?? spawn.cwd ?? daemonDir();
+	const env = deps?.env ?? filterChildShellEnv(Bun.env, getDotenvProjectDir());
+	const spawnSync = deps?.spawnSync ?? Bun.spawnSync;
+	const spawnAsync = deps?.spawn ?? Bun.spawn;
+	const which = deps?.which ?? Bun.which;
+	const breakaway = deps?.breakaway ?? spawnBreakaway;
+
+	if (platform === "linux") {
+		const systemdRun = which("systemd-run");
+		const systemctl = which("systemctl");
 		if (systemdRun && systemctl) {
-			const check = Bun.spawnSync([systemctl, "--user", "show-environment"], {
+			const check = spawnSync([systemctl, "--user", "show-environment"], {
 				stdin: "ignore",
 				stdout: "ignore",
 				stderr: "ignore",
@@ -248,7 +385,7 @@ function spawnDaemon(): void {
 			});
 			if (check.exitCode === 0) {
 				const unit = `omp-daemon-${crypto.randomUUID().slice(0, 12)}.scope`;
-				const scoped = Bun.spawn(
+				const scoped = spawnAsync(
 					[systemdRun, "--user", "--scope", "--collect", "--quiet", `--unit=${unit}`, "--", ...spawn.cmd],
 					{
 						cwd,
@@ -264,13 +401,32 @@ function spawnDaemon(): void {
 			}
 		}
 	}
+
+	if (platform === "win32") {
+		const launched = trySpawnViaSessionLauncher({
+			spawnCmd: spawn.cmd,
+			cwd,
+			env,
+			homedir: deps?.homedir ?? os.homedir(),
+			existsSync: deps?.existsSync ?? fsSync.existsSync,
+			readFileSync: deps?.readFileSync ?? ((filePath, encoding) => fsSync.readFileSync(filePath, encoding)),
+			spawnSync,
+			pathApi: path.win32,
+		});
+		if (launched) return;
+	}
+
 	const [application, ...args] = spawn.cmd;
-	spawnBreakaway({
+	breakaway({
 		application,
 		args,
 		env,
 		cwd,
 	});
+}
+
+function spawnDaemon(): void {
+	spawnDaemonWith();
 }
 
 function abortError(op: DaemonOp["op"]): Error {
