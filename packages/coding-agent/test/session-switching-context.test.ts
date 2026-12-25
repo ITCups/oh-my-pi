@@ -8,7 +8,9 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "../src/config/model-registry";
+import { cfgModelRoles } from "../src/config/model-settings";
 import { Settings } from "../src/config/settings";
+import { cfgDefaultThinkingLevel } from "../src/session/settings";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -811,6 +813,8 @@ describe("held session inference boundary", () => {
 			const switchingB = sessionB.sessionSwitching!;
 			const snapA = switchingA.snapshot();
 			const snapB = switchingB.snapshot();
+			const initialDefaultThinking = cfgDefaultThinkingLevel.get(settings);
+			const initialModelRoles = structuredClone(cfgModelRoles.get(settings));
 			expect(snapA.model).toBe("model-base");
 			expect(snapB.model).toBe("model-base");
 
@@ -836,6 +840,8 @@ describe("held session inference boundary", () => {
 			expect(sessionB.model?.id).toBe("model-base");
 			expect(switchingB.snapshot().model).toBe("model-base");
 			expect(switchingB.snapshot().configuredEffort).toBe(snapB.configuredEffort);
+			expect(cfgDefaultThinkingLevel.get(settings)).toBe(initialDefaultThinking);
+			expect(cfgModelRoles.get(settings)).toEqual(initialModelRoles);
 			expect(sessionB.thinkingLevel).toBeUndefined();
 		} finally {
 			await sessionA.dispose();
