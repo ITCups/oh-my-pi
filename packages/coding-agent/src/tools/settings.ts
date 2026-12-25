@@ -963,6 +963,9 @@ export const cfgSpeechgenEnabled = register({
 	},
 });
 
+export const GENERATE_IMAGE_DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+const GENERATE_IMAGE_TIMEOUT_MAX_MS = 30 * 60 * 1000;
+
 export const cfgGenerateImageEnabled = register({
 	id: "generate_image.enabled",
 	type: "boolean",
@@ -973,6 +976,34 @@ export const cfgGenerateImageEnabled = register({
 		label: "Generate Image",
 		description:
 			"Enable the generate_image tool (text-to-image generation and editing). Mounted as a tool command when tools.commands is on.",
+	},
+});
+
+export const cfgGenerateImageTimeoutMs = register({
+	id: "generate_image.timeoutMs",
+	type: "number",
+	default: GENERATE_IMAGE_DEFAULT_TIMEOUT_MS,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > GENERATE_IMAGE_TIMEOUT_MAX_MS) {
+			throw new Error(
+				`Invalid generate_image.timeoutMs: expected an integer from 0 to ${GENERATE_IMAGE_TIMEOUT_MAX_MS} milliseconds, got ${Bun.inspect(raw)}.`,
+			);
+		}
+	},
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Image Generation Timeout",
+		description:
+			"Per-call timeout for the generate_image tool in milliseconds (0 = no timeout). Local ComfyUI/diffusion gateways may need 5-10 minutes for cold model loads and edits.",
+		options: [
+			{ value: "180000", label: "3 minutes" },
+			{ value: "300000", label: "5 minutes" },
+			{ value: "600000", label: "10 minutes" },
+			{ value: "900000", label: "15 minutes" },
+			{ value: "0", label: "Disabled" },
+		],
 	},
 });
 

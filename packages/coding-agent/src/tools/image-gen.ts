@@ -25,8 +25,8 @@ import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { saveImagesToTemp } from "../utils/image-temp";
 import { resolveReadPath, specialFileKind } from "./path-utils";
+import { cfgGenerateImageTimeoutMs } from "./settings";
 
-const IMAGE_TIMEOUT = 3 * 60 * 1000;
 const MAX_IMAGE_SIZE = 35 * 1024 * 1024;
 /** 单条失败原因的字符上限：网关 HTML 错误页等原始响应体不应整段进入模型与 TUI。 */
 const MAX_FAILURE_REASON_CHARS = 300;
@@ -237,8 +237,9 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 	async execute(_toolCallId, params, _onUpdate, ctx, signal) {
 		return untilAborted(signal, async () => {
 			const sessionId = ctx.sessionManager.getSessionId();
-			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 			const effectiveSettings = ctx.settings ?? settings;
+			const timeoutMs = cfgGenerateImageTimeoutMs.get(effectiveSettings);
+			const requestSignal = ptree.combineSignals(signal, timeoutMs);
 			const registry = ctx.modelRegistry;
 			const pool = roleCandidatePool("image", effectiveSettings, registry);
 			let candidates: Model[];

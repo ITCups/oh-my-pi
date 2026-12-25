@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type ImageGenParams, imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
+import { cfgGenerateImageTimeoutMs, GENERATE_IMAGE_DEFAULT_TIMEOUT_MS } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { hasFsCode, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -406,4 +407,72 @@ describe("imageGenTool catalog routing", () => {
 		},
 		10_000,
 	);
+
+	it("defaults generate_image.timeoutMs to 10 minutes and enforces configured timeout overrides", async () => {
+		expect(cfgGenerateImageTimeoutMs.get(Settings.isolated())).toBe(GENERATE_IMAGE_DEFAULT_TIMEOUT_MS);
+		expect(GENERATE_IMAGE_DEFAULT_TIMEOUT_MS).toBe(600_000);
+
+		let observedSignal: AbortSignal | undefined;
+		const model = catalogModel("llama-cpp", "comfy-z-image", "openai-images");
+		const ctx = createContext({
+			models: [model],
+			settings: Settings.isolated({ "generate_image.timeoutMs": 30 }),
+			fetch: async (_input, init) => {
+				observedSignal = init?.signal ?? undefined;
+				return await new Promise<Response>((_resolve, reject) => {
+					const onAbort = () => reject(init?.signal?.reason ?? new Error("aborted"));
+					if (init?.signal?.aborted) onAbort();
+					else init?.signal?.addEventListener("abort", onAbort, { once: true });
+				});
+			},
+		});
+
+		await expect(
+			imageGenTool.execute(
+				"timeout-test",
+				{ subject: "slow render", model: "llama-cpp/comfy-z-image" },
+				undefined,
+				ctx,
+			),
+		).rejects.toThrow();
+		expect(observedSignal?.aborted).toBe(true);
+	});
+
+	it("disables per-call timeout when generate_image.timeoutMs is 0 while honoring caller abort signal", async () => {
+		const observedSignals: Array<AbortSignal | undefined> = [];
+		const model = catalogModel("llama-cpp", "comfy-z-image", "openai-images");
+		const ctx = createContext({
+			models: [model],
+			settings: Settings.isolated({ "generate_image.timeoutMs": 0 }),
+			fetch: async (_input, init) => {
+				observedSignals.push(init?.signal ?? undefined);
+				return imageResponse();
+			},
+		});
+
+		await generate(ctx, { model: "llama-cpp/comfy-z-image" });
+		expect(observedSignals[0]).toBeUndefined();
+
+		const controller = new AbortController();
+		const res = await imageGenTool.execute(
+			"caller-signal",
+			{ subject: "with caller signal", model: "llama-cpp/comfy-z-image" },
+			undefined,
+			ctx,
+			controller.signal,
+		);
+		generatedImagePaths.push(...(res.details?.imagePaths ?? []));
+		expect(observedSignals[1]).toBe(controller.signal);
+	});
+
+	it("rejects invalid generate_image.timeoutMs values", () => {
+		expect(() => Settings.isolated({ "generate_image.timeoutMs": -1 })).toThrow(/Invalid generate_image\.timeoutMs/);
+		expect(() => Settings.isolated({ "generate_image.timeoutMs": 1.5 })).toThrow(/Invalid generate_image\.timeoutMs/);
+		expect(() => Settings.isolated({ "generate_image.timeoutMs": 31 * 60 * 1000 })).toThrow(
+			/Invalid generate_image\.timeoutMs/,
+		);
+		expect(() => Settings.isolated({ "generate_image.timeoutMs": "600000" as unknown as number })).toThrow(
+			/Invalid generate_image\.timeoutMs/,
+		);
+	});
 });
