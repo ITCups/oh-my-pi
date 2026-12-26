@@ -208,6 +208,7 @@ import {
 	holdAcceptedRun,
 	holdBlockedStatus,
 	initProgramStatus,
+	setDelegatedHold,
 	promptZonesEnabled,
 	setProgramStatusEnabled,
 	setProgramStatusSupported,
@@ -1823,6 +1824,13 @@ export class InteractiveMode implements InteractiveModeContext {
 					}
 					this.#handleJudgmentBatchProgress(data);
 				}),
+				eventBus.on("tracker:delegated-hold", (data: unknown) => {
+					if (data && typeof data === "object") {
+						const frame = data as { active?: unknown; label?: unknown };
+						setDelegatedHold(Boolean(frame.active), typeof frame.label === "string" ? frame.label : undefined);
+					}
+				}),
+				() => setDelegatedHold(false),
 			);
 		}
 		this.#eventBusUnsubscribers.push(onDownloadActivity(activity => this.hud.progress.downloads.update(activity)));
