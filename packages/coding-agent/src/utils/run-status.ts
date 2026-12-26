@@ -66,6 +66,8 @@ const runtime: {
 	reported: string | undefined;
 	/** The `working` status a command-line prompt holds from startup until its run reports. */
 	startup: RunFlowStatus | undefined;
+	/** External delegated hold (children/launches/councils) suppressing `done` emission. */
+	delegatedHold: { active: boolean; label?: string };
 } = {
 	status: { state: "idle" },
 	dialogs: [],
@@ -74,11 +76,17 @@ const runtime: {
 	disposed: false,
 	reported: undefined,
 	startup: undefined,
+	delegatedHold: { active: false },
 };
 
-/** What every surface shows: the newest open dialog, else the event flow's status. */
+/** What every surface shows: the newest open dialog, else delegated hold over done/idle, else flow status. */
 function shownStatus(): RunStatus {
-	return runtime.dialogs.at(-1) ?? runtime.status;
+	const dialog = runtime.dialogs.at(-1);
+	if (dialog) return dialog;
+	if (runtime.delegatedHold.active && (runtime.status.state === "done" || runtime.status.state === "idle")) {
+		return { state: "working" };
+	}
+	return runtime.status;
 }
 
 function titleState(status: RunStatus): TerminalTitleState {
@@ -154,6 +162,21 @@ function syncPromptZones(): void {
 export function setRunStatus(status: RunFlowStatus): void {
 	runtime.status = status;
 	publish();
+}
+
+/**
+ * Hold OSC 7501 and terminal title state in `working` while delegated background children,
+ * launches, or Review Councils are running after the main turn stops, suppressing `done`
+ * until all delegated work settles.
+ */
+export function setDelegatedHold(active: boolean, label?: string): void {
+	if (runtime.delegatedHold.active === active && runtime.delegatedHold.label === label) return;
+	runtime.delegatedHold = { active, label };
+	publish();
+}
+
+export function isDelegatedHoldActive(): boolean {
+	return runtime.delegatedHold.active;
 }
 
 /**
