@@ -290,8 +290,16 @@ export async function compactNativeSession(binding: HostBinding, instructions?: 
 	await requireNativeSession(binding).compact(instructions);
 }
 
-export async function setNativeModel(binding: HostBinding, modelSelector: string): Promise<void> {
-	await requireNativeSession(binding).applyAgentModelChange({ kind: "native", patterns: [modelSelector] });
+export async function setNativeModel(
+	binding: HostBinding,
+	modelSelector: string,
+	options?: { immediate?: boolean },
+): Promise<void> {
+	const session = requireNativeSession(binding);
+	if (options?.immediate === true) {
+		await session.abort();
+	}
+	await session.applyAgentModelChange({ kind: "native", patterns: [modelSelector] });
 }
 
 export async function setNativeThinkingLevel(binding: HostBinding, level: ConfiguredThinkingLevel): Promise<void> {
