@@ -1,9 +1,35 @@
 import { logger } from "@oh-my-pi/pi-utils";
+import { fieldError, type HtmlFormData, type HtmlFormValue, type OptionNote } from "../tools/html-form/data";
+import { type FormField, type HtmlForm, spansText } from "../tools/html-form/parse";
 
 export interface HostBinding {
 	machine: string;
 	sessionId: string;
 	generation: string;
+}
+
+export interface SerializedHtmlForm {
+	sections: HtmlForm["sections"];
+	fields: HtmlForm["fields"];
+	hidden: Array<{ name: string; value: string }>;
+	cards: HtmlForm["cards"];
+}
+
+export interface RemoteFormSubmitAnswer {
+	kind: "form_submit";
+	data: Record<string, HtmlFormValue | null>;
+	notes?: Array<{
+		name: string;
+		question?: string;
+		option?: string;
+		value?: string | boolean;
+		unchosen?: boolean;
+		text: string;
+		attachmentIds?: string[];
+		images?: Array<{ type: "image"; data: string; mimeType: string }>;
+	}>;
+	fieldAttachments?: Record<string, string[]>;
+	resolvedImages?: Record<string, Array<{ type: "image"; data: string; mimeType: string }>>;
 }
 
 export type DialogSpec =
@@ -18,11 +44,21 @@ export type DialogSpec =
 				options: Array<{ label: string; description?: string }>;
 				multi?: boolean;
 			}>;
+	  }
+	| {
+			kind: "html_form";
+			title?: string;
+			declinable?: boolean;
+			deadlineAtMs?: number;
+			form: SerializedHtmlForm;
 	  };
 export type DialogAnswer =
 	| string
 	| boolean
 	| { kind: "submit"; results: Array<{ id: string; selectedOptions: string[]; customInput?: string }> }
+	| RemoteFormSubmitAnswer
+	| { kind: "cancel" }
+	| { kind: "decline" }
 	| { kind: "chat" };
 export interface PendingDialog {
 	id: string;
@@ -41,6 +77,54 @@ type Entry = {
 };
 
 const RECEIPT_LIMIT = 256;
+const MAX_SERIALIZED_FORM_BYTES = 160 * 1024;
+
+export function serializeHtmlForm(form: HtmlForm): SerializedHtmlForm {
+	const serialized: SerializedHtmlForm = {
+		sections: structuredClone(form.sections),
+		fields: structuredClone(form.fields),
+		hidden: Array.from(form.hidden, ([name, value]) => ({ name, value })),
+		cards: structuredClone(form.cards),
+	};
+	if (Buffer.byteLength(JSON.stringify(serialized), "utf8") > MAX_SERIALIZED_FORM_BYTES) {
+		throw new Error("Serialized HTML form exceeds 160 KiB snapshot bound");
+	}
+	return serialized;
+}
+
+export function extractFormTitle(form: HtmlForm): string | undefined {
+	for (const section of form.sections) {
+		if (section.title.length > 0) {
+			const text = spansText(section.title).trim();
+			if (text) return text.slice(0, 120);
+		}
+		for (const block of section.blocks) {
+			if (block.kind === "text" && block.heading) {
+				const text = spansText(block.spans).trim();
+				if (text) return text.slice(0, 120);
+			}
+		}
+	}
+	return undefined;
+}
+
+function collectSerializedFields(form: SerializedHtmlForm): FormField[] {
+	const out: FormField[] = [];
+	const seen = new Set<string>();
+	const push = (field: FormField) => {
+		if (!seen.has(field.name)) {
+			seen.add(field.name);
+			out.push(field);
+		}
+	};
+	for (const sec of form.sections) {
+		for (const block of sec.blocks) {
+			if (block.kind === "field") push(block.field);
+		}
+	}
+	for (const field of form.fields) push(field);
+	return out;
+}
 
 function copySpec(spec: DialogSpec): DialogSpec {
 	switch (spec.kind) {
@@ -58,34 +142,127 @@ function copySpec(spec: DialogSpec): DialogSpec {
 					options: question.options.map(option => ({ ...option })),
 				})),
 			};
+		case "html_form":
+			return {
+				kind: "html_form",
+				...(spec.title !== undefined ? { title: spec.title } : {}),
+				...(spec.declinable !== undefined ? { declinable: spec.declinable } : {}),
+				...(spec.deadlineAtMs !== undefined ? { deadlineAtMs: spec.deadlineAtMs } : {}),
+				form: structuredClone(spec.form),
+			};
 		default:
 			throw new Error("Unsupported dialog kind");
 	}
 }
 
-function normalizeAnswer(spec: DialogSpec, answer: DialogAnswer, trustedLocal = false): DialogAnswer | undefined {
+function validateHtmlFormSubmit(
+	spec: Extract<DialogSpec, { kind: "html_form" }>,
+	answer: RemoteFormSubmitAnswer,
+): { ok: true; answer: RemoteFormSubmitAnswer } | { ok: false; reason: string } {
+	if (!answer.data || typeof answer.data !== "object" || Array.isArray(answer.data)) {
+		return { ok: false, reason: "validation_failed:data:must be an object" };
+	}
+	const fields = collectSerializedFields(spec.form);
+	const fieldByName = new Map(fields.map(f => [f.name, f]));
+	const cardNames = new Set(spec.form.cards.map(c => c.name).filter(Boolean));
+	const hiddenNames = new Set(spec.form.hidden.map(h => h.name));
+
+	for (const key of Object.keys(answer.data)) {
+		if (!fieldByName.has(key) && !cardNames.has(key) && !hiddenNames.has(key)) {
+			return { ok: false, reason: `validation_failed:${key}:unknown field` };
+		}
+	}
+	const cleanData: Record<string, HtmlFormValue | null> = {};
+	for (const field of fields) {
+		const rawVal = answer.data[field.name];
+		if (field.kind === "choice") {
+			const disabledVals = new Set(field.options.filter(o => o.disabled).map(o => o.value));
+			if (field.multi) {
+				const arr = Array.isArray(rawVal) ? rawVal.map(String) : [];
+				if (arr.some(v => disabledVals.has(v))) {
+					return { ok: false, reason: `validation_failed:${field.name}:disabled option` };
+				}
+				const err = fieldError(field, arr);
+				if (err) return { ok: false, reason: `validation_failed:${field.name}:${err}` };
+				cleanData[field.name] = arr;
+			} else {
+				const str = typeof rawVal === "string" ? rawVal : "";
+				if (str && disabledVals.has(str)) {
+					return { ok: false, reason: `validation_failed:${field.name}:disabled option` };
+				}
+				const err = fieldError(field, str || undefined);
+				if (err) return { ok: false, reason: `validation_failed:${field.name}:${err}` };
+				if (str) cleanData[field.name] = str;
+			}
+		} else {
+			const str = rawVal == null ? "" : String(rawVal);
+			const err = fieldError(field, str);
+			if (err) return { ok: false, reason: `validation_failed:${field.name}:${err}` };
+			cleanData[field.name] = field.type === "number" && str.trim() !== "" ? Number(str) : str;
+		}
+	}
+	for (const cardName of cardNames) {
+		const v = answer.data[cardName];
+		if (typeof v === "boolean") cleanData[cardName] = v;
+	}
+	for (const h of spec.form.hidden) {
+		cleanData[h.name] = h.value;
+	}
+	return {
+		ok: true,
+		answer: {
+			kind: "form_submit",
+			data: cleanData,
+			...(Array.isArray(answer.notes) ? { notes: structuredClone(answer.notes) } : {}),
+			...(answer.fieldAttachments ? { fieldAttachments: structuredClone(answer.fieldAttachments) } : {}),
+			...(answer.resolvedImages ? { resolvedImages: structuredClone(answer.resolvedImages) } : {}),
+		},
+	};
+}
+
+function normalizeAnswer(
+	spec: DialogSpec,
+	answer: DialogAnswer,
+	trustedLocal = false,
+): { answer?: DialogAnswer; reason?: string } {
+	if (typeof answer === "object" && answer !== null && answer.kind === "cancel") {
+		return { answer: { kind: "cancel" } };
+	}
 	switch (spec.kind) {
 		case "select":
-			return typeof answer === "string" && spec.options.includes(answer) ? answer : undefined;
+			return typeof answer === "string" && spec.options.includes(answer) ? { answer } : {};
 		case "confirm":
-			return typeof answer === "boolean" ? answer : undefined;
+			return typeof answer === "boolean" ? { answer } : {};
 		case "input":
-			return typeof answer === "string" && (trustedLocal || answer.length <= spec.maxLength) ? answer : undefined;
+			return typeof answer === "string" && (trustedLocal || answer.length <= spec.maxLength) ? { answer } : {};
+		case "html_form": {
+			if (typeof answer !== "object" || answer === null) return {};
+			if (answer.kind === "chat") return { answer: { kind: "chat" } };
+			if (answer.kind === "decline") {
+				return spec.declinable ? { answer: { kind: "decline" } } : { reason: "not declinable" };
+			}
+			if (answer.kind === "form_submit") {
+				if (trustedLocal) return { answer };
+				const checked = validateHtmlFormSubmit(spec, answer);
+				return checked.ok ? { answer: checked.answer } : { reason: checked.reason };
+			}
+			return {};
+		}
 		case "ask": {
-			if (typeof answer !== "object" || answer === null) return undefined;
-			if (answer.kind === "chat") return { kind: "chat" };
+			if (typeof answer !== "object" || answer === null) return {};
+			if (answer.kind === "chat") return { answer: { kind: "chat" } };
 			if (
 				answer.kind !== "submit" ||
 				!Array.isArray(answer.results) ||
 				answer.results.length !== spec.questions.length
 			)
-				return undefined;
+				return {};
 			const byId = new Map(answer.results.map(result => [result?.id, result]));
 			if (
 				byId.size !== spec.questions.length ||
 				new Set(spec.questions.map(question => question.id)).size !== spec.questions.length
 			)
-				return undefined;
+				return {};
 			const results: Array<{ id: string; selectedOptions: string[]; customInput?: string }> = [];
 			for (const question of spec.questions) {
 				const result = byId.get(question.id);
@@ -100,14 +277,14 @@ function normalizeAnswer(spec: DialogSpec, answer: DialogAnswer, trustedLocal = 
 					(result.customInput !== undefined &&
 						(typeof result.customInput !== "string" || (!trustedLocal && result.customInput.length > 4096)))
 				)
-					return undefined;
+					return {};
 				results.push({
 					id: question.id,
 					selectedOptions: [...result.selectedOptions],
 					...(result.customInput === undefined ? {} : { customInput: result.customInput }),
 				});
 			}
-			return { kind: "submit", results };
+			return { answer: { kind: "submit", results } };
 		}
 	}
 }
@@ -116,6 +293,7 @@ export class NativeDialogBroker {
 	readonly binding: HostBinding;
 	readonly #pending = new Map<string, Entry>();
 	readonly #receipts = new Map<string, { spec: DialogSpec; answer: DialogAnswer }>();
+	readonly #localSettled = new Set<string>();
 	readonly #listeners = new Set<(pending: PendingDialog[]) => void>();
 	#closed = false;
 
@@ -161,15 +339,21 @@ export class NativeDialogBroker {
 		if (!entry) {
 			const receipt = this.#receipts.get(id);
 			if (receipt) {
-				const normalized = normalizeAnswer(receipt.spec, answer);
-				if (normalized !== undefined && JSON.stringify(normalized) === JSON.stringify(receipt.answer))
+				const checked = normalizeAnswer(receipt.spec, answer);
+				if (checked.answer !== undefined && JSON.stringify(checked.answer) === JSON.stringify(receipt.answer))
 					return { status: "replayed" };
+				return { status: "rejected", reason: "stale or conflicting answer" };
 			}
-			return { status: "rejected", reason: "stale or conflicting answer" };
+			if (this.#localSettled.has(id)) {
+				return { status: "rejected", reason: "already_answered_locally" };
+			}
+			return { status: "rejected", reason: "already_answered_locally" };
 		}
-		const normalized = normalizeAnswer(entry.dialog.spec, answer);
-		if (normalized === undefined) return { status: "rejected", reason: "invalid answer" };
-		entry.finish(normalized, true);
+		const checked = normalizeAnswer(entry.dialog.spec, answer);
+		if (checked.answer === undefined) {
+			return { status: "rejected", reason: checked.reason || "invalid answer" };
+		}
+		entry.finish(checked.answer, true);
 		return { status: "accepted" };
 	}
 
@@ -203,6 +387,12 @@ export class NativeDialogBroker {
 					const oldest = this.#receipts.keys().next().value;
 					if (oldest !== undefined) this.#receipts.delete(oldest);
 				}
+			} else if (!remote) {
+				this.#localSettled.add(dialog.id);
+				if (this.#localSettled.size > RECEIPT_LIMIT) {
+					const oldest = this.#localSettled.values().next().value;
+					if (oldest !== undefined) this.#localSettled.delete(oldest);
+				}
 			}
 			if (remote || answer === undefined) controller.abort();
 			resolve({ answer, source: remote ? "remote" : answer === undefined ? "cancelled" : "local" });
@@ -227,9 +417,9 @@ export class NativeDialogBroker {
 					finish(undefined, false);
 					return;
 				}
-				const normalized = normalizeAnswer(dialog.spec, answer, true);
-				if (normalized === undefined) fail(new Error("Invalid local dialog answer"));
-				else finish(normalized, false);
+				const checked = normalizeAnswer(dialog.spec, answer, true);
+				if (checked.answer === undefined) fail(new Error("Invalid local dialog answer"));
+				else finish(checked.answer, false);
 			}, fail);
 		} catch (error) {
 			fail(error);

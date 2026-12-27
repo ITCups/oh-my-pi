@@ -50,6 +50,7 @@ import type { CompletionOwnerAction } from "../../extensibility/extensions/types
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
+import { extractFormTitle, serializeHtmlForm } from "../../local-control/dialogs";
 import { bindNativeControlSession, nativeDialogsForSession } from "../../local-control/runtime-api";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
@@ -851,20 +852,93 @@ export class ExtensionUiController {
 		return (await this.#formDialog(html, dialogOptions, true)) ?? "cancel";
 	}
 
-	#formDialog(
+	async #formDialog(
 		html: string,
 		dialogOptions: ExtensionUIDialogOptions | undefined,
 		declinable: boolean,
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const form = parseHtmlForm(html);
-		return this.#raceGuest<ExtensionFormDialogResult | ExtensionFormDismissal>(
+		const runLocal = (signal: AbortSignal | undefined) =>
+			this.#raceGuest<ExtensionFormDialogResult | ExtensionFormDismissal>(
+				signal,
+				localSignal =>
+					form.cards.length > 0
+						? this.#showLocalSwipeDeck(form, localSignal, dialogOptions)
+						: this.#showLocalFormDialog(form, localSignal, dialogOptions, declinable),
+				(host, remoteSignal) => this.#runGuestForm(host, form, remoteSignal),
+			);
+
+		const broker = nativeDialogsForSession(this.ctx.sessionManager.getSessionId());
+		if (!broker) return runLocal(dialogOptions?.signal);
+
+		let serialized: ReturnType<typeof serializeHtmlForm>;
+		try {
+			serialized = serializeHtmlForm(form);
+		} catch {
+			return runLocal(dialogOptions?.signal);
+		}
+
+		let localResult: ExtensionFormDialogResult | ExtensionFormDismissal | undefined;
+		const deadlineAtMs =
+			typeof dialogOptions?.timeout === "number" && dialogOptions.timeout > 0
+				? Date.now() + dialogOptions.timeout
+				: undefined;
+
+		const outcome = await broker.raceWithWinner(
+			{
+				kind: "html_form",
+				title: extractFormTitle(form),
+				declinable,
+				...(deadlineAtMs !== undefined ? { deadlineAtMs } : {}),
+				form: serialized,
+			},
+			async localSignal => {
+				localResult = await runLocal(localSignal);
+				if (localResult === undefined) return undefined;
+				if (localResult === "cancel") return { kind: "cancel" };
+				if (localResult === "decline") return { kind: "decline" };
+				return { kind: "form_submit", data: localResult.data };
+			},
 			dialogOptions?.signal,
-			signal =>
-				form.cards.length > 0
-					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
-					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
-			(host, signal) => this.#runGuestForm(host, form, signal),
 		);
+
+		if (outcome.source === "local") return localResult;
+		if (outcome.source !== "remote" || !outcome.answer || typeof outcome.answer !== "object") {
+			return declinable ? "cancel" : undefined;
+		}
+		if (outcome.answer.kind === "cancel" || outcome.answer.kind === "chat") {
+			return declinable ? "cancel" : undefined;
+		}
+		if (outcome.answer.kind === "decline") {
+			return declinable ? "decline" : undefined;
+		}
+		if (outcome.answer.kind === "form_submit") {
+			const cleanData: Record<string, string | number | boolean | string[]> = {};
+			for (const [k, v] of Object.entries(outcome.answer.data)) {
+				if (v !== null && v !== undefined) cleanData[k] = v;
+			}
+			const images = new Map<string, Array<{ type: "image"; data: string; mimeType: string }>>();
+			if (outcome.answer.resolvedImages) {
+				for (const [fieldName, imgs] of Object.entries(outcome.answer.resolvedImages)) {
+					if (Array.isArray(imgs) && imgs.length > 0) images.set(fieldName, imgs);
+				}
+			}
+			const notes = outcome.answer.notes?.map(n => ({
+				name: n.name,
+				question: n.question || n.name,
+				option: n.option || "",
+				...(n.value !== undefined ? { value: n.value } : {}),
+				...(n.unchosen ? { unchosen: true } : {}),
+				text: n.text,
+				...(Array.isArray(n.images) && n.images.length > 0 ? { images: n.images } : {}),
+			}));
+			return {
+				data: cleanData,
+				...(notes && notes.length > 0 ? { notes } : {}),
+				...(images.size > 0 ? { images } : {}),
+			};
+		}
+		return declinable ? "cancel" : undefined;
 	}
 
 	/**
