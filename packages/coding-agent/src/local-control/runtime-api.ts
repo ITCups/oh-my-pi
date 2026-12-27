@@ -6,6 +6,8 @@ import * as path from "node:path";
 import { NativeIdleController, nativeIdleInterval } from "./idle-controller";
 import { BrokerAttachments, WindowsAttachments } from "./windows-attachments";
 import { privatePath, windowsNative } from "./platform-security";
+import type { AgentModelChange } from "../session/agent-session-handle";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
 /** Local host API v1. One owning interactive session per process, no transport globals. */
 export const nativeControlApiVersion = 1;
@@ -209,13 +211,17 @@ export interface NativePromptSession {
 	prompt(
 		text: string,
 		options: {
-			streamingBehavior: "followUp";
-			expandPromptTemplates: false;
-			runCommands: false;
+			streamingBehavior: "followUp" | "steer";
+			expandPromptTemplates: true;
+			runCommands: boolean;
 			throwOnDrop: true;
 			onPromptAdmitted(): void;
 		},
 	): Promise<boolean>;
+	abort(): Promise<void>;
+	compact(instructions?: string): Promise<unknown>;
+	applyAgentModelChange(change: AgentModelChange): Promise<unknown>;
+	getAvailableEffortSelectors(): ConfiguredThinkingLevel[];
 }
 
 export function bindNativeControlSession(session: NativePromptSession, stop: () => Promise<void>): void {
@@ -230,8 +236,7 @@ export function bindNativeControlSession(session: NativePromptSession, stop: () 
 	activityUnsubscribe = session.asyncJobManager?.onJobSettled(recordNativeActivity);
 }
 
-/** Resolves at native admission, NOT model/turn completion. Busy input never becomes steering. */
-export async function queueNativeInput(binding: HostBinding, text: string): Promise<void> {
+function requireNativeSession(binding: HostBinding): NativePromptSession {
 	if (
 		stopRequested ||
 		!current ||
@@ -242,13 +247,23 @@ export async function queueNativeInput(binding: HostBinding, text: string): Prom
 		hostSession.sessionManager.getSessionId() !== binding.sessionId
 	)
 		throw new Error("Stale native session binding");
+	return hostSession;
+}
+
+/** Resolves at native admission, not model or turn completion. */
+export async function queueNativeInput(
+	binding: HostBinding,
+	text: string,
+	options?: { streamingBehavior?: "followUp" | "steer"; allowCommands?: boolean },
+): Promise<void> {
+	const session = requireNativeSession(binding);
 	const admitted = Promise.withResolvers<void>();
 	let accepted = false;
-	hostSession
+	session
 		.prompt(text, {
-			streamingBehavior: "followUp",
-			expandPromptTemplates: false,
-			runCommands: false,
+			streamingBehavior: options?.streamingBehavior ?? "followUp",
+			expandPromptTemplates: true,
+			runCommands: options?.allowCommands !== false,
 			throwOnDrop: true,
 			onPromptAdmitted: () => {
 				accepted = true;
@@ -259,6 +274,30 @@ export async function queueNativeInput(binding: HostBinding, text: string): Prom
 			if (!accepted) admitted.reject(new Error("Native prompt was not admitted"));
 		}, admitted.reject);
 	await admitted.promise;
+}
+
+export function steerNativeInput(binding: HostBinding, text: string): Promise<void> {
+	return queueNativeInput(binding, text, { streamingBehavior: "steer" });
+}
+
+export async function cancelNativeTurn(binding: HostBinding): Promise<void> {
+	const session = requireNativeSession(binding);
+	current!.cancelPending();
+	await session.abort();
+}
+
+export async function compactNativeSession(binding: HostBinding, instructions?: string): Promise<void> {
+	await requireNativeSession(binding).compact(instructions);
+}
+
+export async function setNativeModel(binding: HostBinding, modelSelector: string): Promise<void> {
+	await requireNativeSession(binding).applyAgentModelChange({ kind: "native", patterns: [modelSelector] });
+}
+
+export async function setNativeThinkingLevel(binding: HostBinding, level: ConfiguredThinkingLevel): Promise<void> {
+	const session = requireNativeSession(binding);
+	if (!session.getAvailableEffortSelectors().includes(level)) throw new Error("Unsupported thinking level");
+	await session.applyAgentModelChange({ effort: level });
 }
 
 /** Fence suspended admission/interrupt continuations before acknowledging Stop. */

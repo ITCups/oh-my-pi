@@ -4,6 +4,7 @@
 
 ### Added
 
+- Expose native host controls for steering, turn cancellation, compaction, model and thinking selection, and owner commands.
 - Let the managed launcher attach `omp -r` to a verified running background terminal without opening another history writer.
 - Expose an optional journal receipt for detached assistant notifications, including persisted errors and interruptions.
 
