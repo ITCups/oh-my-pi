@@ -1,4 +1,5 @@
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
+import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { generateImage } from "../../images";
 import { validateImageInput } from "../../images/shared";
 import * as imagesServer from "../../providers/images-server";
@@ -8,6 +9,25 @@ import { abortedResponse, gatewayFailureResponse, logGatewayRequest, resolveRout
 
 function isGatewayImageApi(api: string): boolean {
 	return api === "openai-images" || api === "openrouter-images" || api === "google-generative-ai";
+}
+
+function isHostedImageApi(api: string): boolean {
+	return api === "openai-responses" || api === "openai-codex-responses";
+}
+
+function resolveHostedImageCarrier(bootOpts: AuthGatewayRouteOptions, selectedModel: Model<Api>): Model<Api> | undefined {
+	if (selectedModel.hostedImage) return selectedModel;
+	let carrier: Model<Api> | undefined;
+	let carrierInput = Infinity;
+	for (const candidate of bootOpts.listModels?.() ?? []) {
+		if (candidate.provider !== selectedModel.provider || !candidate.hostedImage) continue;
+		const input = getEffectiveTokenCost(candidate.cost).input;
+		if (!carrier || input < carrierInput) {
+			carrier = candidate;
+			carrierInput = input;
+		}
+	}
+	return carrier;
 }
 
 async function handleImages(
@@ -46,14 +66,17 @@ async function handleImages(
 	if (!model) {
 		return codedErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
 	}
-	if (model.api === "openai-responses" || model.api === "openai-codex-responses") {
-		return codedErrorResponse(
-			400,
-			"invalid_request_error",
-			`Model ${parsed.modelId} requires a hosted image carrier, which the auth gateway cannot resolve`,
-		);
-	}
-	if (!isGatewayImageApi(model.api)) {
+	let carrier: Model<Api> | undefined;
+	if (isHostedImageApi(model.api)) {
+		carrier = resolveHostedImageCarrier(bootOpts, model);
+		if (!carrier) {
+			return codedErrorResponse(
+				400,
+				"invalid_request_error",
+				`Model ${parsed.modelId} requires a hosted image carrier, which the auth gateway cannot resolve`,
+			);
+		}
+	} else if (!isGatewayImageApi(model.api)) {
 		return codedErrorResponse(
 			400,
 			"invalid_request_error",
@@ -78,6 +101,7 @@ async function handleImages(
 	try {
 		const result = await generateImage(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "images", peer),
+			...(carrier ? { carrier } : {}),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});

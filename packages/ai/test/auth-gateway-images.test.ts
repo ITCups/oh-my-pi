@@ -202,4 +202,126 @@ describe("auth gateway images", () => {
 		);
 		expect(result.images).toEqual([{ data: bytes.toBase64(), mimeType: "image/webp" }]);
 	});
+
+	it("resolves a hosted carrier for openai-codex-responses generations and edits", async () => {
+		const codexImage = imageModel("openai-codex", "gpt-image-2", "openai-codex-responses");
+		const expensiveCarrier = buildModel({
+			id: "gpt-6.3-astra",
+			name: "openai-codex/gpt-6.3-astra",
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			kind: "chat",
+			hostedImage: true,
+			baseUrl: "https://codex.example/backend-api",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 16384,
+		});
+		const cheapCarrier = buildModel({
+			id: "gpt-6.1-terra",
+			name: "openai-codex/gpt-6.1-terra",
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			kind: "chat",
+			hostedImage: true,
+			baseUrl: "https://codex.example/backend-api",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 16384,
+		});
+		const sseBody = [
+			`data: ${JSON.stringify({
+				type: "response.completed",
+				response: {
+					output: [{ type: "image_generation_call", result: IMAGE_DATA, size: "1024x1024" }],
+					usage: { input_tokens: 12, output_tokens: 34 },
+				},
+			})}\n\n`,
+		].join("");
+		const codexModels = [codexImage, expensiveCarrier, cheapCarrier];
+		await using gw = await startGateway({
+			models: codexModels,
+			listModels: () => codexModels,
+			keys: { "openai-codex": "key-codex" },
+			upstream: () => new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } }),
+		});
+
+		const genRes = await gw.post("/v1/images/generations", {
+			model: "openai-codex/gpt-image-2",
+			prompt: "a ceramic figurine",
+			response_format: "b64_json",
+		});
+		expect(genRes.status).toBe(200);
+		expect(gw.calls[0]?.url).toBe("https://codex.example/backend-api/codex/responses");
+		expect(gw.calls[0]?.json).toMatchObject({
+			model: "gpt-6.1-terra",
+			stream: true,
+			tool_choice: { type: "image_generation" },
+			tools: [{ type: "image_generation", action: "generate" }],
+		});
+		expect(await genRes.json()).toMatchObject({ data: [{ b64_json: IMAGE_DATA }] });
+
+		const editRes = await gw.post("/v1/images/edits", {
+			model: "openai-codex/gpt-image-2",
+			prompt: "change hat to blue",
+			images: [{ image_url: toDataUrl({ data: IMAGE_DATA, mimeType: "image/png" }) }],
+			response_format: "b64_json",
+		});
+		expect(editRes.status).toBe(200);
+		expect(gw.calls[1]?.json).toMatchObject({
+			model: "gpt-6.1-terra",
+			tools: [{ type: "image_generation", action: "edit" }],
+		});
+	});
+
+	it("returns 400 when a hosted image model has no available carrier", async () => {
+		const codexImage = imageModel("openai-codex", "gpt-image-2", "openai-codex-responses");
+		await using gw = await imageGateway(codexImage, unexpectedUpstream);
+		const res = await gw.post("/v1/images/generations", {
+			model: "openai-codex/gpt-image-2",
+			prompt: "a ceramic figurine",
+			response_format: "b64_json",
+		});
+		expect(res.status).toBe(400);
+		expect(await res.json()).toMatchObject({
+			error: { code: 400, type: "invalid_request_error" },
+		});
+		expect(gw.calls).toHaveLength(0);
+	});
+
+	it("propagates upstream 429 rate limits on hosted codex image calls without retry", async () => {
+		const codexImage = imageModel("openai-codex", "gpt-image-2", "openai-codex-responses");
+		const carrier = buildModel({
+			id: "gpt-6.1-terra",
+			name: "openai-codex/gpt-6.1-terra",
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			kind: "chat",
+			hostedImage: true,
+			baseUrl: "https://codex.example/backend-api",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 16384,
+		});
+		const codexModels = [codexImage, carrier];
+		await using gw = await startGateway({
+			models: codexModels,
+			listModels: () => codexModels,
+			keys: { "openai-codex": "key-codex" },
+			upstream: () => Response.json({ error: { message: "5h quota exhausted" } }, { status: 429 }),
+		});
+		const res = await gw.post("/v1/images/generations", {
+			model: "openai-codex/gpt-image-2",
+			prompt: "a ceramic figurine",
+			response_format: "b64_json",
+		});
+		expect(res.status).toBe(429);
+		expect(gw.calls).toHaveLength(1);
+	});
 });
