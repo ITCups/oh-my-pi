@@ -703,21 +703,37 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		// indexes every result image, in the order the images ride along in `content`.
 		const answerImages: ImageContent[] = [];
 		const resultNotes: OptionNote[] = [];
+		const imageAssociations: Array<{ field: string; note?: string; images: number[] }> = [];
+		const addImages = (name: string, images: readonly ImageContent[], note?: string) => {
+			if (images.length === 0) return;
+			const offset = answerImages.length;
+			answerImages.push(...images);
+			imageAssociations.push({
+				field: name,
+				...(note !== undefined ? { note } : {}),
+				images: images.map((_, index) => offset + index + 1),
+			});
+		};
 		for (const { images, ...note } of notes ?? []) {
 			resultNotes.push({ ...note, text: shiftImageMarkers(note.text, answerImages.length, images?.length ?? 0) });
-			if (images) answerImages.push(...images);
+			if (images) addImages(note.name, images, note.option);
 		}
 		const data: HtmlFormData = { ...answered.data };
 		for (const [name, images] of answered.images ?? []) {
 			const offset = answerImages.length;
-			answerImages.push(...images);
+			addImages(name, images);
 			const value = data[name];
 			if (value === undefined) continue;
-			// A checkbox group's Other answer is one entry of the array; shift every string the markers could sit in.
+			const field = named.find(field => field.name === name);
+			const shiftText = (text: string) =>
+				field?.kind === "choice" && field.options.some(option => option.value === text)
+					? text
+					: shiftImageMarkers(text, offset, images.length);
+			// Only free text contains attachment markers; literal choice option values stay intact.
 			data[name] = Array.isArray(value)
-				? value.map(entry => (typeof entry === "string" ? shiftImageMarkers(entry, offset, images.length) : entry))
+				? value.map(shiftText)
 				: typeof value === "string"
-					? shiftImageMarkers(value, offset, images.length)
+					? shiftText(value)
 					: value;
 		}
 		const details: AskToolDetails = {
@@ -741,6 +757,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 				})),
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
-		return { content: [{ type: "text", text }, ...imageBlocks], details };
+		const summary = imageAssociations.length
+			? `${text}\n\nAttached images (1-based content order): ${JSON.stringify(imageAssociations)}`
+			: text;
+		return { content: [{ type: "text", text: summary }, ...imageBlocks], details };
 	}
 }

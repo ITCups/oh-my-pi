@@ -126,6 +126,7 @@ import {
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
 import {
+	type AgentModelChange,
 	type AgentSessionHandle,
 	type AgentViewSession,
 	isAgentViewSession,
@@ -1477,7 +1478,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	#previousGoalContinuationActivity: string | undefined;
 	#goalSuppressNextContinuation = false;
 	#planModePreviousModelState: PlanPreModelState | undefined;
-	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
+	#pendingModelSwitch:
+		| { model: Model; thinkingLevel?: ConfiguredThinkingLevel; sessionId: string; transcriptEpoch: number }
+		| undefined;
 	#pendingPlanModelSwitch = false;
 	#planModeHasEntered = false;
 	#planReview: PlanReviewModel | undefined;
@@ -1689,6 +1692,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A session reset (not a view switch) hands the compaction queue back to the editor.
 		if (!options?.viewOnly) {
 			if (options?.sessionReplaced) {
+				this.clearPendingModelSwitch();
 				this.#eventController.resetMainRun();
 				this.hud.status.background.run.set(undefined);
 			} else {
@@ -2256,19 +2260,21 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#connectBroker(): void {
 		this.#brokerBridge = new BrokerSessionBridge({
-			getResumeTarget: process.env.TERMINAL_BROKER_SESSION_ID && !process.env.ATLAS_HOST_ROOT
-				? () => {
-						const manager = this.session.sessionManager;
-						const sessionId = manager.getSessionId();
-						const file = manager.getSessionFile();
-						if (!file || this.session.isSessionTransitioning || !manager.isSessionOnDisk()) return { sessionId };
-						try {
-							return { sessionId, sessionFile: realpathSync(file) };
-						} catch {
-							return { sessionId };
+			getResumeTarget:
+				process.env.TERMINAL_BROKER_SESSION_ID && !process.env.ATLAS_HOST_ROOT
+					? () => {
+							const manager = this.session.sessionManager;
+							const sessionId = manager.getSessionId();
+							const file = manager.getSessionFile();
+							if (!file || this.session.isSessionTransitioning || !manager.isSessionOnDisk())
+								return { sessionId };
+							try {
+								return { sessionId, sessionFile: realpathSync(file) };
+							} catch {
+								return { sessionId };
+							}
 						}
-					}
-				: undefined,
+					: undefined,
 			onDetachedChange: detached => {
 				this.shell.host?.setDetached(detached);
 			},
@@ -2684,6 +2690,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 			// Fork and branch adopt a new session file without retitling.
 			this.session.registerSessionChangeCallback(() => {
+				this.clearPendingModelSwitch();
 				reportTernSession();
 				void this.#syncSessionPinned();
 			}),
@@ -4751,7 +4758,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (transition.kind === "thinking") {
 			this.session.setThinkingLevel(transition.thinkingLevel);
 		} else if (transition.kind === "apply" && transition.deferred) {
-			this.#pendingModelSwitch = { model: transition.model, thinkingLevel: transition.thinkingLevel };
+			this.#deferModelSwitch(transition.model, transition.thinkingLevel);
 			this.#pendingPlanModelSwitch = true;
 		} else if (transition.kind === "apply") {
 			try {
@@ -4762,12 +4769,58 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	#deferModelSwitch(model: Model, thinkingLevel?: ConfiguredThinkingLevel): void {
+		this.#pendingModelSwitch = {
+			model,
+			thinkingLevel,
+			sessionId: this.sessionManager.getSessionId(),
+			transcriptEpoch: this.session.transcriptEpoch,
+		};
+	}
+
+	clearPendingModelSwitch(): void {
+		this.#pendingModelSwitch = undefined;
+		this.#pendingPlanModelSwitch = false;
+	}
+
+	/** A snapshot of the selection waiting for this turn to finish. */
+	getPendingModelSwitch(): { model: string; thinkingLevel?: ConfiguredThinkingLevel } | null {
+		const pending = this.#pendingModelSwitch;
+		return pending &&
+			pending.sessionId === this.sessionManager.getSessionId() &&
+			pending.transcriptEpoch === this.session.transcriptEpoch
+			? {
+					model: `${pending.model.provider}/${pending.model.id}`,
+					...(pending.thinkingLevel !== undefined ? { thinkingLevel: pending.thinkingLevel } : {}),
+				}
+			: null;
+	}
+
+	/** Native model controls share selection policy, but never change an active stream's model. */
+	async applyAgentModelChange(change: AgentModelChange): Promise<void> {
+		await this.session.applyAgentModelChange(change, {
+			defer: (model, thinkingLevel) => {
+				this.#pendingPlanModelSwitch = false;
+				if (!this.session.isStreaming) {
+					this.clearPendingModelSwitch();
+					return false;
+				}
+				this.#deferModelSwitch(model, thinkingLevel);
+				return true;
+			},
+		});
+	}
+
 	/** Apply any deferred model switch after the current stream ends. */
 	async flushPendingModelSwitch(): Promise<void> {
 		const pending = this.#pendingModelSwitch;
-		this.#pendingModelSwitch = undefined;
-		this.#pendingPlanModelSwitch = false;
-		if (!pending) return;
+		this.clearPendingModelSwitch();
+		if (
+			!pending ||
+			pending.sessionId !== this.sessionManager.getSessionId() ||
+			pending.transcriptEpoch !== this.session.transcriptEpoch
+		)
+			return;
 		try {
 			await this.session.setModelTemporary(pending.model, pending.thinkingLevel);
 		} catch (error) {
@@ -4780,6 +4833,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		vibeScopeAlreadySuspended?: boolean;
 		restorePlanModel?: boolean;
 	}): Promise<void> {
+		this.clearPendingModelSwitch();
 		if (this.planModeEnabled) {
 			const previousModel = this.#planModePreviousModelState;
 			try {
@@ -5008,7 +5062,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Same model: setModelTemporary() would reset provider-side sessions.
 			this.session.setThinkingLevel(prev.thinkingLevel);
 		} else if (this.session.isStreaming) {
-			this.#pendingModelSwitch = { model: prev.model, thinkingLevel: prev.thinkingLevel };
+			this.#deferModelSwitch(prev.model, prev.thinkingLevel);
 			this.#pendingPlanModelSwitch = false;
 		} else {
 			await this.session.setModelTemporary(prev.model, prev.thinkingLevel);
@@ -6764,6 +6818,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
+		this.clearPendingModelSwitch();
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status

@@ -385,7 +385,11 @@ export class ModelControls {
 	}
 
 	/** Select the first usable configured model for an authorized agent kind. */
-	async selectAgentModel(change: AgentKindModelChange, isCurrent: () => boolean): Promise<void> {
+	async selectAgentModel(
+		change: AgentKindModelChange,
+		isCurrent: () => boolean,
+		defer?: (model: Model, thinkingLevel?: ConfiguredThinkingLevel) => boolean,
+	): Promise<void> {
 		const { settings, modelRegistry, assertDispatchModel } = this.#host;
 		const offline = cfgOffline.get(settings);
 		const provider = this.#model?.provider;
@@ -409,6 +413,7 @@ export class ModelControls {
 			const level =
 				change.thinkingLevel ??
 				(selection.explicitThinkingLevel ? selection.thinkingLevel : change.defaultThinkingLevel);
+			if (isCurrent() && defer?.(selection.model, level)) return;
 			if (!(await this.setModelTemporary(selection.model, level, undefined, "explicit", isCurrent))) {
 				throw new Error("Agent model change was superseded.");
 			}

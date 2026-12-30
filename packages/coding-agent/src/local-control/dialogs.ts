@@ -1,5 +1,6 @@
-import { logger } from "@oh-my-pi/pi-utils";
-import { fieldError, type HtmlFormData, type HtmlFormValue, type OptionNote } from "../tools/html-form/data";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { fieldError, type HtmlFormValue } from "../tools/html-form/data";
 import { type FormField, type HtmlForm, spansText } from "../tools/html-form/parse";
 
 export interface HostBinding {
@@ -78,6 +79,14 @@ type Entry = {
 
 const RECEIPT_LIMIT = 256;
 const MAX_SERIALIZED_FORM_BYTES = 160 * 1024;
+const MAX_FORM_IMAGES = 8;
+const MAX_FORM_IMAGE_BASE64_BYTES = 12 * 1024 * 1024;
+const FORM_IMAGE_MIME_TYPES: Record<string, true> = {
+	"image/png": true,
+	"image/jpeg": true,
+	"image/webp": true,
+	"image/gif": true,
+};
 
 export function serializeHtmlForm(form: HtmlForm): SerializedHtmlForm {
 	const serialized: SerializedHtmlForm = {
@@ -208,14 +217,87 @@ function validateHtmlFormSubmit(
 	for (const h of spec.form.hidden) {
 		cleanData[h.name] = h.value;
 	}
+
+	let imageCount = 0;
+	let imageBytes = 0;
+	const validateImages = (value: unknown): ImageContent[] | undefined => {
+		if (!Array.isArray(value) || imageCount + value.length > MAX_FORM_IMAGES) return undefined;
+		const images: ImageContent[] = [];
+		for (const image of value) {
+			if (
+				!isRecord(image) ||
+				image.type !== "image" ||
+				typeof image.data !== "string" ||
+				image.data.length === 0 ||
+				typeof image.mimeType !== "string" ||
+				!Object.hasOwn(FORM_IMAGE_MIME_TYPES, image.mimeType)
+			)
+				return undefined;
+			imageBytes += Buffer.byteLength(image.data, "utf8");
+			if (
+				imageBytes > MAX_FORM_IMAGE_BASE64_BYTES ||
+				image.data.length % 4 !== 0 ||
+				!/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)
+			)
+				return undefined;
+			imageCount++;
+			images.push({ type: "image", data: image.data, mimeType: image.mimeType });
+		}
+		return images;
+	};
+	const resolvedImages: Record<string, ImageContent[]> = {};
+	if (answer.resolvedImages !== undefined) {
+		if (!isRecord(answer.resolvedImages)) {
+			return { ok: false, reason: "validation_failed:resolvedImages:must be an object" };
+		}
+		for (const [name, value] of Object.entries(answer.resolvedImages)) {
+			if (!fieldByName.has(name)) return { ok: false, reason: `validation_failed:${name}:unknown image field` };
+			const images = validateImages(value);
+			if (!images) return { ok: false, reason: `validation_failed:${name}:invalid or oversized images` };
+			Object.defineProperty(resolvedImages, name, { value: images, enumerable: true });
+		}
+	}
+	const notes: NonNullable<RemoteFormSubmitAnswer["notes"]> = [];
+	if (answer.notes !== undefined) {
+		if (!Array.isArray(answer.notes)) return { ok: false, reason: "validation_failed:notes:must be an array" };
+		for (const note of answer.notes) {
+			if (
+				!isRecord(note) ||
+				typeof note.name !== "string" ||
+				(!fieldByName.has(note.name) && !cardNames.has(note.name)) ||
+				typeof note.text !== "string" ||
+				(note.question !== undefined && typeof note.question !== "string") ||
+				(note.option !== undefined && typeof note.option !== "string") ||
+				(note.value !== undefined && typeof note.value !== "string" && typeof note.value !== "boolean") ||
+				(note.unchosen !== undefined && typeof note.unchosen !== "boolean") ||
+				(note.attachmentIds !== undefined &&
+					(!Array.isArray(note.attachmentIds) || note.attachmentIds.some(id => typeof id !== "string")))
+			)
+				return { ok: false, reason: "validation_failed:notes:invalid note" };
+			const images = note.images === undefined ? undefined : validateImages(note.images);
+			if (note.images !== undefined && !images) {
+				return { ok: false, reason: "validation_failed:notes:invalid or oversized images" };
+			}
+			notes.push({
+				name: note.name,
+				text: note.text,
+				...(note.question !== undefined ? { question: note.question } : {}),
+				...(note.option !== undefined ? { option: note.option } : {}),
+				...(note.value !== undefined ? { value: note.value } : {}),
+				...(note.unchosen !== undefined ? { unchosen: note.unchosen } : {}),
+				...(note.attachmentIds !== undefined ? { attachmentIds: [...note.attachmentIds] } : {}),
+				...(images ? { images } : {}),
+			});
+		}
+	}
 	return {
 		ok: true,
 		answer: {
 			kind: "form_submit",
 			data: cleanData,
-			...(Array.isArray(answer.notes) ? { notes: structuredClone(answer.notes) } : {}),
+			...(answer.notes !== undefined ? { notes } : {}),
 			...(answer.fieldAttachments ? { fieldAttachments: structuredClone(answer.fieldAttachments) } : {}),
-			...(answer.resolvedImages ? { resolvedImages: structuredClone(answer.resolvedImages) } : {}),
+			...(answer.resolvedImages !== undefined ? { resolvedImages } : {}),
 		},
 	};
 }
@@ -289,10 +371,14 @@ function normalizeAnswer(
 	}
 }
 
+function answerFingerprint(answer: DialogAnswer): string {
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify(answer)).digest("hex");
+}
+
 export class NativeDialogBroker {
 	readonly binding: HostBinding;
 	readonly #pending = new Map<string, Entry>();
-	readonly #receipts = new Map<string, { spec: DialogSpec; answer: DialogAnswer }>();
+	readonly #receipts = new Map<string, { spec: DialogSpec; fingerprint: string }>();
 	readonly #localSettled = new Set<string>();
 	readonly #listeners = new Set<(pending: PendingDialog[]) => void>();
 	#closed = false;
@@ -340,7 +426,7 @@ export class NativeDialogBroker {
 			const receipt = this.#receipts.get(id);
 			if (receipt) {
 				const checked = normalizeAnswer(receipt.spec, answer);
-				if (checked.answer !== undefined && JSON.stringify(checked.answer) === JSON.stringify(receipt.answer))
+				if (checked.answer !== undefined && answerFingerprint(checked.answer) === receipt.fingerprint)
 					return { status: "replayed" };
 				return { status: "rejected", reason: "stale or conflicting answer" };
 			}
@@ -382,7 +468,7 @@ export class NativeDialogBroker {
 			if (!this.#pending.has(dialog.id)) return;
 			cleanup();
 			if (remote && answer !== undefined) {
-				this.#receipts.set(dialog.id, { spec: dialog.spec, answer: structuredClone(answer) });
+				this.#receipts.set(dialog.id, { spec: dialog.spec, fingerprint: answerFingerprint(answer) });
 				if (this.#receipts.size > RECEIPT_LIMIT) {
 					const oldest = this.#receipts.keys().next().value;
 					if (oldest !== undefined) this.#receipts.delete(oldest);

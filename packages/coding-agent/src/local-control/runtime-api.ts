@@ -13,6 +13,7 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 export const nativeControlApiVersion = 1;
 let current: NativeDialogBroker | undefined;
 let hostSession: NativePromptSession | undefined;
+let hostModelControls: NativeModelControls | undefined;
 let stopHost: (() => Promise<void>) | undefined;
 let stopRequested = false;
 let attachments: NativeAttachments | BrokerAttachments | undefined;
@@ -219,18 +220,29 @@ export interface NativePromptSession {
 		},
 	): Promise<boolean>;
 	abort(): Promise<void>;
+	withQueueDrainPaused?(operation: () => Promise<void>): Promise<void>;
 	compact(instructions?: string): Promise<unknown>;
 	applyAgentModelChange(change: AgentModelChange): Promise<unknown>;
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[];
+	getPendingModelSwitch?(): { model: string; thinkingLevel?: ConfiguredThinkingLevel } | null;
 }
 
-export function bindNativeControlSession(session: NativePromptSession, stop: () => Promise<void>): void {
+type NativeModelControls = Pick<NativePromptSession, "applyAgentModelChange" | "getPendingModelSwitch"> & {
+	clearPendingModelSwitch(): void;
+};
+
+export function bindNativeControlSession(
+	session: NativePromptSession,
+	stop: () => Promise<void>,
+	modelControls?: NativeModelControls,
+): void {
 	if (process.env.ATLAS_HOST_ROOT) {
 		if (!session.sessionManager.requireExclusiveOwnership || !session.sessionManager.retainExclusiveOwnership)
 			throw new Error("Native history ownership API required");
 		session.sessionManager.requireExclusiveOwnership();
 	}
 	hostSession = session;
+	hostModelControls = modelControls;
 	stopHost = stop;
 	activityUnsubscribe?.();
 	activityUnsubscribe = session.asyncJobManager?.onJobSettled(recordNativeActivity);
@@ -248,6 +260,15 @@ function requireNativeSession(binding: HostBinding): NativePromptSession {
 	)
 		throw new Error("Stale native session binding");
 	return hostSession;
+}
+
+/** Read the owning interactive session's deferred selection without changing it. */
+export function nativePendingModelSwitch(
+	binding?: HostBinding,
+): { model: string; thinkingLevel?: ConfiguredThinkingLevel } | null {
+	const session = binding ? requireNativeSession(binding) : hostSession;
+	if (!current || stopRequested || session?.sessionManager.getSessionId() !== current.binding.sessionId) return null;
+	return (hostModelControls ?? session)?.getPendingModelSwitch?.() ?? null;
 }
 
 /** Resolves at native admission, not model or turn completion. */
@@ -296,10 +317,20 @@ export async function setNativeModel(
 	options?: { immediate?: boolean },
 ): Promise<void> {
 	const session = requireNativeSession(binding);
-	if (options?.immediate === true) {
-		await session.abort();
-	}
-	await session.applyAgentModelChange({ kind: "native", patterns: [modelSelector] });
+	const controls = hostModelControls;
+	const apply = async () => {
+		if (options?.immediate === true) {
+			// Abort emits the old turn's end and can drain input: discard its pending selection first.
+			controls?.clearPendingModelSwitch();
+			await session.abort();
+			if (requireNativeSession(binding) !== session || hostModelControls !== controls) {
+				throw new Error("Stale native session binding");
+			}
+		}
+		await (controls ?? session).applyAgentModelChange({ kind: "native", patterns: [modelSelector] });
+	};
+	if (options?.immediate === true && session.withQueueDrainPaused) await session.withQueueDrainPaused(apply);
+	else await apply();
 }
 
 export async function setNativeThinkingLevel(binding: HostBinding, level: ConfiguredThinkingLevel): Promise<void> {

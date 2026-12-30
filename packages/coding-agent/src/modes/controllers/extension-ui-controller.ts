@@ -266,7 +266,11 @@ export class ExtensionUiController {
 
 	/** Initialize the hook system with TUI-based UI context. */
 	async initHooksAndCustomTools(): Promise<void> {
-		bindNativeControlSession(this.ctx.session, () => this.ctx.shutdown({ cancellable: false }));
+		bindNativeControlSession(this.ctx.session, () => this.ctx.shutdown({ cancellable: false }), {
+			applyAgentModelChange: change => this.ctx.applyAgentModelChange(change),
+			getPendingModelSwitch: () => this.ctx.getPendingModelSwitch(),
+			clearPendingModelSwitch: () => this.ctx.clearPendingModelSwitch(),
+		});
 		const uiContext: ExtensionHostUIContext = {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,

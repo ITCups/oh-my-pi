@@ -1295,6 +1295,9 @@ export class EventController {
 	 */
 	#trackMainRun(event: AgentSessionEvent): void {
 		switch (event.type) {
+			case "agent_pause":
+				if (this.ctx.viewSession !== this.ctx.session) void this.ctx.flushPendingModelSwitch();
+				return;
 			case "agent_start":
 				// A loop started before the interrupt landed; that abort ends it as a plain interrupt.
 				this.#mainStoppedWaiting = false;
@@ -1327,6 +1330,7 @@ export class EventController {
 				}
 				return;
 			case "agent_end": {
+				if (this.ctx.viewSession !== this.ctx.session) void this.ctx.flushPendingModelSwitch();
 				this.#mainRunEnds++;
 				const stoppedWaiting = this.#mainStoppedWaiting;
 				this.#mainStoppedWaiting = false;
@@ -3232,9 +3236,8 @@ export class EventController {
 	async #handleAgentPause(event: Extract<AgentSessionEvent, { type: "agent_pause" }>): Promise<void> {
 		this.#dropStalePendingReply();
 		if (event.yielded) this.showAsyncWait();
-		// The plan-mode reconciler queues a model switch to apply once the current
-		// stream ends; the continuation must not run on the old model.
-		await this.ctx.flushPendingModelSwitch();
+		// A viewed worker's pause cannot apply the owning main session's deferred selection.
+		if (this.ctx.viewSession === this.ctx.session) await this.ctx.flushPendingModelSwitch();
 		// Nothing streams now, so a command issued from here mounts immediately;
 		// earlier queued panels would otherwise render out of order much later.
 		this.ctx.flushPendingCommandOutput();

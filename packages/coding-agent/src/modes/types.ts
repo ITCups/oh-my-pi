@@ -40,7 +40,7 @@ import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
-import type { AgentViewSession } from "../session/agent-session-handle";
+import type { AgentModelChange, AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
 import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ToolActivityMode } from "./settings";
@@ -891,6 +891,9 @@ export interface InteractiveModeContext {
 	/** Drop the `!`/`$` runs deferred by {@link presentExecRun} (a transcript replay or session switch drops them with the transcript). */
 	clearPendingExecRuns(): void;
 	flushPendingModelSwitch(): Promise<void>;
+	getPendingModelSwitch(): { model: string; thinkingLevel?: ConfiguredThinkingLevel } | null;
+	clearPendingModelSwitch(): void;
+	applyAgentModelChange(change: AgentModelChange): Promise<void>;
 	/** No argument restores the default; a function label is re-read on every frame. */
 	setWorkingMessage(message?: string | (() => string)): void;
 	applyPendingWorkingMessage(): void;

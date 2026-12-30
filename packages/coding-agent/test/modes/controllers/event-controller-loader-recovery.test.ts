@@ -78,6 +78,28 @@ const TASK_END = toolEnd("call-task-1", "task", { content: [], details: {} });
 
 describe("EventController loader recovery after overflow maintenance", () => {
 	it.each([
+		["pause", PAUSE],
+		["end", END],
+	] as const)(
+		"applies main's deferred selection on main %s while a worker is focused, never on a worker pause",
+		async (_name, event) => {
+			const { ctx, controller, send } = createContext({ focused: true });
+			let model = "old";
+			ctx.flushPendingModelSwitch = async () => {
+				model = "queued";
+			};
+			try {
+				await controller.handleEvent(PAUSE);
+				expect(model).toBe("old");
+				await send(event);
+				expect(model).toBe("queued");
+			} finally {
+				controller.dispose();
+			}
+		},
+	);
+
+	it.each([
 		["auto-compaction", [COMPACTION_START, COMPACTION_END], "compaction"],
 		["auto-retry", [RETRY_START, AGENT_START], "retry"],
 	] as const)("re-shows the Working… row after %s resumes the turn", async (_name, [overlay, resume], transient) => {

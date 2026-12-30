@@ -157,7 +157,7 @@ describe("AskTool form dialog", () => {
 
 		// The note keeps #1; the field's marker shifts past the note's image.
 		expect(text(result)).toBe(
-			`User answers:\n${JSON.stringify({ store: "sqlite", ttl: "[Image #2] from the board" }, null, 2)}\nOption notes:\n- Session store: SQLite [store="sqlite"] — [Image #1] no service needed`,
+			`User answers:\n${JSON.stringify({ store: "sqlite", ttl: "[Image #2] from the board" }, null, 2)}\nOption notes:\n- Session store: SQLite [store="sqlite"] — [Image #1] no service needed\n\nAttached images (1-based content order): [{"field":"store","note":"SQLite","images":[1]},{"field":"ttl","images":[2]}]`,
 		);
 		expect(result.content.map(block => block.type)).toEqual(["text", "image", "image"]);
 		expect(result.details?.answers[1]).toEqual({
@@ -658,7 +658,7 @@ describe("AskTool option note images", () => {
 		expect(result.content).toEqual([
 			{
 				type: "text",
-				text: `User answers:\n${JSON.stringify({ store: "redis" }, null, 2)}\nOption notes:\n- Session store: Redis [store="redis"] — see [Image #1, 1x1]\n- Lifetime (days): 7 [ttl="7"] — and [Image #2, 2x2]`,
+				text: `User answers:\n${JSON.stringify({ store: "redis" }, null, 2)}\nOption notes:\n- Session store: Redis [store="redis"] — see [Image #1, 1x1]\n- Lifetime (days): 7 [ttl="7"] — and [Image #2, 2x2]\n\nAttached images (1-based content order): [{"field":"store","note":"Redis","images":[1]},{"field":"ttl","note":"7","images":[2]}]`,
 			},
 			{ type: "text", text: expect.stringContaining("/tmp/shot.png") },
 			image,

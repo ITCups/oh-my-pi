@@ -16929,7 +16929,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Apply an agent URL change using the same session-only controls as the model and effort pickers. */
-	async applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
+	async applyAgentModelChange(
+		change: AgentModelChange,
+		options?: { defer?: (model: Model, thinkingLevel?: ConfiguredThinkingLevel) => boolean },
+	): Promise<AgentModelSelectionState> {
 		if (this.#isDisposed) throw new Error("Agent session is closed.");
 		if ("effort" in change) {
 			if (!this.model) throw new Error("Agent session has no active model.");
@@ -16937,7 +16940,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} else {
 			const generation = this.#sessionGeneration;
 			await this.#select("owner", () =>
-				this.#models.selectAgentModel(change, () => !this.#isDisposed && generation === this.#sessionGeneration),
+				this.#models.selectAgentModel(
+					change,
+					() => !this.#isDisposed && generation === this.#sessionGeneration,
+					options?.defer,
+				),
 			);
 		}
 		const model = this.model;

@@ -5,6 +5,7 @@ import {
 	cancelNativeTurn,
 	compactNativeSession,
 	installNativeDialogs,
+	nativePendingModelSwitch,
 	queueNativeInput,
 	releaseNativeDialogs,
 	setNativeModel,
@@ -52,6 +53,7 @@ test("native controls admit commands and steering, cancel only the turn, and app
 	});
 	const broker = installNativeDialogs(binding);
 	try {
+		expect(nativePendingModelSwitch(binding)).toBeNull();
 		await queueNativeInput(binding, "/command");
 		await steerNativeInput(binding, "redirect");
 		await queueNativeInput(binding, "literal", { allowCommands: false });
